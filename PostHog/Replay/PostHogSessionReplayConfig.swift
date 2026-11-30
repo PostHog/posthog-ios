@@ -44,10 +44,12 @@
     /// Mutate fields on `config.sessionReplayConfig` before calling `PostHogSDK.setup(_:)`.
     @objc(PostHogSessionReplayConfig) public class PostHogSessionReplayConfig: NSObject {
         /// Enable masking of all text and text input fields
+        /// The project's session replay settings can also turn this on, but not off.
         /// Default: true
         @objc public var maskAllTextInputs: Bool = true
 
         /// Enable masking of all images to a placeholder
+        /// The project's session replay settings can also turn this on, but not off.
         /// Default: true
         @objc public var maskAllImages: Bool = true
 

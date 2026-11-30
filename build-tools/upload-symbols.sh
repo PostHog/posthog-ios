@@ -17,8 +17,22 @@
 #   DEBUG_INFORMATION_FORMAT = DWARF with dSYM File
 #   ENABLE_USER_SCRIPT_SANDBOXING = NO (script traverses dSYM bundles)
 #
+# PostHog CLI:
+#   The script uploads with hog, PostHog's CLI. Install it with one of:
+#     brew install posthog/tap/hog
+#     npm install -g hog
+#     curl -fsSL https://releases.posthog.com/hog/install.sh | sh
+#   Log in once with `hog auth login`, or `hog auth migrate` when posthog-cli was logged in on this
+#   machine. CI can set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID instead.
+#   When hog is not installed, the script uploads with posthog-cli as before.
+#   Moving from posthog-cli: https://github.com/PostHog/posthog/blob/master/hog/MIGRATING.md
+#
 # Environment Variables (optional):
-#   POSTHOG_CLI_INSTALL_DIR - Custom directory containing posthog-cli binary
+#   HOG_INSTALL_DIR - Custom directory containing the hog binary
+#   POSTHOG_CLI_INSTALL_DIR - Custom directory containing the posthog-cli binary, used when hog is
+#                             not installed
+#   POSTHOG_CLI_* - posthog-cli variables, such as POSTHOG_CLI_API_KEY and POSTHOG_CLI_PROJECT_ID.
+#                   hog reads them when its own HOG_* variable is not set.
 #   POSTHOG_INCLUDE_SOURCE - Set to "1" to include source files in dSYM upload
 #   POSTHOG_SKIP_ON_CONFLICT - Set to "1" to skip symbol sets that already exist
 #                              with different content instead of failing the build
@@ -45,54 +59,83 @@ if [ -n "${POSTHOG_NO_RELEASE_BIND:-}" ]; then
     echo "warning: POSTHOG_NO_RELEASE_BIND is deprecated and ignored. dSYMs upload bound to the release this build creates. Remove the variable."
 fi
 
-# posthog-cli rejects --skip-on-conflict together with --force. Fail here, before the dSYM
-# readiness wait, so the build error names the variables instead of a CLI parse error.
+# The CLI rejects --skip-on-conflict together with --force. Fail here, before the dSYM readiness
+# wait, so the build error names the variables instead of a CLI parse error.
 if [ "${POSTHOG_SKIP_ON_CONFLICT}" = "1" ] && [ "${POSTHOG_FORCE}" = "1" ]; then
-    echo "error: POSTHOG_SKIP_ON_CONFLICT and POSTHOG_FORCE cannot both be set. posthog-cli accepts only one of --skip-on-conflict and --force."
+    echo "error: POSTHOG_SKIP_ON_CONFLICT and POSTHOG_FORCE cannot both be set. The upload accepts only one of --skip-on-conflict and --force."
     exit 1
 fi
 
-# Validate the path before looking for posthog-cli.
+# Validate the path before looking for the CLI.
 if [ -z "${DWARF_DSYM_FOLDER_PATH}" ]; then
     echo "warning: DWARF_DSYM_FOLDER_PATH not set"
     exit 0
 fi
 
 # A configured Xcode build that only emits DWARF has no dSYM to upload. Keep this check before CLI
-# discovery so builds without symbols do not require posthog-cli.
+# discovery so builds without symbols do not require a CLI.
 if [ -n "${DEBUG_INFORMATION_FORMAT:-}" ] && [ "${DEBUG_INFORMATION_FORMAT}" != "dwarf-with-dsym" ]; then
     echo "info: Skipping dSYM upload for debug information format '${DEBUG_INFORMATION_FORMAT}'."
     exit 0
 fi
 
-# Find posthog-cli (Xcode doesn't load shell profiles)
-# Priority: env var override > well-known location > npm global > PATH fallback
-if [ -f "$HOME/.posthog/posthog-cli" ]; then
-  PH_CLI_PATH="$HOME/.posthog/posthog-cli"
+MIN_HOG_VERSION="1.0.0"
+# hog exits with this code when a person has to act, such as logging in.
+HOG_EXIT_NEEDS_PERSON=3
+
+# Xcode runs build phases without the user's shell profile and with a minimal PATH. npm installs both
+# CLIs as Node scripts, so node has to be on PATH as well as the CLI. POSTHOG_CLI_SEARCH_PATH replaces
+# these folders so the tests don't find the CLIs installed on the machine.
+if [ -n "${POSTHOG_CLI_SEARCH_PATH+set}" ]; then
+    export PATH="${PATH}${POSTHOG_CLI_SEARCH_PATH:+:$POSTHOG_CLI_SEARCH_PATH}"
 else
-  # Add nvm paths (Xcode doesn't source shell profiles)
-  for dir in "$HOME/.nvm/versions/node"/*/bin /opt/homebrew/Cellar/nvm/*/versions/node/*/bin; do
-    [ -d "$dir" ] && export PATH="$dir:$PATH"
-  done
-  # Check if installed via npm -g @posthog/cli
-  NPM_GLOBAL_PREFIX=$(npm prefix -g 2>/dev/null)
-  if [ -n "$NPM_GLOBAL_PREFIX" ] && [ -f "$NPM_GLOBAL_PREFIX/bin/posthog-cli" ]; then
-    PH_CLI_PATH="$NPM_GLOBAL_PREFIX/bin/posthog-cli"
-  else
-    # Check if installed as local dependency
-    NPM_LOCAL_ROOT=$(npm root 2>/dev/null)
-    if [ -n "$NPM_LOCAL_ROOT" ] && [ -f "$NPM_LOCAL_ROOT/.bin/posthog-cli" ]; then
-      PH_CLI_PATH="$NPM_LOCAL_ROOT/.bin/posthog-cli"
-    else
-      # Fallback to searching common locations
-      export PATH="/usr/local/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.posthog:$PATH"
-      PH_CLI_PATH=$(command -v posthog-cli 2>/dev/null)
+    for dir in "$HOME/.nvm/versions/node"/*/bin /opt/homebrew/Cellar/nvm/*/versions/node/*/bin; do
+        [ -d "$dir" ] && PATH="$dir:$PATH"
+    done
+    export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog"
+fi
+
+# Prints the path of the CLI named $1. Looks in the folder $2 when it is set, then at $3, in npm's
+# global and project folders, and on PATH.
+find_cli() {
+    local name="$1"
+    local install_dir="$2"
+    local well_known="$3"
+    local npm_global_prefix
+    local npm_local_root
+
+    if [ -n "$install_dir" ] && [ -f "$install_dir/$name" ] && [ -x "$install_dir/$name" ]; then
+        printf '%s' "$install_dir/$name"
+        return
     fi
-  fi
+    if [ -f "$well_known" ] && [ -x "$well_known" ]; then
+        printf '%s' "$well_known"
+        return
+    fi
+    npm_global_prefix=$(npm prefix -g 2>/dev/null)
+    if [ -n "$npm_global_prefix" ] && [ -f "$npm_global_prefix/bin/$name" ] && [ -x "$npm_global_prefix/bin/$name" ]; then
+        printf '%s' "$npm_global_prefix/bin/$name"
+        return
+    fi
+    npm_local_root=$(npm root 2>/dev/null)
+    if [ -n "$npm_local_root" ] && [ -f "$npm_local_root/.bin/$name" ] && [ -x "$npm_local_root/.bin/$name" ]; then
+        printf '%s' "$npm_local_root/.bin/$name"
+        return
+    fi
+    command -v "$name" 2>/dev/null
+}
+
+# Prefer hog. Fall back to posthog-cli so build phases on machines without hog keep uploading.
+# The install script puts hog in ~/.local/bin by default.
+PH_CLI_KIND="hog"
+PH_CLI_PATH=$(find_cli hog "${HOG_INSTALL_DIR:-}" "$HOME/.local/bin/hog")
+if [ -z "$PH_CLI_PATH" ]; then
+    PH_CLI_KIND="posthog-cli"
+    PH_CLI_PATH=$(find_cli posthog-cli "${POSTHOG_CLI_INSTALL_DIR:-}" "$HOME/.posthog/posthog-cli")
 fi
 
 if [ -z "$PH_CLI_PATH" ] || [ ! -x "$PH_CLI_PATH" ]; then
-    echo "error: posthog-cli not found, install with: npm install -g @posthog/cli@latest"
+    echo "error: hog not found. Install it with: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh"
     exit 1
 fi
 
@@ -148,31 +191,46 @@ if [ -z "$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.dSYM' -type d 2>/dev/null)"
     exit 0
 fi
 
-# Enforce minimum posthog-cli version (required for --release-name / --release-version flags)
-MIN_POSTHOG_CLI_VERSION="0.7.7"
-if [ "${POSTHOG_SKIP_ON_CONFLICT}" = "1" ] || [ "${POSTHOG_FORCE}" = "1" ]; then
-    MIN_POSTHOG_CLI_VERSION="0.7.12"
-fi
+# Succeeds when version $2 is version $1 or newer.
+version_at_least() {
+    local lowest
+    lowest=$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)
+    [ "$lowest" = "$1" ]
+}
+
 PH_CLI_VERSION=$("$PH_CLI_PATH" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)
-
-if [ -z "$PH_CLI_VERSION" ]; then
-    echo "error: could not determine posthog-cli version. Upgrade: npm install -g @posthog/cli@latest"
-    exit 1
-fi
-
-# Compare versions: lowest sorted == min required means current >= min
-LOWEST=$(printf '%s\n%s\n' "$MIN_POSTHOG_CLI_VERSION" "$PH_CLI_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)
-if [ "$LOWEST" != "$MIN_POSTHOG_CLI_VERSION" ]; then
-    echo "error: posthog-cli >= ${MIN_POSTHOG_CLI_VERSION} required (found ${PH_CLI_VERSION}). Upgrade: npm install -g @posthog/cli@latest"
-    exit 1
-fi
-
-# --info-plist landed in 0.15.0, but unresolved plist fields were fatal until 0.15.1.
-INFO_PLIST_MIN_POSTHOG_CLI_VERSION="0.15.1"
-LOWEST=$(printf '%s\n%s\n' "$INFO_PLIST_MIN_POSTHOG_CLI_VERSION" "$PH_CLI_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)
 POSTHOG_CLI_SUPPORTS_INFO_PLIST=0
-if [ "$LOWEST" = "$INFO_PLIST_MIN_POSTHOG_CLI_VERSION" ]; then
-    POSTHOG_CLI_SUPPORTS_INFO_PLIST=1
+
+if [ "$PH_CLI_KIND" = "hog" ]; then
+    if [ -z "$PH_CLI_VERSION" ]; then
+        echo "error: could not determine the hog version of $PH_CLI_PATH. Reinstall hog: brew install posthog/tap/hog, or npm install -g hog"
+        exit 1
+    fi
+    if ! version_at_least "$MIN_HOG_VERSION" "$PH_CLI_VERSION"; then
+        echo "error: hog >= ${MIN_HOG_VERSION} required (found ${PH_CLI_VERSION}). Upgrade: hog upgrade"
+        exit 1
+    fi
+else
+    # Enforce minimum posthog-cli version (required for --release-name / --release-version flags)
+    MIN_POSTHOG_CLI_VERSION="0.7.7"
+    if [ "${POSTHOG_SKIP_ON_CONFLICT}" = "1" ] || [ "${POSTHOG_FORCE}" = "1" ]; then
+        MIN_POSTHOG_CLI_VERSION="0.7.12"
+    fi
+
+    if [ -z "$PH_CLI_VERSION" ]; then
+        echo "error: could not determine posthog-cli version. Upgrade: npm install -g @posthog/cli@latest, or install hog: brew install posthog/tap/hog"
+        exit 1
+    fi
+
+    if ! version_at_least "$MIN_POSTHOG_CLI_VERSION" "$PH_CLI_VERSION"; then
+        echo "error: posthog-cli >= ${MIN_POSTHOG_CLI_VERSION} required (found ${PH_CLI_VERSION}). Upgrade: npm install -g @posthog/cli@latest, or install hog: brew install posthog/tap/hog"
+        exit 1
+    fi
+
+    # --info-plist landed in 0.15.0, but unresolved plist fields were fatal until 0.15.1.
+    if version_at_least "0.15.1" "$PH_CLI_VERSION"; then
+        POSTHOG_CLI_SUPPORTS_INFO_PLIST=1
+    fi
 fi
 
 POSTHOG_INFO_PLIST_PATH=""
@@ -217,43 +275,115 @@ resolve_source_plist_value() {
 POSTHOG_RELEASE_VERSION=$(resolve_source_plist_value "CFBundleShortVersionString")
 POSTHOG_BUILD_VERSION=$(resolve_source_plist_value "CFBundleVersion")
 
-# Build CLI arguments as an array so paths with spaces are preserved.
-CLI_ARGS=(--directory "${DWARF_DSYM_FOLDER_PATH}")
-
-# Pass main target dSYM name for accurate version extraction
-if [ -n "${DWARF_DSYM_FILE_NAME}" ]; then
-    CLI_ARGS+=(--main-dsym "${DWARF_DSYM_FILE_NAME}")
-fi
-
-# Prefer values from the source Info.plist. EAS remote versioning can update these values without
-# changing MARKETING_VERSION or CURRENT_PROJECT_VERSION. Explicit values preserve compound Xcode
-# build-setting resolution and the configured bundle identifier; the CLI fills any gaps from the
-# plist when supported.
-if [ "$POSTHOG_CLI_SUPPORTS_INFO_PLIST" -eq 1 ] && [ -n "$POSTHOG_INFO_PLIST_PATH" ]; then
-    CLI_ARGS+=(--info-plist "$POSTHOG_INFO_PLIST_PATH")
-fi
+# Build CLI arguments as arrays so paths with spaces are preserved.
+UPLOAD_ARGS=()
 if [ -n "${PRODUCT_BUNDLE_IDENTIFIER}" ]; then
-    CLI_ARGS+=(--release-name "${PRODUCT_BUNDLE_IDENTIFIER}")
+    UPLOAD_ARGS+=(--release-name "${PRODUCT_BUNDLE_IDENTIFIER}")
 fi
 if [ -n "$POSTHOG_RELEASE_VERSION" ]; then
-    CLI_ARGS+=(--release-version "$POSTHOG_RELEASE_VERSION")
+    UPLOAD_ARGS+=(--release-version "$POSTHOG_RELEASE_VERSION")
 elif [ -n "${MARKETING_VERSION}" ]; then
-    CLI_ARGS+=(--release-version "${MARKETING_VERSION}")
+    UPLOAD_ARGS+=(--release-version "${MARKETING_VERSION}")
 fi
 if [ -n "$POSTHOG_BUILD_VERSION" ]; then
-    CLI_ARGS+=(--build "$POSTHOG_BUILD_VERSION")
+    UPLOAD_ARGS+=(--build "$POSTHOG_BUILD_VERSION")
 elif [ -n "${CURRENT_PROJECT_VERSION}" ]; then
-    CLI_ARGS+=(--build "${CURRENT_PROJECT_VERSION}")
+    UPLOAD_ARGS+=(--build "${CURRENT_PROJECT_VERSION}")
 fi
 # Include source if requested via env var
 if [ "${POSTHOG_INCLUDE_SOURCE}" = "1" ]; then
-    CLI_ARGS+=(--include-source)
+    UPLOAD_ARGS+=(--include-source)
 fi
 if [ "${POSTHOG_SKIP_ON_CONFLICT}" = "1" ]; then
-    CLI_ARGS+=(--skip-on-conflict)
+    UPLOAD_ARGS+=(--skip-on-conflict)
 fi
 if [ "${POSTHOG_FORCE}" = "1" ]; then
-    CLI_ARGS+=(--force)
+    UPLOAD_ARGS+=(--force)
 fi
 
-"${PH_CLI_PATH}" dsym upload "${CLI_ARGS[@]}" || exit 1
+if [ "$PH_CLI_KIND" = "posthog-cli" ]; then
+    CLI_ARGS=(--directory "${DWARF_DSYM_FOLDER_PATH}")
+
+    # Pass main target dSYM name for accurate version extraction
+    if [ -n "${DWARF_DSYM_FILE_NAME}" ]; then
+        CLI_ARGS+=(--main-dsym "${DWARF_DSYM_FILE_NAME}")
+    fi
+
+    # Prefer values from the source Info.plist. EAS remote versioning can update these values without
+    # changing MARKETING_VERSION or CURRENT_PROJECT_VERSION. Explicit values preserve compound Xcode
+    # build-setting resolution and the configured bundle identifier; the CLI fills any gaps from the
+    # plist when supported.
+    if [ "$POSTHOG_CLI_SUPPORTS_INFO_PLIST" -eq 1 ] && [ -n "$POSTHOG_INFO_PLIST_PATH" ]; then
+        CLI_ARGS+=(--info-plist "$POSTHOG_INFO_PLIST_PATH")
+    fi
+
+    "${PH_CLI_PATH}" dsym upload "${CLI_ARGS[@]}" "${UPLOAD_ARGS[@]}" || exit 1
+    exit 0
+fi
+
+# Prints the Info.plist of the dSYM posthog-cli's --main-dsym picked: the bundle Xcode names, then the
+# first app dSYM, then the first dSYM.
+main_dsym_info_plist() {
+    local bundle=""
+    local plist
+
+    if [ -n "${DWARF_DSYM_FILE_NAME:-}" ] && [ -d "${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}" ]; then
+        bundle="${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}"
+    elif [ -z "${DWARF_DSYM_FILE_NAME:-}" ]; then
+        bundle=$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.app.dSYM' -type d 2>/dev/null | sort | head -n1)
+    fi
+    if [ -z "$bundle" ]; then
+        bundle=$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.dSYM' -type d 2>/dev/null | sort | head -n1)
+    fi
+    plist="${bundle}/Contents/Info.plist"
+    if [ -n "$bundle" ] && [ -f "$plist" ] && /usr/libexec/PlistBuddy -c "Print" "$plist" >/dev/null 2>&1; then
+        printf '%s' "$plist"
+    fi
+}
+
+# --kind dsym keeps hog to the dSYM bundles posthog-cli uploaded. Without it, hog also uploads other
+# symbol files it finds in the build folder, such as React Native sourcemaps.
+CLI_ARGS=("${DWARF_DSYM_FOLDER_PATH}" --kind dsym)
+
+# hog has no --main-dsym. posthog-cli read the release fields nothing else set from the main dSYM's
+# Info.plist, so hog gets that plist when the source Info.plist can't be used.
+HOG_INFO_PLIST_PATH="$POSTHOG_INFO_PLIST_PATH"
+if [ -z "$HOG_INFO_PLIST_PATH" ]; then
+    HOG_INFO_PLIST_PATH=$(main_dsym_info_plist)
+fi
+if [ -n "$HOG_INFO_PLIST_PATH" ]; then
+    CLI_ARGS+=(--info-plist "$HOG_INFO_PLIST_PATH")
+fi
+
+# hog reads only HOG_ variables. Carry over the posthog-cli variables a build phase sets today, unless
+# the HOG_ one is set. An unset key stays unset, because HOG_PERSONAL_API_KEY wins over a CI login.
+map_env() {
+    local target="$1"
+    local source
+    shift
+
+    [ -n "${!target:-}" ] && return
+    for source in "$@"; do
+        if [ -n "${!source:-}" ]; then
+            export "$target=${!source}"
+            return
+        fi
+    done
+}
+map_env HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY POSTHOG_CLI_TOKEN
+map_env HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID POSTHOG_CLI_ENV_ID
+map_env HOG_HOST POSTHOG_CLI_HOST
+map_env HOG_DOTENV_FILE POSTHOG_CLI_DOTENV_FILE
+map_env HOG_DRY_RUN POSTHOG_CLI_DRY_RUN
+map_env HOG_RATE_LIMIT POSTHOG_CLIENT_RATE_LIMIT
+map_env HOG_UPLOAD_CONCURRENCY POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY
+map_env HOG_RELEASE_MODE POSTHOG_RELEASE_MODE
+map_env HOG_HOME POSTHOG_HOME
+
+# -o text keeps the Xcode build log readable. hog prints JSON when stdout is not a terminal.
+"${PH_CLI_PATH}" error-tracking upload "${CLI_ARGS[@]}" "${UPLOAD_ARGS[@]}" -o text
+HOG_STATUS=$?
+if [ "$HOG_STATUS" -eq "$HOG_EXIT_NEEDS_PERSON" ]; then
+    echo "error: hog needs you to act before it can upload, as its message above says. To log in, run \`hog auth migrate\` when posthog-cli is logged in on this machine, or \`hog auth login\`. In CI, set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID."
+fi
+[ "$HOG_STATUS" -eq 0 ] || exit 1

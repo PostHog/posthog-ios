@@ -7,6 +7,11 @@ UPLOAD_SCRIPT="${ROOT_DIR}/build-tools/upload-symbols.sh"
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT
 
+SUPPORTED_HOG_VERSION="1.0.0"
+OLD_HOG_VERSION="0.3.0"
+HOG_EXIT_SUCCESS=0
+HOG_EXIT_NEEDS_PERSON=3
+
 fail() {
     echo "error: $*" >&2
     exit 1
@@ -40,6 +45,9 @@ create_fixture() {
     EXECUTABLE_PATH="ExampleApp.app/ExampleApp"
     APP_EXECUTABLE="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
     CLI_ARGS_FILE="${FIXTURE_DIR}/cli-args"
+    CLI_ENV_FILE="${FIXTURE_DIR}/cli-env"
+    CLI_NAME_FILE="${FIXTURE_DIR}/cli-name"
+    HOG_PATH="${HOME_DIR}/.local/bin/hog"
     DWARFDUMP_ATTEMPTS="${FIXTURE_DIR}/dwarfdump-attempts"
     LSOF_ATTEMPTS="${FIXTURE_DIR}/lsof-attempts"
     XCRUN_MARKER="${FIXTURE_DIR}/xcrun-ran"
@@ -54,6 +62,8 @@ create_fixture() {
     TEST_INFOPLIST_PREPROCESS="NO"
     TEST_INFOPLIST_PATH=""
     TEST_CLI_VERSION="0.10.0"
+    TEST_HOG_VERSION="$SUPPORTED_HOG_VERSION"
+    TEST_HOG_EXIT="$HOG_EXIT_SUCCESS"
 
     mkdir -p "$HOME_DIR/.posthog" "$FAKE_BIN" "$SRC_ROOT/Config" "$(dirname "$MAIN_DWARF")" "$(dirname "$APP_EXECUTABLE")"
     printf 'dwarf' > "$MAIN_DWARF"
@@ -65,6 +75,7 @@ if [ "$1" = "--version" ]; then
     echo "posthog-cli $TEST_CLI_VERSION"
     exit 0
 fi
+printf 'posthog-cli' > "$TEST_CLI_NAME_FILE"
 printf '%s\n' "$@" > "$TEST_CLI_ARGS_FILE"
 EOF
     chmod +x "$HOME_DIR/.posthog/posthog-cli"
@@ -88,6 +99,24 @@ EOF
     chmod +x "$FAKE_BIN/xcrun"
 }
 
+# Installs a fake hog where the install script puts it. It records its arguments and HOG_ variables.
+install_fake_hog() {
+    local path="${1:-$HOG_PATH}"
+    mkdir -p "$(dirname "$path")"
+    cat > "$path" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "$TEST_HOG_VERSION"
+    exit 0
+fi
+printf 'hog' > "$TEST_CLI_NAME_FILE"
+printf '%s\n' "$@" > "$TEST_CLI_ARGS_FILE"
+env | grep '^HOG_' | sort > "$TEST_CLI_ENV_FILE"
+exit "$TEST_HOG_EXIT"
+EOF
+    chmod +x "$path"
+}
+
 write_plist() {
     local path="$1"
     local release_version="$2"
@@ -106,10 +135,15 @@ write_plist() {
 EOF
 }
 
+# Extra NAME=value arguments are passed to the script's environment.
 run_upload() {
     set +e
     OUTPUT=$(env \
+        -u HOG_PERSONAL_API_KEY -u HOG_PROJECT_ID -u HOG_HOST -u HOG_INSTALL_DIR -u HOG_DRY_RUN \
+        -u POSTHOG_CLI_API_KEY -u POSTHOG_CLI_TOKEN -u POSTHOG_CLI_PROJECT_ID -u POSTHOG_CLI_ENV_ID \
+        -u POSTHOG_CLI_HOST -u POSTHOG_CLI_INSTALL_DIR -u POSTHOG_CLI_DRY_RUN \
         HOME="$HOME_DIR" \
+        POSTHOG_CLI_SEARCH_PATH="" \
         PATH="$FAKE_BIN:/usr/bin:/bin" \
         CONFIGURATION="$TEST_CONFIGURATION" \
         DEBUG_INFORMATION_FORMAT="$TEST_DEBUG_INFORMATION_FORMAT" \
@@ -137,6 +171,11 @@ run_upload() {
         TEST_LSOF_ATTEMPTS="$LSOF_ATTEMPTS" \
         TEST_XCRUN_MARKER="$XCRUN_MARKER" \
         TEST_CLI_VERSION="$TEST_CLI_VERSION" \
+        TEST_CLI_ENV_FILE="$CLI_ENV_FILE" \
+        TEST_CLI_NAME_FILE="$CLI_NAME_FILE" \
+        TEST_HOG_VERSION="$TEST_HOG_VERSION" \
+        TEST_HOG_EXIT="$TEST_HOG_EXIT" \
+        "$@" \
         bash "$UPLOAD_SCRIPT" 2>&1)
     STATUS=$?
     set -e
@@ -267,7 +306,7 @@ EOF
     run_upload
 
     [ "$STATUS" -eq 1 ] || fail "Expected a missing CLI to fail the build"
-    [[ "$OUTPUT" == *"posthog-cli not found"* ]] || fail "Expected the missing CLI error"
+    [[ "$OUTPUT" == *"hog not found"* ]] || fail "Expected the missing CLI error, got: $OUTPUT"
     [ ! -f "$XCRUN_MARKER" ] || fail "dSYM polling must not run before checking for posthog-cli"
 }
 
@@ -457,6 +496,133 @@ test_requires_newer_cli_for_conflict_flags() {
     [[ "$OUTPUT" == *"posthog-cli >= 0.7.12 required"* ]] || fail "Expected the minimum version error, got: $OUTPUT"
 }
 
+test_uploads_with_hog_when_installed() {
+    create_fixture "hog"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+
+    run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "hog" ] || fail "Expected hog to run instead of posthog-cli"
+    [ "$(sed -n '1,4p' "$CLI_ARGS_FILE")" = "$(printf '%s\n' error-tracking upload "$DSYM_FOLDER" --kind)" ] || fail "Expected hog error-tracking upload of the dSYM folder, got: $(cat "$CLI_ARGS_FILE")"
+    assert_file_contains_line "$CLI_ARGS_FILE" "dsym"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--info-plist"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$SRC_ROOT/Config/Info.plist"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--release-name"
+    assert_file_contains_line "$CLI_ARGS_FILE" "com.example.app"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--release-version"
+    assert_file_contains_line "$CLI_ARGS_FILE" "2.10.0"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--build"
+    assert_file_contains_line "$CLI_ARGS_FILE" "154"
+    [ "$(tail -n 2 "$CLI_ARGS_FILE")" = "$(printf '%s\n' -o text)" ] || fail "Expected hog to print text output"
+    assert_file_does_not_contain_line "$CLI_ARGS_FILE" "--directory"
+    assert_file_does_not_contain_line "$CLI_ARGS_FILE" "--main-dsym"
+}
+
+test_finds_hog_in_install_dir() {
+    create_fixture "hog-install-dir"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    local install_dir="${FIXTURE_DIR}/custom bin"
+    install_fake_hog "${install_dir}/hog"
+
+    run_upload HOG_INSTALL_DIR="$install_dir"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected hog from HOG_INSTALL_DIR to upload, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "hog" ] || fail "Expected hog from HOG_INSTALL_DIR to run"
+}
+
+test_falls_back_to_posthog_cli_without_hog() {
+    create_fixture "posthog-cli-fallback"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+
+    run_upload POSTHOG_CLI_API_KEY="phx_fallback_key"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "posthog-cli" ] || fail "Expected posthog-cli to run without hog"
+    [ "$(sed -n '1,4p' "$CLI_ARGS_FILE")" = "$(printf '%s\n' dsym upload --directory "$DSYM_FOLDER")" ] || fail "Expected posthog-cli dsym upload, got: $(cat "$CLI_ARGS_FILE")"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--main-dsym"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$DSYM_NAME"
+    assert_file_does_not_contain_line "$CLI_ARGS_FILE" "-o"
+}
+
+test_requires_supported_hog_version() {
+    create_fixture "old-hog"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    TEST_HOG_VERSION="$OLD_HOG_VERSION"
+
+    run_upload
+
+    [ "$STATUS" -eq 1 ] || fail "Expected an old hog to fail the build"
+    [[ "$OUTPUT" == *"hog >= ${SUPPORTED_HOG_VERSION} required (found ${OLD_HOG_VERSION})"* ]] || fail "Expected the minimum hog version error, got: $OUTPUT"
+    [ ! -f "$CLI_ARGS_FILE" ] || fail "An old hog must not upload"
+}
+
+test_maps_posthog_cli_variables_to_hog() {
+    create_fixture "hog-env"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+
+    run_upload \
+        POSTHOG_CLI_TOKEN="phx_token_key" \
+        POSTHOG_CLI_ENV_ID="4242" \
+        POSTHOG_CLI_HOST="https://old.example.com" \
+        HOG_HOST="https://hog.example.com"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PERSONAL_API_KEY=phx_token_key"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PROJECT_ID=4242"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_HOST=https://hog.example.com"
+}
+
+test_leaves_hog_key_unset_without_a_key() {
+    create_fixture "hog-no-key"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+
+    run_upload POSTHOG_CLI_API_KEY="" POSTHOG_CLI_PROJECT_ID="4242"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PROJECT_ID=4242"
+    if grep -q '^HOG_PERSONAL_API_KEY=' "$CLI_ENV_FILE"; then
+        fail "HOG_PERSONAL_API_KEY must stay unset so hog can log in with OIDC"
+    fi
+}
+
+test_passes_main_dsym_info_plist_to_hog_without_source_plist() {
+    create_fixture "hog-dsym-plist"
+    TEST_INFOPLIST_FILE=""
+    local dsym_plist="${DSYM_FOLDER}/${DSYM_NAME}/Contents/Info.plist"
+    write_plist "$dsym_plist" "3.0.0" "77"
+    install_fake_hog
+
+    run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ARGS_FILE" "--info-plist"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$dsym_plist"
+}
+
+test_explains_login_when_hog_needs_a_person() {
+    create_fixture "hog-needs-login"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    TEST_HOG_EXIT="$HOG_EXIT_NEEDS_PERSON"
+
+    run_upload
+
+    [ "$STATUS" -eq 1 ] || fail "Expected a hog that needs a login to fail the build, got status $STATUS"
+    [[ "$OUTPUT" == *"hog auth migrate"* ]] || fail "Expected the login hint, got: $OUTPUT"
+}
+
 bash -n "$UPLOAD_SCRIPT"
 test_waits_for_current_dsym_and_uses_source_plist_versions
 test_uses_info_plist_with_supported_cli_versions
@@ -473,5 +639,13 @@ test_warns_on_deprecated_no_release_bind_and_uploads_bound
 test_passes_conflict_flags
 test_fails_when_both_conflict_flags_are_set
 test_requires_newer_cli_for_conflict_flags
+test_uploads_with_hog_when_installed
+test_finds_hog_in_install_dir
+test_falls_back_to_posthog_cli_without_hog
+test_requires_supported_hog_version
+test_maps_posthog_cli_variables_to_hog
+test_leaves_hog_key_unset_without_a_key
+test_passes_main_dsym_info_plist_to_hog_without_source_plist
+test_explains_login_when_hog_needs_a_person
 
 echo "upload-symbols tests passed"

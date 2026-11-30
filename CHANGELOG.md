@@ -1,5 +1,11 @@
 ## Next
 
+## 4.1.2
+
+### Patch Changes
+
+- ab3a700: Remove the empty `NSPrivacyAccessedAPITypes` key from the bundled crash reporter's privacy manifest, since Apple treats an empty array there as invalid and the crash reporter uses no required-reason APIs
+
 ## 4.1.1
 
 ### Patch Changes

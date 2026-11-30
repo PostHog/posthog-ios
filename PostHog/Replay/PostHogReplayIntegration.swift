@@ -978,10 +978,13 @@
                 return status
             }
 
+            // Generations only grow, so the oldest layer's is stale whenever any layer's is. No layers reads as stale.
+            let maskingGeneration = wireframes.map(\.maskingGeneration).min() ?? -1
+
             PostHogReplayIntegration.dispatchQueue.async { [weak self] in
                 // A mask flag turned on after this frame was collected, so it may show content the
                 // config now masks (fail closed).
-                if wireframe.maskingGeneration != self?.currentMaskingGeneration {
+                if maskingGeneration != self?.currentMaskingGeneration {
                     hedgeLog("[Session Replay] Skipping snapshot: a mask flag turned on after it was collected")
                     return
                 }
@@ -1071,13 +1074,13 @@
                 snapshotsData.append(snapshotData)
 
                 // The render above takes a while, so check again right before queueing.
-                if wireframe.maskingGeneration != self?.currentMaskingGeneration {
+                if maskingGeneration != self?.currentMaskingGeneration {
                     hedgeLog("[Session Replay] Skipping snapshot: a mask flag turned on after it was collected")
                     return
                 }
 
                 // The capture reaches the replay queue on this thread, which reads the stamp there.
-                Self.withCaptureMaskingGeneration(wireframe.maskingGeneration) {
+                Self.withCaptureMaskingGeneration(maskingGeneration) {
                     postHog.capture(
                         "$snapshot",
                         properties: [

@@ -35,6 +35,19 @@ struct RequestBodyHelperTests {
     }
 }
 
+struct GzipSPITests {
+    @Test("posthogGzipped produces a gzip stream that decodes to the input")
+    func roundTrips() throws {
+        let input = Data(String(repeating: "{\"event\":\"€ test\"}", count: 1000).utf8)
+
+        let output = try input.posthogGzipped()
+
+        #expect(output.prefix(2) == Data([0x1F, 0x8B]))
+        #expect(output.count < input.count)
+        #expect(try output.gunzipped() == input)
+    }
+}
+
 private final class TerminalBodyStream: InputStream {
     let result: Int
     var didClose = false

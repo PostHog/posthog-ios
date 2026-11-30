@@ -4689,7 +4689,7 @@ Enable recording touch coordinates in session replay. Screenshot capture is unaf
 @objc var maskAllImages: Bool
 ```
 
-Enable masking of all images to a placeholder Default: true
+Enable masking of all images to a placeholder The project’s session replay settings can also turn this on, but not off. Default: true
 
 #### `PostHogSessionReplayConfig.maskAllSandboxedViews`
 
@@ -4705,7 +4705,7 @@ Enable masking of all sandboxed system views These may include UIImagePickerCont
 @objc var maskAllTextInputs: Bool
 ```
 
-Enable masking of all text and text input fields Default: true
+Enable masking of all text and text input fields The project’s session replay settings can also turn this on, but not off. Default: true
 
 #### `PostHogSessionReplayConfig.sampleRate`
 

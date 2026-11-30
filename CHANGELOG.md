@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.0
+
+### Minor Changes
+
+- d41a371: Session replay turns on text and image masking when the project's mobile masking setting asks for it. The setting can only add masking, never remove it. Flutter apps get this once posthog-flutter reads the resolved masking flags.
+
 ## 4.1.3
 
 ### Patch Changes

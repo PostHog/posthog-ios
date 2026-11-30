@@ -202,6 +202,54 @@ final class PostHogQueueTest {
         sut.clear()
     }
 
+    @Test("flush before exit waits for the request in flight to finish")
+    func flushBeforeExitWaitsForRequestInFlight() async {
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, sender: sender)
+        let returned = AsyncLatch()
+
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+        Task.detached {
+            sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout)
+            returned.signal()
+        }
+        await expectEventually({ sender.requestCount }, 1)
+        await waitUntil(timeout: 0.2) { returned.isSignaled }
+        #expect(!returned.isSignaled)
+
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectSignaled(returned)
+        #expect(sut.depth == 0)
+        #expect(sender.requestCount == 1)
+    }
+
+    @Test("flush before exit sends during a retry backoff, including the newest record")
+    func flushBeforeExitIgnoresBackoff() async {
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, sender: sender)
+
+        sut.add(PostHogEvent(event: "event", distinctId: "id"))
+        await expectEventually({ sender.requestCount }, 1)
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 503, error: nil))
+        #expect(sut.pausedUntilForTesting != nil)
+
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+        Task.detached { sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout) }
+        await expectEventually({ sender.requestCount }, 2)
+        #expect(sender.batches.last?.map(\.event) == ["event", "$exception"])
+    }
+
+    @Test("flush before exit gives up after the timeout")
+    func flushBeforeExitTimesOut() {
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, sender: sender)
+
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+
+        #expect(sut.flushIfOverThresholdBeforeExit(timeout: 0.1) == false)
+        #expect(sut.depth == 1)
+    }
+
     @Test("reports a backed-up depth only once the queue reaches flushAt")
     func reportsBackedUpDepthOnlyAtFlushAt() async {
         let sender = ControlledBatchSender()

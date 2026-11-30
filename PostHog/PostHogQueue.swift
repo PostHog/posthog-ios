@@ -110,6 +110,8 @@ class PostHogQueue<Record> {
     /// The next flush resends exactly these, so the request keeps its ID and
     /// counts the attempt. In memory only. Guarded by `isFlushingLock`.
     private var retryEntryIds: [String] = []
+    /// Run when the flush in flight ends. Guarded by `isFlushingLock`.
+    private var flushEndWaiters: [() -> Void] = []
     /// Guards `timer` and `stopped`. The flag is set by `stop()` so a `start()`
     /// whose main-thread block hasn't fired yet can short-circuit instead of
     /// scheduling a timer that escapes invalidation.
@@ -375,12 +377,20 @@ class PostHogQueue<Record> {
     }
 
     func flush() {
-        if !canFlush() {
+        flush(fatal: false, onFinish: {})
+    }
+
+    /// `fatal` sends despite a retry backoff and drops the request waiting to be retried, so the
+    /// request takes a FIFO window that can include a just-added fatal record. `onFinish` runs once,
+    /// when the flush ends or doesn't start.
+    private func flush(fatal: Bool, onFinish: @escaping () -> Void) {
+        if !canFlush(ignoringBackoff: fatal) {
+            onFinish()
             return
         }
 
         let cap = batchLimitsLock.withLock { batchLimits.cap }
-        take(cap) { payload in
+        take(cap, fatal: fatal, onFinish: onFinish) { payload in
             if !payload.records.isEmpty {
                 self.sendBatch(payload)
             } else {
@@ -391,13 +401,31 @@ class PostHogQueue<Record> {
     }
 
     func flushIfOverThreshold() {
+        if isOverThreshold() {
+            flush()
+        }
+    }
+
+    /// Flushes like `flushIfOverThreshold()` for a process that is about to exit, and blocks the
+    /// caller until the request finishes or `timeout` passes. Matches posthog-android, whose queue
+    /// sends a fatal `$exception` synchronously: the record leaves the disk queue before the exit,
+    /// so the next launch doesn't send it again. Returns `false` only on timeout.
+    ///
+    /// Don't call it on the main thread: the wait lasts as long as the request.
+    @discardableResult
+    func flushIfOverThresholdBeforeExit(timeout: TimeInterval) -> Bool {
+        guard isOverThreshold() else { return true }
+        let finished = DispatchSemaphore(value: 0)
+        flush(fatal: true, onFinish: { finished.signal() })
+        return finished.wait(timeout: .now() + timeout) == .success
+    }
+
+    private func isOverThreshold() -> Bool {
         let threshold = batchLimitsLock.withLock { batchLimits.flushAt }
         // A full byte-sized batch also flushes, so large records go out before
         // the queue's byte cap starts evicting them.
         let overByteThreshold = endpoint.maxBatchBytes.map { fileQueue.byteCount >= $0 } == true
-        if fileQueue.depth >= threshold || overByteThreshold {
-            flush()
-        }
+        return fileQueue.depth >= threshold || overByteThreshold
     }
 
     /// Enqueues a record on the caller's thread. Encoding plus the
@@ -480,20 +508,24 @@ class PostHogQueue<Record> {
         }
     }
 
-    private func take(_ count: Int, completion: @escaping (PostHogConsumerPayload<Record>) -> Void) {
+    private func take(_ count: Int, fatal: Bool, onFinish: @escaping () -> Void,
+                      completion: @escaping (PostHogConsumerPayload<Record>) -> Void)
+    {
         dispatchQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else { return onFinish() }
 
             // Re-check pause state on the dispatch queue: the synchronous
             // `canFlush()` snapshot can lie if reachability flipped or
             // `pausedUntil` was set between the caller's check and now.
-            if self.pauseReason() != nil { return }
+            if self.pauseReason(ignoringBackoff: fatal) != nil { return onFinish() }
 
             // Atomically test-and-set the flushing flag. `withLock` returns
             // the closure value, so a `false` here means another flush is
             // already in flight and we bail out of the function — not just
-            // the closure.
+            // the closure. `onFinish` then waits for the flush in flight, which
+            // took the records added before this call.
             let acquired: Bool = self.isFlushingLock.withLock {
+                self.flushEndWaiters.append(onFinish)
                 if self.isFlushing { return false }
                 self.isFlushing = true
                 return true
@@ -507,8 +539,8 @@ class PostHogQueue<Record> {
             // was dropped since (queue full, cleared), the request starts over.
             let retryIds = self.isFlushingLock.withLock { self.retryEntryIds }
             if !retryIds.isEmpty {
-                if let retry = self.fileQueue.peekEntries(ids: retryIds) {
-                    self.consume(retry, from: 0, completion: completion)
+                if !fatal, let retry = self.fileQueue.peekEntries(ids: retryIds) {
+                    self.consume(retry, from: 0, fatal: fatal, completion: completion)
                     return
                 }
                 self.isFlushingLock.withLock { self.retryEntryIds = [] }
@@ -518,19 +550,20 @@ class PostHogQueue<Record> {
             // replay boundaries. Concurrent appends belong to a later flush.
             // A byte-limited endpoint reads about one batch, not the whole window.
             let entries = self.fileQueue.peekEntries(count, maxBytes: self.endpoint.maxBatchBytes)
-            self.consume(entries, from: 0, completion: completion)
+            self.consume(entries, from: 0, fatal: fatal, completion: completion)
         }
     }
 
     /// Called on `dispatchQueue`, with the flush claimed for the entire window.
     private func consume(_ entries: [PostHogFileBackedQueue.Entry], from start: Int,
+                         fatal: Bool,
                          completion: @escaping (PostHogConsumerPayload<Record>) -> Void)
     {
         // `stop()` allows the already in-flight request to finish, but a
         // completed prefix must not start another upload after SDK shutdown.
         let stoppedBetweenPrefixes = start > 0 && timerLock.withLock { stopped }
-        guard !stoppedBetweenPrefixes, pauseReason() == nil else {
-            isFlushingLock.withLock { isFlushing = false }
+        guard !stoppedBetweenPrefixes, pauseReason(ignoringBackoff: fatal) == nil else {
+            endFlush(retryIds: nil)
             return
         }
 
@@ -564,11 +597,7 @@ class PostHogQueue<Record> {
         let nextIndex = next
 
         let finishFlush: (_ retryIds: [String]) -> Void = { [weak self] retryIds in
-            guard let self else { return }
-            self.isFlushingLock.withLock {
-                self.retryEntryIds = retryIds
-                self.isFlushing = false
-            }
+            self?.endFlush(retryIds: retryIds)
         }
 
         completion(PostHogConsumerPayload(records: processing, completion: { [weak self] success in
@@ -580,7 +609,7 @@ class PostHogQueue<Record> {
 
             if success, nextIndex < entries.count {
                 self.dispatchQueue.async { [weak self] in
-                    self?.consume(entries, from: nextIndex, completion: completion)
+                    self?.consume(entries, from: nextIndex, fatal: fatal, completion: completion)
                 }
             } else {
                 finishFlush([])
@@ -603,6 +632,18 @@ class PostHogQueue<Record> {
         }, completeRetrying: {
             finishFlush(selectedIds)
         }))
+    }
+
+    /// Releases the flush claim and runs the waiters. `retryIds` replaces the request to retry;
+    /// `nil` keeps it.
+    private func endFlush(retryIds: [String]?) {
+        let waiters: [() -> Void] = isFlushingLock.withLock {
+            if let retryIds { retryEntryIds = retryIds }
+            isFlushing = false
+            defer { flushEndWaiters = [] }
+            return flushEndWaiters
+        }
+        waiters.forEach { $0() }
     }
 
     #if !os(watchOS)
@@ -639,15 +680,16 @@ class PostHogQueue<Record> {
     /// Returns a human-readable pause reason if the queue is currently
     /// paused, or `nil` if it can flush. Used by both the synchronous
     /// pre-check in `flush()` and the re-check inside `take()`.
-    private func pauseReason() -> String? {
+    /// `ignoringBackoff` keeps only the reachability pause.
+    private func pauseReason(ignoringBackoff: Bool = false) -> String? {
         let (isPaused, until) = stateLock.withLock { (paused, pausedUntil) }
         if isPaused { return "paused due to the reachability check" }
-        if let until, until > now() { return "paused until `\(until)`" }
+        if !ignoringBackoff, let until, until > now() { return "paused until `\(until)`" }
         return nil
     }
 
-    private func canFlush() -> Bool {
-        if let reason = pauseReason() {
+    private func canFlush(ignoringBackoff: Bool = false) -> Bool {
+        if let reason = pauseReason(ignoringBackoff: ignoringBackoff) {
             hedgeLog("The queue is \(reason)")
             return false
         }

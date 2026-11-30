@@ -728,6 +728,16 @@
             return UIImage(cgImage: pixel.makeImage()!, scale: 10000, orientation: .up)
         }
 
+        /// Encoding runs between the two masking generation checks.
+        private final class EncodeHookFrame: RRScreenshotFrame {
+            var onEncode: () -> Void = {}
+
+            override func toDict() -> [String: Any] {
+                onEncode()
+                return super.toDict()
+            }
+        }
+
         private func wireframe(_ id: Int, image: UIImage? = nil, base64: String? = nil, masks: [CGRect]? = nil) -> RRScreenshotFrame {
             let wireframe = RRScreenshotFrame()
             wireframe.id = id
@@ -738,9 +748,16 @@
             return wireframe
         }
 
-        private func send(_ wireframes: [RRScreenshotFrame]) throws -> ReplaySnapshots {
+        /// `staleLayers` are the indexes of the layers collected before a mask flag turned on. nil leaves every stamp as it is.
+        private func send(_ wireframes: [RRScreenshotFrame], staleLayers: Set<Int>? = nil) throws -> ReplaySnapshots {
             let (sut, integration, snapshots) = try makeScreenshotReplaySut()
             defer { sut.close() }
+            if let staleLayers {
+                integration.bumpMaskingGenerationForTesting()
+                for (index, wireframe) in wireframes.enumerated() where !staleLayers.contains(index) {
+                    wireframe.maskingGeneration = integration.currentMaskingGeneration
+                }
+            }
             let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 300))
             integration.captureSnapshot(wireframes, window: window, windowSize: window.bounds.size, screenName: nil,
                                         postHog: sut, timestampDate: Date())
@@ -754,6 +771,46 @@
 
             let wireframes = try #require(snapshots.fullSnapshots.first)
             #expect(wireframes.map { $0["id"] as? Int } == [1, 2])
+        }
+
+        @Test("a layer collected before a mask flag turned on drops the whole frame", arguments: [[0], [1], [0, 1]] as [Set<Int>])
+        func staleLayerDropsFrame(staleLayers: Set<Int>) throws {
+            let snapshots = try send([wireframe(1, image: image(.white)), wireframe(2, image: image(.green))], staleLayers: staleLayers)
+
+            #expect(snapshots.fullSnapshots.isEmpty)
+        }
+
+        @Test("a mask flag that turns on while the layers are encoded drops the whole frame")
+        func maskTurnedOnDuringEncodeDropsFrame() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let upper = EncodeHookFrame()
+            upper.id = 2
+            upper.type = "screenshot"
+            upper.image = image(.green)
+            upper.onEncode = { integration.bumpMaskingGenerationForTesting() }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 300))
+
+            integration.captureSnapshot([wireframe(1, image: image(.white)), upper], window: window, windowSize: window.bounds.size,
+                                        screenName: nil, postHog: sut, timestampDate: Date())
+            PostHogReplayIntegration.dispatchQueue.sync {}
+
+            #expect(snapshots.posts.isEmpty)
+        }
+
+        @Test("layers all collected after a mask flag turned on are sent")
+        func currentLayersAreSent() throws {
+            let snapshots = try send([wireframe(1, image: image(.white)), wireframe(2, image: image(.green))], staleLayers: [])
+
+            let wireframes = try #require(snapshots.fullSnapshots.first)
+            #expect(wireframes.map { $0["id"] as? Int } == [1, 2])
+        }
+
+        @Test("a frame with no layers sends nothing")
+        func noLayersSendsNothing() throws {
+            let snapshots = try send([])
+
+            #expect(snapshots.posts.isEmpty)
         }
 
         @Test("a layer whose masked render fails drops the whole frame")

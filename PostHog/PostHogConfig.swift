@@ -454,6 +454,9 @@ public typealias BeforeSendBlock = @Sendable (PostHogEvent) -> PostHogEvent?
         ///
         /// Note: Event triggers will only work with the instance that first enables surveys.
         /// In case of multiple instances, please make sure you are capturing events on the instance that has config.surveys = true
+        ///
+        /// The React Native plugin finds this setter at runtime by its Objective-C selector `setSurveys:` to turn off
+        /// native surveys, so keep the name and `@objc`. A rename makes the plugin silently leave native surveys on.
         @available(watchOS, unavailable, message: "Surveys are only available on iOS")
         @available(macOS, unavailable, message: "Surveys are only available on iOS")
         @available(tvOS, unavailable, message: "Surveys are only available on iOS")

@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.1
+
+### Patch Changes
+
+- b1befad: Expose the SDK's gzip helper to the PostHog React Native plugin through the `PostHogInternal` SPI, so React Native capture requests are compressed with the same code.
+
 ## 4.2.0
 
 ### Minor Changes

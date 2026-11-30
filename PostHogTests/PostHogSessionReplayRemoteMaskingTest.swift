@@ -577,6 +577,50 @@
             #expect(integration.resolvedMasking().maskAllTextInputs == true)
         }
 
+        @Test("a live config applied while the install seed reads the cached config is not overwritten by the seed")
+        func seedDoesNotOverwriteNewerLiveConfig() throws {
+            let liveConfig = remoteConfig(masking: ["mobile": ["maskAllText": true]])
+            PostHogReplayIntegration.afterInitialMaskingParseForTesting = { integration in
+                integration.applyRemoteConfig(remoteConfig: liveConfig)
+            }
+            defer { PostHogReplayIntegration.afterInitialMaskingParseForTesting = nil }
+
+            let (sut, integration, _) = try makeSut(liveConfig: false)
+            defer { sut.close() }
+
+            #expect(integration.currentMaskingGeneration == 1)
+            #expect(integration.resolvedMasking().maskAllTextInputs == true)
+        }
+
+        @Test("a window captured after a server mask turns on is stamped with the new generation and sent")
+        @MainActor
+        func capturedWindowAfterTurnOnIsSent() async throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut { replayConfig in
+                replayConfig.captureMethod = .standard
+                replayConfig.maskAllTextInputs = false
+                replayConfig.maskAllImages = false
+            }
+            defer { sut.close() }
+            // drawHierarchy draws nothing in this hostless bundle.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 300))
+            window.backgroundColor = .white
+            window.isHidden = false
+            defer { window.isHidden = true }
+
+            integration.applyRemoteConfig(remoteConfig: remoteConfig(masking: ["mobile": ["maskAllText": true]]))
+            #expect(integration.currentMaskingGeneration == 1)
+
+            #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
+            await waitForCaptureToFinish(integration)
+
+            #expect(snapshots.screenshots.count == 1)
+        }
+
         @Test("a server mask masks real labels and images, and ph-no-mask still wins")
         @MainActor
         func serverMaskAppliesToViewHierarchy() throws {

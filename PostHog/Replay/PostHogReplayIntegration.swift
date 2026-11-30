@@ -86,6 +86,7 @@
         private var remoteMasking = PostHogRemoteMasking(maskAllTextInputs: false, maskAllImages: false)
         private var loggedMaskFlags = Set<String>()
         private var maskingGeneration = 0
+        private var hasAppliedLiveMasking = false
 
         // Minimum duration buffering state
         private let bufferingLock = NSLock()
@@ -1995,15 +1996,17 @@
             Thread.current.threadDictionary[Self.captureMaskingGenerationKey] as? Int
         }
 
-        /// Flags already logged as turned on by the project's setting, for tests.
-        var loggedMaskFlagsForTesting: Set<String> {
-            maskingLock.withLock { loggedMaskFlags }
-        }
+        #if TESTING
+            /// Flags already logged as turned on by the project's setting, for tests.
+            var loggedMaskFlagsForTesting: Set<String> {
+                maskingLock.withLock { loggedMaskFlags }
+            }
 
-        /// Bumps the generation without clearing the buffer, for tests.
-        func bumpMaskingGenerationForTesting() {
-            maskingLock.withLock { maskingGeneration += 1 }
-        }
+            /// Bumps the generation without clearing the buffer, for tests.
+            func bumpMaskingGenerationForTesting() {
+                maskingLock.withLock { maskingGeneration += 1 }
+            }
+        #endif
 
         /// Seeds the mask from the stored config after subscribing, so a `/config` that lands during
         /// install reaches either the listener or the seed.
@@ -2024,8 +2027,14 @@
             let remote = PostHogRemoteMasking.parse(from: remoteConfig)
             let local = localMasking
             let next = PostHogRemoteMasking.resolve(local: local, remote: remote)
+            #if TESTING
+                if isInitial { Self.afterInitialMaskingParseForTesting?(self) }
+            #endif
 
             let (turnedOn, flagsToLog) = maskingLock.withLock { () -> (Bool, [String]) in
+                // The seed's cached config is older than any live config already applied.
+                if isInitial, hasAppliedLiveMasking { return (false, []) }
+                if !isInitial { hasAppliedLiveMasking = true }
                 let previous = PostHogRemoteMasking.resolve(local: local, remote: remoteMasking)
                 remoteMasking = remote
                 let turnedOn = (next.maskAllTextInputs && !previous.maskAllTextInputs)
@@ -3222,6 +3231,9 @@
 
             /// Runs during install just before the remote config listener is registered.
             static var beforeRemoteConfigSubscribeForTesting: (() -> Void)?
+
+            /// Runs during install between the masking seed's read of the cached config and its commit.
+            static var afterInitialMaskingParseForTesting: ((PostHogReplayIntegration) -> Void)?
         }
     #endif
 

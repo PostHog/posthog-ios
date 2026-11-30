@@ -284,6 +284,24 @@ class PostHogReplayQueueTests {
         #expect(queue.bufferDepth == 1)
     }
 
+    @Test("a frame buffered after a mask turn-on clears the buffer is migrated")
+    func frameBufferedAfterMaskClearIsMigrated() async {
+        let queue = createReplayQueue()
+        mockDelegate.isBuffering = true
+        mockDelegate.currentMaskingGeneration = 0
+        queue.add(createTestEvent("old_mask"))
+
+        mockDelegate.currentMaskingGeneration = 1
+        queue.clearBuffer()
+        queue.add(createTestEvent("new_mask"))
+        #expect(queue.bufferDepth == 1)
+
+        #expect(queue.migrateBufferToQueue() == true)
+        #expect(queue.bufferDepth == 0)
+        await waitUntil { queue.depth == 1 }
+        #expect(queue.depth == 1)
+    }
+
     @Test("migrateBufferToQueue does nothing when buffer is empty")
     func migrateEmptyBuffer() {
         let queue = createReplayQueue()

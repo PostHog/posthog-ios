@@ -125,18 +125,48 @@ find_cli() {
     command -v "$name" 2>/dev/null
 }
 
-# Prefer hog. Fall back to posthog-cli so build phases on machines without hog keep uploading.
-# The install script puts hog in ~/.local/bin by default.
+# Succeeds when version $2 is version $1 or newer.
+version_at_least() {
+    local lowest
+    lowest=$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)
+    [ "$lowest" = "$1" ]
+}
+
+cli_version() {
+    "$1" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
+}
+
+# Prefer hog. Fall back to posthog-cli when hog is missing or older than MIN_HOG_VERSION, so a build
+# phase that uploads with posthog-cli today keeps uploading. The install script puts hog in
+# ~/.local/bin by default.
 PH_CLI_KIND="hog"
 PH_CLI_PATH=$(find_cli hog "${HOG_INSTALL_DIR:-}" "$HOME/.local/bin/hog")
+OLD_HOG_PATH=""
+OLD_HOG_VERSION=""
+if [ -n "$PH_CLI_PATH" ]; then
+    PH_CLI_VERSION=$(cli_version "$PH_CLI_PATH")
+    if [ -z "$PH_CLI_VERSION" ] || ! version_at_least "$MIN_HOG_VERSION" "$PH_CLI_VERSION"; then
+        OLD_HOG_PATH="$PH_CLI_PATH"
+        OLD_HOG_VERSION="${PH_CLI_VERSION:-unknown}"
+        PH_CLI_PATH=""
+    fi
+fi
 if [ -z "$PH_CLI_PATH" ]; then
     PH_CLI_KIND="posthog-cli"
     PH_CLI_PATH=$(find_cli posthog-cli "${POSTHOG_CLI_INSTALL_DIR:-}" "$HOME/.posthog/posthog-cli")
 fi
 
 if [ -z "$PH_CLI_PATH" ] || [ ! -x "$PH_CLI_PATH" ]; then
-    echo "error: hog not found. Install it with: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh"
+    if [ -n "$OLD_HOG_PATH" ]; then
+        echo "error: hog >= ${MIN_HOG_VERSION} required (found ${OLD_HOG_VERSION} at ${OLD_HOG_PATH}). Upgrade: hog upgrade"
+    else
+        echo "error: hog not found. Install it with: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh"
+    fi
     exit 1
+fi
+
+if [ -n "$OLD_HOG_PATH" ]; then
+    echo "warning: hog ${OLD_HOG_VERSION} at ${OLD_HOG_PATH} is older than ${MIN_HOG_VERSION}, so the upload uses posthog-cli. Run \`hog upgrade\` to upload with hog."
 fi
 
 # Xcode can start this phase before dsymutil finishes. Declaring the dSYM as an input can create
@@ -191,26 +221,11 @@ if [ -z "$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.dSYM' -type d 2>/dev/null)"
     exit 0
 fi
 
-# Succeeds when version $2 is version $1 or newer.
-version_at_least() {
-    local lowest
-    lowest=$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)
-    [ "$lowest" = "$1" ]
-}
-
-PH_CLI_VERSION=$("$PH_CLI_PATH" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)
 POSTHOG_CLI_SUPPORTS_INFO_PLIST=0
 
-if [ "$PH_CLI_KIND" = "hog" ]; then
-    if [ -z "$PH_CLI_VERSION" ]; then
-        echo "error: could not determine the hog version of $PH_CLI_PATH. Reinstall hog: brew install posthog/tap/hog, or npm install -g hog"
-        exit 1
-    fi
-    if ! version_at_least "$MIN_HOG_VERSION" "$PH_CLI_VERSION"; then
-        echo "error: hog >= ${MIN_HOG_VERSION} required (found ${PH_CLI_VERSION}). Upgrade: hog upgrade"
-        exit 1
-    fi
-else
+if [ "$PH_CLI_KIND" = "posthog-cli" ]; then
+    PH_CLI_VERSION=$(cli_version "$PH_CLI_PATH")
+
     # Enforce minimum posthog-cli version (required for --release-name / --release-version flags)
     MIN_POSTHOG_CLI_VERSION="0.7.7"
     if [ "${POSTHOG_SKIP_ON_CONFLICT}" = "1" ] || [ "${POSTHOG_FORCE}" = "1" ]; then

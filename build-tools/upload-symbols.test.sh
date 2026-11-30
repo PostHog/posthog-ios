@@ -549,8 +549,8 @@ test_falls_back_to_posthog_cli_without_hog() {
     assert_file_does_not_contain_line "$CLI_ARGS_FILE" "-o"
 }
 
-test_requires_supported_hog_version() {
-    create_fixture "old-hog"
+test_falls_back_to_posthog_cli_when_hog_is_old() {
+    create_fixture "old-hog-with-posthog-cli"
     write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
     TEST_INFOPLIST_FILE="Config/Info.plist"
     install_fake_hog
@@ -558,8 +558,23 @@ test_requires_supported_hog_version() {
 
     run_upload
 
-    [ "$STATUS" -eq 1 ] || fail "Expected an old hog to fail the build"
-    [[ "$OUTPUT" == *"hog >= ${SUPPORTED_HOG_VERSION} required (found ${OLD_HOG_VERSION})"* ]] || fail "Expected the minimum hog version error, got: $OUTPUT"
+    [ "$STATUS" -eq 0 ] || fail "Expected an old hog with posthog-cli to upload with posthog-cli, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "posthog-cli" ] || fail "Expected posthog-cli to run instead of an old hog"
+    [[ "$OUTPUT" == *"hog ${OLD_HOG_VERSION} at ${HOG_PATH} is older than ${SUPPORTED_HOG_VERSION}"*"hog upgrade"* ]] || fail "Expected the old hog note, got: $OUTPUT"
+}
+
+test_fails_when_hog_is_old_without_posthog_cli() {
+    create_fixture "old-hog-alone"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    rm "$HOME_DIR/.posthog/posthog-cli"
+    install_fake_hog
+    TEST_HOG_VERSION="$OLD_HOG_VERSION"
+
+    run_upload
+
+    [ "$STATUS" -eq 1 ] || fail "Expected an old hog without posthog-cli to fail the build"
+    [[ "$OUTPUT" == *"hog >= ${SUPPORTED_HOG_VERSION} required (found ${OLD_HOG_VERSION}"*"Upgrade: hog upgrade"* ]] || fail "Expected the minimum hog version error, got: $OUTPUT"
     [ ! -f "$CLI_ARGS_FILE" ] || fail "An old hog must not upload"
 }
 
@@ -642,7 +657,8 @@ test_requires_newer_cli_for_conflict_flags
 test_uploads_with_hog_when_installed
 test_finds_hog_in_install_dir
 test_falls_back_to_posthog_cli_without_hog
-test_requires_supported_hog_version
+test_falls_back_to_posthog_cli_when_hog_is_old
+test_fails_when_hog_is_old_without_posthog_cli
 test_maps_posthog_cli_variables_to_hog
 test_leaves_hog_key_unset_without_a_key
 test_passes_main_dsym_info_plist_to_hog_without_source_plist

@@ -978,10 +978,21 @@
                 return status
             }
 
+            // Layers are stamped one by one, so a mask flag can turn on between them.
+            let frameGenerations = wireframes.map(\.maskingGeneration)
+            guard let oldestGeneration = frameGenerations.min() else {
+                return
+            }
+
             PostHogReplayIntegration.dispatchQueue.async { [weak self] in
-                // A mask flag turned on after this frame was collected, so it may show content the
+                func maskTurnedOnSinceCollection() -> Bool {
+                    let current = self?.currentMaskingGeneration
+                    return frameGenerations.contains { $0 != current }
+                }
+
+                // A mask flag turned on after a layer was collected, so it may show content the
                 // config now masks (fail closed).
-                if wireframe.maskingGeneration != self?.currentMaskingGeneration {
+                if maskTurnedOnSinceCollection() {
                     hedgeLog("[Session Replay] Skipping snapshot: a mask flag turned on after it was collected")
                     return
                 }
@@ -1071,13 +1082,13 @@
                 snapshotsData.append(snapshotData)
 
                 // The render above takes a while, so check again right before queueing.
-                if wireframe.maskingGeneration != self?.currentMaskingGeneration {
+                if maskTurnedOnSinceCollection() {
                     hedgeLog("[Session Replay] Skipping snapshot: a mask flag turned on after it was collected")
                     return
                 }
 
                 // The capture reaches the replay queue on this thread, which reads the stamp there.
-                Self.withCaptureMaskingGeneration(wireframe.maskingGeneration) {
+                Self.withCaptureMaskingGeneration(oldestGeneration) {
                     postHog.capture(
                         "$snapshot",
                         properties: [

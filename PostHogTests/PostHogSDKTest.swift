@@ -488,6 +488,19 @@ final class PostHogSDKTests {
         #expect(queuedFiles() == 0)
     }
 
+    @Test("flushBeforeExit returns once the queued events are sent and deleted from disk")
+    func flushBeforeExitSendsAndDeletesQueuedEvents() {
+        server.reset(batchCount: 1)
+        let sut = getSut(flushAt: 1)
+        let queueFolder = PostHogStorage(sut.config).url(forKey: .queue)
+
+        sut.capture("$exception")
+
+        #expect(sut.flushBeforeExit(timeout: testRequestTimeout))
+        #expect((try? FileManager.default.contentsOfDirectory(atPath: queueFolder.path))?.count ?? 0 == 0)
+        #expect(getBatchedEvents(server).map(\.event) == ["$exception"])
+    }
+
     #if os(iOS)
         @Test("captures $recording_status and the queue size on every event and no replay debug bundle while replay is off")
         func capturesRecordingStatusWithoutReplayDebugBundleWhileReplayOff() throws {

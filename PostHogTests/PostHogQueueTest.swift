@@ -79,7 +79,8 @@ final class PostHogQueueTest {
     }
 
     private func getSut(flushAt: Int = 1, maxQueueSize: Int = 1000, maxBatchSize: Int = 50, maxRetries: Int = 3, sender: ControlledBatchSender? = nil,
-                        maxBatchBytes: Int? = nil, jitterUnit: @escaping () -> Double = { 0.5 }, afterUpload: (() -> Void)? = nil) -> PostHogQueue<PostHogEvent>
+                        maxBatchBytes: Int? = nil, reachability: Reachability? = nil, jitterUnit: @escaping () -> Double = { 0.5 },
+                        afterUpload: (() -> Void)? = nil) -> PostHogQueue<PostHogEvent>
     {
         let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
         config.flushAt = flushAt
@@ -115,7 +116,10 @@ final class PostHogQueueTest {
             isRetriableStatusCode: base.isRetriableStatusCode
         )
         // 0.5 is a jitter factor of 1, so backoff waits are exact unless a test injects its own.
-        let sut = PostHogQueue(config, storage, endpoint, nil, jitterUnit: jitterUnit)
+        let sut = PostHogQueue(config, storage, endpoint, reachability, jitterUnit: jitterUnit)
+        if reachability != nil {
+            sut.start(disableReachabilityForTesting: false, disableQueueTimerForTesting: true)
+        }
         // Only count capture requests from this fixture's queue: the stub and the activation hook are
         // process-global, so a stray request from another queue/SDK instance would otherwise shift
         // batchRequests.count and the request number the batchResponseHandler keys on.
@@ -371,6 +375,20 @@ final class PostHogQueueTest {
 
         #expect(sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout))
         #expect(sender.requestCount == 0)
+    }
+
+    @Test("flush before exit sends nothing while offline")
+    func flushBeforeExitSkipsWhileOffline() {
+        let reachability = Reachability(notificationQueue: nil, monitorsPaths: false)
+        reachability.update(.unavailable)
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, sender: sender, reachability: reachability)
+
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+
+        #expect(sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout))
+        #expect(sender.requestCount == 0)
+        #expect(sut.depth == 1)
     }
 
     @Test("flush before exit sends a backlog over the batch cap")

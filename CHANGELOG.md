@@ -1,5 +1,11 @@
 ## Next
 
+## 4.1.3
+
+### Patch Changes
+
+- ec6ebb3: Fix session replay screenshots dropping the app screen while a window such as React Native's `Alert` is shown above it.
+
 ## 4.1.2
 
 ### Patch Changes

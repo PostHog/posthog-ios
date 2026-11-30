@@ -307,3 +307,15 @@ private enum DataSize {
     static let chunk = 1 << 14
     static let stream = MemoryLayout<z_stream>.size
 }
+
+@_spi(PostHogInternal)
+public extension Data {
+    /// Gzips the receiver the way the SDK gzips its own request bodies: zlib's default level, with a
+    /// gzip header and trailer. Lets the React Native plugin compress posthog-react-native's capture
+    /// requests with the same code.
+    ///
+    /// SPI, not public API: no stability guarantees.
+    func posthogGzipped() throws -> Data {
+        try gzipped()
+    }
+}

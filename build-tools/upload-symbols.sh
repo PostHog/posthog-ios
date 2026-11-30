@@ -167,6 +167,8 @@ fi
 
 if [ -n "$OLD_HOG_PATH" ]; then
     echo "warning: hog ${OLD_HOG_VERSION} at ${OLD_HOG_PATH} is older than ${MIN_HOG_VERSION}, so the upload uses posthog-cli. Run \`hog upgrade\` to upload with hog."
+elif [ "$PH_CLI_KIND" = "posthog-cli" ]; then
+    echo "warning: posthog-cli is deprecated, and hog replaces it. Install hog so this script uploads with it: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh. Moving from posthog-cli: https://github.com/PostHog/posthog/blob/master/hog/MIGRATING.md"
 fi
 
 # Xcode can start this phase before dsymutil finishes. Declaring the dSYM as an input can create

@@ -547,6 +547,7 @@ test_falls_back_to_posthog_cli_without_hog() {
     assert_file_contains_line "$CLI_ARGS_FILE" "--main-dsym"
     assert_file_contains_line "$CLI_ARGS_FILE" "$DSYM_NAME"
     assert_file_does_not_contain_line "$CLI_ARGS_FILE" "-o"
+    [[ "$OUTPUT" == *"warning: posthog-cli is deprecated"*"install.sh"* ]] || fail "Expected the posthog-cli deprecation warning, got: $OUTPUT"
 }
 
 test_falls_back_to_posthog_cli_when_hog_is_old() {

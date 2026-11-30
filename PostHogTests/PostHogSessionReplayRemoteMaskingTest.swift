@@ -668,6 +668,35 @@
             #expect(sut.sessionReplayResolvedMasking() == ["maskAllTextInputs": true, "maskAllImages": true])
         }
 
+        @Test(
+            "without an installed replay integration the resolved masking includes the cached remote masking",
+            arguments: [
+                ("maskAllText", ["maskAllTextInputs": true, "maskAllImages": false]),
+                ("maskAllImages", ["maskAllTextInputs": false, "maskAllImages": true]),
+            ]
+        )
+        func resolvedMaskingUsesCachedRemoteWithoutReplay(key: String, expected: [String: Bool]) throws {
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = false
+            config.sessionReplayConfig.maskAllTextInputs = false
+            config.sessionReplayConfig.maskAllImages = false
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            config.preloadFeatureFlags = false
+            config.disableRemoteConfigForTesting = true
+            PostHogStorage(config).setDictionary(
+                forKey: .remoteConfig,
+                contents: remoteConfig(masking: ["mobile": [key: true]])
+            )
+            PostHogReplayIntegration.clearInstalls()
+
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+
+            #expect(sut.getReplayIntegration() == nil)
+            #expect(sut.sessionReplayResolvedMasking() == expected)
+        }
+
         @Test("mask turn-on wakes capture backoff")
         @MainActor
         func maskTurnOnWakesBackoff() async throws {

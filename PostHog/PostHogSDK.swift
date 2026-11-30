@@ -4063,17 +4063,18 @@ let maxRetryDelay = 30.0
 
         /// The session replay mask flags that capture applies now: each local flag, or the project's
         /// mobile masking setting from remote config when that turns the mask on.
-        /// Keys: `maskAllTextInputs`, `maskAllImages`. Falls back to the local flags when replay is not installed.
+        /// Keys: `maskAllTextInputs`, `maskAllImages`. When replay is not installed, resolves the local flags against the cached remote config.
         ///
         /// SPI, not public API: no stability guarantees.
         @_spi(PostHogInternal) public func sessionReplayResolvedMasking() -> [String: Bool] {
             if let resolved = replayIntegration?.resolvedMasking() {
                 return ["maskAllTextInputs": resolved.maskAllTextInputs, "maskAllImages": resolved.maskAllImages]
             }
-            return [
-                "maskAllTextInputs": config.sessionReplayConfig.maskAllTextInputs,
-                "maskAllImages": config.sessionReplayConfig.maskAllImages,
-            ]
+            let resolved = PostHogRemoteMasking.resolve(
+                local: (config.sessionReplayConfig.maskAllTextInputs, config.sessionReplayConfig.maskAllImages),
+                remote: PostHogRemoteMasking.parse(from: remoteConfig?.getRemoteConfig())
+            )
+            return ["maskAllTextInputs": resolved.maskAllTextInputs, "maskAllImages": resolved.maskAllImages]
         }
 
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers

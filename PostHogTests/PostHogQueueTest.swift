@@ -223,10 +223,11 @@ final class PostHogQueueTest {
         #expect(sender.requestCount == 1)
     }
 
-    @Test("flush before exit sends during a retry backoff, including the newest record")
+    @Test("flush before exit sends during a retry backoff, including the newest record, and stops when it fails")
     func flushBeforeExitIgnoresBackoff() async {
         let sender = ControlledBatchSender()
         let sut = getSut(flushAt: 1, sender: sender)
+        let returned = AsyncLatch()
 
         sut.add(PostHogEvent(event: "event", distinctId: "id"))
         await expectEventually({ sender.requestCount }, 1)
@@ -234,9 +235,70 @@ final class PostHogQueueTest {
         #expect(sut.pausedUntilForTesting != nil)
 
         sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
-        Task.detached { sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout) }
+        Task.detached {
+            sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout)
+            returned.signal()
+        }
         await expectEventually({ sender.requestCount }, 2)
         #expect(sender.batches.last?.map(\.event) == ["event", "$exception"])
+
+        sender.completeRequest(at: 1, with: PostHogUploadInfo(statusCode: 503, error: nil))
+        await expectSignaled(returned)
+        #expect(sender.requestCount == 2)
+        #expect(sut.depth == 2)
+    }
+
+    @Test("flush before exit sends the record that a flush in flight left out")
+    func flushBeforeExitSendsRecordMissedByFlushInFlight() async {
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, sender: sender)
+        let returned = AsyncLatch()
+
+        sut.add(PostHogEvent(event: "event", distinctId: "id"))
+        await expectEventually({ sender.requestCount }, 1)
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+        Task.detached {
+            sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout)
+            returned.signal()
+        }
+
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sender.requestCount }, 2)
+        #expect(sender.batches.last?.map(\.event) == ["$exception"])
+        #expect(!returned.isSignaled)
+
+        sender.completeRequest(at: 1, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectSignaled(returned)
+        #expect(sut.depth == 0)
+    }
+
+    @Test("flush before exit sends a backlog over the batch cap")
+    func flushBeforeExitSendsBacklogOverCap() async {
+        let sender = ControlledBatchSender()
+        let sut = getSut(flushAt: 1, maxBatchSize: 2, sender: sender)
+        let returned = AsyncLatch()
+
+        // A retry backoff holds the backlog, so only the exit call sends it.
+        sut.add(PostHogEvent(event: "first", distinctId: "id"))
+        await expectEventually({ sender.requestCount }, 1)
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 503, error: nil))
+        sut.add(PostHogEvent(event: "second", distinctId: "id"))
+        sut.add(PostHogEvent(event: "$exception", distinctId: "id"))
+        Task.detached {
+            sut.flushIfOverThresholdBeforeExit(timeout: testRequestTimeout)
+            returned.signal()
+        }
+
+        await expectEventually({ sender.requestCount }, 2)
+        #expect(sender.batches.last?.map(\.event) == ["first", "second"])
+        sender.completeRequest(at: 1, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sender.requestCount }, 3)
+        #expect(sender.batches.last?.map(\.event) == ["$exception"])
+        #expect(!returned.isSignaled)
+
+        sender.completeRequest(at: 2, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectSignaled(returned)
+        #expect(sut.depth == 0)
     }
 
     @Test("flush before exit gives up after the timeout")

@@ -407,17 +407,51 @@ class PostHogQueue<Record> {
     }
 
     /// Flushes like `flushIfOverThreshold()` for a process that is about to exit, and blocks the
-    /// caller until the request finishes or `timeout` passes. Matches posthog-android, whose queue
-    /// sends a fatal `$exception` synchronously: the record leaves the disk queue before the exit,
-    /// so the next launch doesn't send it again. Returns `false` only on timeout.
+    /// caller until the records queued before the call are sent or `timeout` passes. Matches
+    /// posthog-android, whose queue sends a fatal `$exception` synchronously: the record leaves the
+    /// disk queue before the exit, so the next launch doesn't send it again. Returns `false` only on
+    /// timeout; a failed request ends the wait with `true` and keeps its records queued.
     ///
-    /// Don't call it on the main thread: the wait lasts as long as the request.
+    /// Don't call it on the main thread: the wait lasts as long as the requests.
     @discardableResult
     func flushIfOverThresholdBeforeExit(timeout: TimeInterval) -> Bool {
-        guard isOverThreshold() else { return true }
-        let finished = DispatchSemaphore(value: 0)
-        flush(fatal: true, onFinish: { finished.signal() })
-        return finished.wait(timeout: .now() + timeout) == .success
+        let deadline = DispatchTime.now() + timeout
+        guard let target = fileQueue.newestId else { return true }
+
+        // Exiting before a flush in flight is acknowledged would resend its records on the next
+        // launch, even below `flushAt`. Its window may exclude `target`, so it doesn't end the wait.
+        let flushWasInFlight: Bool
+        switch waitForFlushInFlight(until: deadline) {
+        case .timedOut: return false
+        case .waited: flushWasInFlight = true
+        case .none: flushWasInFlight = false
+        }
+        guard flushWasInFlight || isOverThreshold() else { return true }
+
+        // One request can stop short of `target`: another flush may own the claim, or the backlog
+        // exceeds the batch cap. Send until `target` leaves the queue.
+        while fileQueue.contains(target) {
+            let oldest = fileQueue.oldestId
+            let finished = DispatchSemaphore(value: 0)
+            flush(fatal: true, onFinish: { finished.signal() })
+            guard finished.wait(timeout: deadline) == .success else { return false }
+            // The oldest record is still queued: the request failed or didn't start. Stop rather
+            // than resend it until the timeout.
+            if fileQueue.oldestId == oldest { return true }
+        }
+        return true
+    }
+
+    private enum FlushInFlightWait { case none, waited, timedOut }
+
+    private func waitForFlushInFlight(until deadline: DispatchTime) -> FlushInFlightWait {
+        let ended = DispatchSemaphore(value: 0)
+        let inFlight: Bool = isFlushingLock.withLock {
+            if isFlushing { flushEndWaiters.append { ended.signal() } }
+            return isFlushing
+        }
+        guard inFlight else { return .none }
+        return ended.wait(timeout: deadline) == .success ? .waited : .timedOut
     }
 
     private func isOverThreshold() -> Bool {
@@ -522,8 +556,7 @@ class PostHogQueue<Record> {
             // Atomically test-and-set the flushing flag. `withLock` returns
             // the closure value, so a `false` here means another flush is
             // already in flight and we bail out of the function — not just
-            // the closure. `onFinish` then waits for the flush in flight, which
-            // took the records added before this call.
+            // the closure. `onFinish` then runs when the flush in flight ends.
             let acquired: Bool = self.isFlushingLock.withLock {
                 self.flushEndWaiters.append(onFinish)
                 if self.isFlushing { return false }

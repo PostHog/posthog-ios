@@ -3612,6 +3612,8 @@ let maxRetryDelay = 30.0
         "$feature_flag_error",
         "$groups",
         "$process_person_profile",
+        // Ingestion skips GeoIP enrichment for an event that carries it. Dropping it would undo the disableGeoIp opt-out.
+        "$geoip_disable",
         // Legacy option properties, e.g. registered as super properties, so they still become options.
         "$cookieless_mode",
         "$ignore_sent_at",

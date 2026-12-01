@@ -1197,6 +1197,29 @@ final class PostHogSDKTests {
         sut.close()
     }
 
+    @Test("keeps $geoip_disable on minimal feature flag events when disableGeoIp is enabled")
+    func keepsGeoipDisableOnMinimalFeatureFlagEvents() throws {
+        server.minimalFlagCalledEvents = true
+        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
+        sut.config.disableGeoIp = true
+
+        waitForFeatureFlagsLoaded(server, sut)
+        #expect(sut.isFeatureEnabled("string-value") == true)
+
+        let events = getBatchedEvents(server)
+
+        #expect(events.count == 1)
+
+        let event = try #require(events.first)
+        #expect(event.event == "$feature_flag_called")
+        #expect(event.properties["$feature_flag_has_experiment"] as? Bool == false)
+        #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$geoip_disable"] as? Bool == true)
+
+        sut.reset()
+        sut.close()
+    }
+
     @Test("keeps session-attribution super properties but not $referrer on minimal feature flag events")
     func keepsSessionAttributionOnMinimalFeatureFlagEvents() throws {
         server.minimalFlagCalledEvents = true

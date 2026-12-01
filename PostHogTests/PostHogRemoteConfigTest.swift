@@ -900,6 +900,39 @@ enum PostHogRemoteConfigTest {
                 #expect(sut.isSessionReplayFlagActive() == false)
             }
 
+            @Test("a reset() during the linked flag report hands the load callback the post-reset result")
+            func resetDuringLinkedFlagReportHandsCallbackPostResetResult() async throws {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                var sut: PostHogRemoteConfig?
+                var didReset = false
+                sut = getSut(storage: storage) { _, _ in
+                    guard !didReset, let sut else { return }
+                    didReset = true
+                    sut.clear()
+                    self.server.featureFlags = ["post-reset-flag": true]
+                    sut.loadFeatureFlags(distinctId: "newDistinctId", anonymousId: "newAnonymousId", groups: [:])
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.returnReplayWithVariant = true
+                server.returnReplayWithMultiVariant = true
+                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
+
+                await reloadRemoteConfig(remoteConfig)
+
+                let result = await withCheckedContinuation { continuation in
+                    remoteConfig.loadFeatureFlags(distinctId: "distinctId", anonymousId: "anonymousId", groups: [:]) { result in
+                        continuation.resume(returning: result)
+                    }
+                }
+
+                #expect(didReset)
+                #expect(result.featureFlags?["post-reset-flag"] as? Bool == true)
+            }
+
             @Test("does not call featureFlagCalledCallback when sendFeatureFlagEvent is disabled")
             func doesNotCallFeatureFlagCalledCallbackWhenSendFeatureFlagEventDisabled() async {
                 let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")

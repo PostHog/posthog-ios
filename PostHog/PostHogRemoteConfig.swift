@@ -646,6 +646,11 @@ class PostHogRemoteConfig {
                 // so the linked flag report reads this response's flags, metadata, and loaded state.
                 #if os(iOS)
                     self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
+                    // The report runs beforeSend, which can call reset().
+                    if self.isStaleFeatureFlagsLoad(generation) {
+                        self.releaseStaleFeatureFlagsLoad(callback: callback)
+                        return
+                    }
                 #endif
 
                 self.notifyFeatureFlagsAndRelease(loadedFeatureFlags, generation: generation)

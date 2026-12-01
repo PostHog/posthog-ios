@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.3
+
+### Patch Changes
+
+- 48072ee: Session replay's linked flag `$feature_flag_called` event now reports the fresh `/flags` response's flag metadata and `$used_bootstrap_value: false`, not the bootstrapped state.
+
 ## 4.2.2
 
 ### Patch Changes

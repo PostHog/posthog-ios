@@ -186,8 +186,15 @@ write_plist() {
 EOF
 }
 
-# Extra NAME=value arguments are passed to the script's environment.
+# Extra NAME=value arguments are passed to the script's environment. TEST_DEFAULT_SEARCH_PATH=1 leaves
+# POSTHOG_CLI_SEARCH_PATH unset, so the script adds its default folders to PATH.
 run_upload() {
+    local search_path=(POSTHOG_CLI_SEARCH_PATH=)
+
+    if [ -n "${TEST_DEFAULT_SEARCH_PATH:-}" ]; then
+        search_path=(-u POSTHOG_CLI_SEARCH_PATH)
+    fi
+
     set +e
     OUTPUT=$(env \
         -u HOG_PERSONAL_API_KEY -u HOG_PROJECT_ID -u HOG_HOST -u HOG_INSTALL_DIR -u HOG_DRY_RUN \
@@ -198,8 +205,8 @@ run_upload() {
         -u HOG_RATE_LIMIT -u HOG_UPLOAD_CONCURRENCY -u HOG_RELEASE_MODE -u HOG_HOME \
         -u POSTHOG_CLIENT_RATE_LIMIT -u POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY \
         -u POSTHOG_RELEASE_MODE -u POSTHOG_HOME \
+        "${search_path[@]}" \
         HOME="$HOME_DIR" \
-        POSTHOG_CLI_SEARCH_PATH="" \
         PATH="$FAKE_BIN:/usr/bin:/bin" \
         CONFIGURATION="$TEST_CONFIGURATION" \
         DEBUG_INFORMATION_FORMAT="$TEST_DEBUG_INFORMATION_FORMAT" \
@@ -993,6 +1000,81 @@ test_prefers_hog_on_path_over_the_install_script_location() {
     [ "$(cat "$CLI_PATH_FILE")" = "$FAKE_BIN/hog" ] || fail "Expected hog on PATH to win over ~/.local/bin/hog, got: $(cat "$CLI_PATH_FILE")"
 }
 
+# Succeeds when a hog outside the fixture is reachable from the folders the script adds to PATH,
+# where a test that needs no hog would find it.
+machine_has_hog() {
+    local dir
+    local npm_prefix
+
+    for dir in /usr/local/bin /opt/homebrew/bin /opt/homebrew/Cellar/nvm/*/versions/node/*/bin; do
+        [ -x "$dir/hog" ] && return 0
+    done
+    npm_prefix=$(PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" npm prefix -g 2>/dev/null) || return 1
+    [ -n "$npm_prefix" ] && [ -x "$npm_prefix/bin/hog" ]
+}
+
+# Installs a fake CLI named $1 in an older nvm Node version's bin folder in the fixture home.
+install_nvm_cli() {
+    local path="${HOME_DIR}/.nvm/versions/node/v20.0.0/bin/$1"
+
+    if [ "$1" = "hog" ]; then
+        install_fake_hog "$path"
+    else
+        mkdir -p "$(dirname "$path")"
+        cp "$HOME_DIR/.posthog/posthog-cli" "$path"
+    fi
+}
+
+test_prefers_the_callers_cli_over_nvm() {
+    create_fixture "hog-on-path-over-nvm"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog "$FAKE_BIN/hog"
+    install_nvm_cli hog
+
+    TEST_DEFAULT_SEARCH_PATH=1 run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$FAKE_BIN/hog" ] || fail "Expected hog on the caller's PATH to win over nvm, got: $(cat "$CLI_PATH_FILE")"
+
+    create_fixture "hog-in-local-bin-over-nvm"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    install_nvm_cli hog
+
+    TEST_DEFAULT_SEARCH_PATH=1 run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$HOG_PATH" ] || fail "Expected ~/.local/bin/hog to win over nvm, got: $(cat "$CLI_PATH_FILE")"
+
+    if machine_has_hog; then
+        echo "note: skipping the posthog-cli over nvm cases, because this machine has hog installed"
+        return
+    fi
+
+    create_fixture "posthog-cli-home-over-nvm"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_nvm_cli posthog-cli
+
+    TEST_DEFAULT_SEARCH_PATH=1 run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$HOME_DIR/.posthog/posthog-cli" ] || fail "Expected ~/.posthog/posthog-cli to win over nvm, got: $(cat "$CLI_PATH_FILE")"
+
+    create_fixture "posthog-cli-on-path-over-nvm"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_nvm_cli posthog-cli
+    mv "$HOME_DIR/.posthog/posthog-cli" "$FAKE_BIN/posthog-cli"
+
+    TEST_DEFAULT_SEARCH_PATH=1 run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$FAKE_BIN/posthog-cli" ] || fail "Expected posthog-cli on the caller's PATH to win over nvm, got: $(cat "$CLI_PATH_FILE")"
+}
+
 test_finds_posthog_cli_in_install_dir() {
     create_fixture "posthog-cli-install-dir"
     write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
@@ -1110,6 +1192,7 @@ test_copies_the_dotenv_file_only_when_it_needs_translating
 test_cleans_up_when_interrupted
 test_uploads_with_hog_under_bin_sh
 test_prefers_hog_on_path_over_the_install_script_location
+test_prefers_the_callers_cli_over_nvm
 test_finds_posthog_cli_in_install_dir
 test_maps_every_posthog_cli_variable_to_hog
 test_leaves_release_mode_unmapped_for_dsyms

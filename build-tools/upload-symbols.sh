@@ -85,15 +85,19 @@ MIGRATION_GUIDE_URL="https://posthog.com/docs/cli/migrating"
 HOG_EXIT_NEEDS_PERSON=3
 
 # Xcode runs build phases without the user's shell profile and with a minimal PATH. npm installs both
-# CLIs as Node scripts, so node has to be on PATH as well as the CLI. POSTHOG_CLI_SEARCH_PATH replaces
-# these folders so the tests don't find the CLIs installed on the machine.
+# CLIs as Node scripts, so node has to be on PATH as well as the CLI. These folders go after the
+# caller's PATH, and nvm's last, so a CLI the caller pins, such as with PostHog/setup-hog, or one in
+# ~/.local/bin or ~/.posthog wins over an older one an nvm Node version still holds.
+# POSTHOG_CLI_SEARCH_PATH replaces these folders so the tests don't find the CLIs installed on the
+# machine.
 if [ -n "${POSTHOG_CLI_SEARCH_PATH+set}" ]; then
     export PATH="${PATH}${POSTHOG_CLI_SEARCH_PATH:+:$POSTHOG_CLI_SEARCH_PATH}"
 else
+    NVM_PATH=""
     for dir in "$HOME/.nvm/versions/node"/*/bin /opt/homebrew/Cellar/nvm/*/versions/node/*/bin; do
-        [ -d "$dir" ] && PATH="$dir:$PATH"
+        [ -d "$dir" ] && NVM_PATH="$dir${NVM_PATH:+:$NVM_PATH}"
     done
-    export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog"
+    export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog${NVM_PATH:+:$NVM_PATH}"
 fi
 
 # Prints the path of the CLI named $1. Looks in the folder $2 when it is set, then on PATH, at $3, and

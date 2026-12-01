@@ -1050,6 +1050,16 @@ test_prefers_the_callers_cli_over_nvm() {
 
     [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
     [ "$(cat "$CLI_PATH_FILE")" = "$FAKE_BIN/posthog-cli" ] || fail "Expected posthog-cli on the caller's PATH to win over nvm, got: $(cat "$CLI_PATH_FILE")"
+
+    create_fixture "hog-only-in-nvm"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_nvm_cli hog
+
+    run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected hog in nvm to upload when no other hog exists, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$HOME_DIR/.nvm/versions/node/v20.0.0/bin/hog" ] || fail "Expected hog from nvm to run, got: $(cat "$CLI_PATH_FILE")"
 }
 
 test_finds_posthog_cli_in_install_dir() {

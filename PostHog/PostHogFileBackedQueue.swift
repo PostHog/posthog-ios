@@ -30,6 +30,20 @@ class PostHogFileBackedQueue {
         itemsLock.withLock { items.count }
     }
 
+    /// The id of the oldest entry, or `nil` when empty.
+    var oldestId: String? {
+        itemsLock.withLock { items.first }
+    }
+
+    /// The id of the newest entry, or `nil` when empty.
+    var newestId: String? {
+        itemsLock.withLock { items.last }
+    }
+
+    func contains(_ id: String) -> Bool {
+        itemsLock.withLock { items.contains(id) }
+    }
+
     /// Total size of the stored files. Tracked only when `maxBytes` or `trackBytes` is set, 0 otherwise.
     var byteCount: Int {
         itemsLock.withLock { totalBytes }

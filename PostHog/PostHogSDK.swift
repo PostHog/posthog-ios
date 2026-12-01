@@ -1000,6 +1000,37 @@ let maxRetryDelay = 30.0
         pushSubscriptionHandler?.retryIfNeeded()
     }
 
+    /// Sends queued analytics events for a process that is about to exit, and blocks until the
+    /// requests finish or `timeout` passes.
+    ///
+    /// For wrappers that capture a fatal `$exception` right before the app is terminated, such as
+    /// React Native's fatal JS errors. Without the wait, the app can exit after the server received
+    /// the event but before it left the disk queue, so the next launch sends it again. posthog-android
+    /// sends a fatal `$exception` synchronously the same way.
+    ///
+    /// It flushes only when the queue holds `flushAt` events or a flush is already running, then sends
+    /// until every event queued before the call has been sent. It ignores a retry backoff (not a
+    /// missing connection) and stops early if a request fails. Don't call it on the main thread.
+    ///
+    /// SPI, not public API: no stability guarantees.
+    ///
+    /// ```swift
+    /// @_spi(PostHogInternal) import PostHog
+    ///
+    /// PostHogSDK.shared.capture("$exception", properties: ["$exception_level": "fatal"])
+    /// PostHogSDK.shared.flushBeforeExit(timeout: 1.5)
+    /// ```
+    ///
+    /// - Parameter timeout: The longest the call blocks, in seconds.
+    /// - Returns: `false` if `timeout` passed before the flush finished, otherwise `true`.
+    @_spi(PostHogInternal) @discardableResult
+    public func flushBeforeExit(timeout: TimeInterval) -> Bool {
+        if !isEnabled() {
+            return true
+        }
+        return queue?.flushIfOverThresholdBeforeExit(timeout: timeout) ?? true
+    }
+
     func surveyEventDistinctId(generation: String?) -> String? {
         guard let storage else { return nil }
         let snapshot = storage.withSurveyState { currentGeneration -> (epoch: String, distinctId: String?)? in

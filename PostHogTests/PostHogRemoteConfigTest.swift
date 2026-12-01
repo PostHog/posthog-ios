@@ -1317,6 +1317,83 @@ enum PostHogRemoteConfigTest {
 
                 #expect(recorder.keys == ["flag-a", "flag-a"])
             }
+
+            @Test("trigger group flag leg report after a flags response sees the committed flags, not the bootstrap")
+            func triggerGroupFlagLegReportAfterFlagsResponseSeesCommittedFlags() async throws {
+                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.bootstrap = PostHogBootstrapConfig(featureFlags: ["recording-platform-check": "ios"], featureFlagPayloads: nil)
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                struct Report {
+                    let value: String?
+                    let usedBootstrapValue: Bool?
+                    let requestId: String?
+                    let flagId: Int?
+                }
+                var reports: [Report] = []
+                var sut: PostHogRemoteConfig?
+                sut = getSut(storage: storage, config: config) { flagKey, flagValue in
+                    let details = sut?.getFeatureFlagDetails(flagKey) as? [String: Any]
+                    let metadata = details?["metadata"] as? [String: Any]
+                    reports.append(Report(
+                        value: flagValue as? String,
+                        usedBootstrapValue: sut?.getBootstrapCallMetadata(flagKey)?.usedBootstrapValue,
+                        requestId: sut?.lastRequestId,
+                        flagId: metadata?["id"] as? Int
+                    ))
+                }
+                let remoteConfig = try #require(sut)
+
+                server.version = 4
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "recording-platform-check")]
+
+                await reloadRemoteConfig(remoteConfig)
+                let beforeFlags = try #require(reports.last)
+                #expect(beforeFlags.value == "ios")
+                #expect(beforeFlags.usedBootstrapValue == true)
+
+                await loadFeatureFlags(remoteConfig)
+                let afterFlags = try #require(reports.last)
+                #expect(reports.count == 2)
+                #expect(afterFlags.value == "web")
+                #expect(afterFlags.usedBootstrapValue == false)
+                #expect(afterFlags.requestId == "0f801b5b-0776-42ca-b0f7-8375c95730bf")
+                #expect(afterFlags.flagId == 6)
+            }
+
+            @Test("a reset() during the trigger group flag leg report hands the load callback the post-reset result")
+            func resetDuringTriggerGroupFlagLegReportHandsCallbackPostResetResult() async throws {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                var sut: PostHogRemoteConfig?
+                var didReset = false
+                sut = getSut(storage: storage) { _, _ in
+                    guard !didReset, let sut else { return }
+                    didReset = true
+                    sut.clear()
+                    self.server.featureFlags = ["post-reset-flag": true]
+                    sut.loadFeatureFlags(distinctId: "newDistinctId", anonymousId: "newAnonymousId", groups: [:])
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "recording-platform-check")]
+
+                await reloadRemoteConfig(remoteConfig)
+
+                let result = await withCheckedContinuation { continuation in
+                    remoteConfig.loadFeatureFlags(distinctId: "distinctId", anonymousId: "anonymousId", groups: [:]) { result in
+                        continuation.resume(returning: result)
+                    }
+                }
+
+                #expect(didReset)
+                #expect(result.featureFlags?["post-reset-flag"] as? Bool == true)
+            }
         }
     #endif
 

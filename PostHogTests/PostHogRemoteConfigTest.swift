@@ -753,25 +753,7 @@ enum PostHogRemoteConfigTest {
                 let storage = PostHogStorage(config)
                 defer { storage.reset() }
 
-                final class Probe {
-                    var sut: PostHogRemoteConfig?
-                    private let lock = NSLock()
-                    private var acquired = 0
-                    private var timedOut = 0
-                    func note(acquiredInTime: Bool) {
-                        lock.withLock {
-                            if acquiredInTime {
-                                acquired += 1
-                            } else {
-                                timedOut += 1
-                            }
-                        }
-                    }
-
-                    var acquiredCount: Int { lock.withLock { acquired } }
-                    var timedOutCount: Int { lock.withLock { timedOut } }
-                }
-                let probe = Probe()
+                let probe = LockProbe()
                 let sut = getSut(storage: storage) { _, _ in
                     let entered = DispatchSemaphore(value: 0)
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -1074,6 +1056,25 @@ enum PostHogRemoteConfigTest {
                 #expect(sut.isSessionReplayFlagActive() == false)
             }
 
+            final class LockProbe: @unchecked Sendable {
+                var sut: PostHogRemoteConfig?
+                private let lock = NSLock()
+                private var acquired = 0
+                private var timedOut = 0
+                func note(acquiredInTime: Bool) {
+                    lock.withLock {
+                        if acquiredInTime {
+                            acquired += 1
+                        } else {
+                            timedOut += 1
+                        }
+                    }
+                }
+
+                var acquiredCount: Int { lock.withLock { acquired } }
+                var timedOutCount: Int { lock.withLock { timedOut } }
+            }
+
             final class ExposureRecorder: @unchecked Sendable {
                 private let lock = NSLock()
                 private var entries: [(key: String, value: Any?)] = []
@@ -1251,25 +1252,7 @@ enum PostHogRemoteConfigTest {
 
             @Test("trigger group flag callback does not run while sessionReplayLock is held")
             func triggerGroupFlagCallbackDoesNotRunUnderSessionReplayLock() async {
-                final class Probe: @unchecked Sendable {
-                    var sut: PostHogRemoteConfig?
-                    private let lock = NSLock()
-                    private var acquired = 0
-                    private var timedOut = 0
-                    func note(acquiredInTime: Bool) {
-                        lock.withLock {
-                            if acquiredInTime {
-                                acquired += 1
-                            } else {
-                                timedOut += 1
-                            }
-                        }
-                    }
-
-                    var acquiredCount: Int { lock.withLock { acquired } }
-                    var timedOutCount: Int { lock.withLock { timedOut } }
-                }
-                let probe = Probe()
+                let probe = LockProbe()
                 server.returnReplay = true
                 server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a")]
                 server.featureFlags = ["flag-a": true]

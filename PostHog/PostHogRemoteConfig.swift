@@ -722,12 +722,13 @@ class PostHogRemoteConfig {
             let parsed = parseTriggerGroupsConfig(recordingConfig)
             // Push the groups before publishing them, so a reader that sees v2 in effect never
             // evaluates an evaluator still holding no or stale groups.
-            triggerGroupsEvaluator.onConfig(parsed?.groups ?? [])
+            let groups = parsed?.groups ?? []
+            triggerGroupsEvaluator.onConfig(groups)
             sessionRecordingTriggerGroups = parsed
-            return triggerGroupFlagExposures(parsed?.groups ?? [], featureFlags: featureFlags)
+            return triggerGroupFlagExposures(groups, featureFlags: featureFlags)
         }
 
-        /// One exposure per distinct group flag, so a flag shared by several groups is reported once.
+        /// React Native evaluates trigger groups in its JS layer, so native reports none of them.
         private func triggerGroupFlagExposures(_ groups: [PostHogTriggerGroup], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
             guard config.sendFeatureFlagEvent, postHogSdkName != "posthog-react-native" else { return [] }
             var seen = Set<String>()

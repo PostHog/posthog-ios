@@ -165,7 +165,7 @@ if [ -z "$PH_CLI_PATH" ] || [ ! -x "$PH_CLI_PATH" ]; then
 fi
 
 if [ "$PH_CLI_KIND" = "posthog-cli" ]; then
-    POSTHOG_CLI_DEPRECATION="warning: posthog-cli is deprecated and has been replaced by hog. You can upgrade by following ${MIGRATION_GUIDE_URL}."
+    POSTHOG_CLI_DEPRECATION="warning: [PostHog] posthog-cli is deprecated and replaced by hog, PostHog's new CLI. Install hog to keep uploading: ${MIGRATION_GUIDE_URL}"
     if [ "$OIDC_CI_PROVIDER" = "GitHub Actions" ]; then
         POSTHOG_CLI_DEPRECATION="${POSTHOG_CLI_DEPRECATION} In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its OIDC token instead of a personal API key."
     fi

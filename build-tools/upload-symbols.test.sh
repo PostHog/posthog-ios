@@ -47,7 +47,7 @@ oidc_hint() {
     echo "warning: [PostHog] This build runs in $1, which can upload with the job's OIDC token instead of a personal API key. Run \`hog ci setup --scope error_tracking:write\` once in the repository, then remove the key. Migration guide: https://posthog.com/docs/cli/migrating"
 }
 
-POSTHOG_CLI_DEPRECATION="warning: posthog-cli is deprecated and has been replaced by hog. You can upgrade by following https://posthog.com/docs/cli/migrating."
+POSTHOG_CLI_DEPRECATION="warning: [PostHog] posthog-cli is deprecated and replaced by hog, PostHog's new CLI. Install hog to keep uploading: https://posthog.com/docs/cli/migrating"
 SETUP_HOG_SENTENCE="In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its OIDC token instead of a personal API key."
 
 assert_file_does_not_contain_line() {

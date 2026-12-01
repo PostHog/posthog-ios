@@ -75,6 +75,7 @@ create_fixture() {
     CLI_ENV_FILE="${FIXTURE_DIR}/cli-env"
     CLI_NAME_FILE="${FIXTURE_DIR}/cli-name"
     CLI_DOTENV_FILE="${FIXTURE_DIR}/cli-dotenv"
+    CLI_PATH_FILE="${FIXTURE_DIR}/cli-path"
     HOG_PATH="${HOME_DIR}/.local/bin/hog"
     DWARFDUMP_ATTEMPTS="${FIXTURE_DIR}/dwarfdump-attempts"
     LSOF_ATTEMPTS="${FIXTURE_DIR}/lsof-attempts"
@@ -105,6 +106,7 @@ if [ "$1" = "--version" ]; then
     exit 0
 fi
 printf 'posthog-cli' > "$TEST_CLI_NAME_FILE"
+printf '%s' "$0" > "$TEST_CLI_PATH_FILE"
 printf '%s\n' "$@" > "$TEST_CLI_ARGS_FILE"
 EOF
     chmod +x "$HOME_DIR/.posthog/posthog-cli"
@@ -141,10 +143,16 @@ if [ "$1" = "--version" ]; then
     exit 0
 fi
 printf 'hog' > "$TEST_CLI_NAME_FILE"
+printf '%s' "$0" > "$TEST_CLI_PATH_FILE"
 printf '%s\n' "$@" > "$TEST_CLI_ARGS_FILE"
 env | grep '^HOG_' | sort > "$TEST_CLI_ENV_FILE"
 if [ -n "$HOG_DOTENV_FILE" ]; then
     cat "$HOG_DOTENV_FILE" > "$TEST_CLI_DOTENV_FILE"
+fi
+# Stands in for Ctrl-C, which reaches the script and hog together.
+if [ "${TEST_HOG_INTERRUPT:-}" = "1" ]; then
+    kill -INT "$PPID"
+    kill -INT $$
 fi
 exit "$TEST_HOG_EXIT"
 EOF
@@ -187,6 +195,9 @@ run_upload() {
         -u POSTHOG_CLI_HOST -u POSTHOG_CLI_INSTALL_DIR -u POSTHOG_CLI_DRY_RUN \
         -u DEPOT_JOB_URL -u GITHUB_ACTIONS -u GITLAB_CI -u CI_SERVER_URL \
         -u HOG_DOTENV_FILE -u POSTHOG_CLI_DOTENV_FILE \
+        -u HOG_RATE_LIMIT -u HOG_UPLOAD_CONCURRENCY -u HOG_RELEASE_MODE -u HOG_HOME \
+        -u POSTHOG_CLIENT_RATE_LIMIT -u POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY \
+        -u POSTHOG_RELEASE_MODE -u POSTHOG_HOME \
         HOME="$HOME_DIR" \
         POSTHOG_CLI_SEARCH_PATH="" \
         PATH="$FAKE_BIN:/usr/bin:/bin" \
@@ -219,11 +230,12 @@ run_upload() {
         TEST_CLI_ENV_FILE="$CLI_ENV_FILE" \
         TEST_CLI_NAME_FILE="$CLI_NAME_FILE" \
         TEST_CLI_DOTENV_FILE="$CLI_DOTENV_FILE" \
+        TEST_CLI_PATH_FILE="$CLI_PATH_FILE" \
         TEST_HOG_VERSION_MARKER="$HOG_VERSION_MARKER" \
         TEST_PRE_RELEASE_HOG_VERSION="$PRE_RELEASE_HOG_VERSION" \
         TEST_HOG_EXIT="$TEST_HOG_EXIT" \
         "$@" \
-        bash ${TEST_BASH_XTRACE:+-x} "$UPLOAD_SCRIPT" 2>&1)
+        "${TEST_SHELL:-bash}" ${TEST_BASH_XTRACE:+-x} "$UPLOAD_SCRIPT" 2>&1)
     STATUS=$?
     set -e
 }
@@ -776,6 +788,60 @@ test_fills_unset_release_fields_from_main_dsym_plist_for_hog() {
     [ "$(sed -n '/^--build$/{n;p;}' "$CLI_ARGS_FILE")" = "77" ] || fail "Expected the build the source plist lacks from the dSYM plist, got: $(cat "$CLI_ARGS_FILE")"
 }
 
+# Moves the fixture's app dSYM to $1 and writes the release fields 3.0.0 and 77 in its Info.plist,
+# next to a framework dSYM with other fields that sorts first.
+move_app_dsym_beside_a_framework() {
+    local destination="$1"
+
+    write_plist "${DSYM_FOLDER}/${DSYM_NAME}/Contents/Info.plist" "3.0.0" "77" "com.example.app"
+    mkdir -p "$(dirname "$destination")" "$DSYM_FOLDER/AFoo.framework.dSYM/Contents"
+    write_plist "$DSYM_FOLDER/AFoo.framework.dSYM/Contents/Info.plist" "0.1.0" "1" "com.dep.foo"
+    mv "${DSYM_FOLDER}/${DSYM_NAME}" "$destination"
+}
+
+assert_release_from_app_dsym() {
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(sed -n '/^--release-name$/{n;p;}' "$CLI_ARGS_FILE")" = "com.example.app" ] || fail "Expected the release name from the app dSYM, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '/^--release-version$/{n;p;}' "$CLI_ARGS_FILE")" = "3.0.0" ] || fail "Expected the version from the app dSYM, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '/^--build$/{n;p;}' "$CLI_ARGS_FILE")" = "77" ] || fail "Expected the build from the app dSYM, got: $(cat "$CLI_ARGS_FILE")"
+}
+
+test_finds_a_symlinked_or_nested_main_dsym() {
+    create_fixture "hog-symlinked-main-dsym"
+    TEST_INFOPLIST_FILE=""
+    install_fake_hog
+    move_app_dsym_beside_a_framework "${FIXTURE_DIR}/elsewhere/${DSYM_NAME}"
+    ln -s "${FIXTURE_DIR}/elsewhere/${DSYM_NAME}" "${DSYM_FOLDER}/${DSYM_NAME}"
+
+    run_upload DWARF_DSYM_FILE_NAME="" PRODUCT_BUNDLE_IDENTIFIER="" MARKETING_VERSION="" CURRENT_PROJECT_VERSION=""
+
+    assert_release_from_app_dsym
+    assert_file_contains_line "$CLI_ARGS_FILE" "${DSYM_FOLDER}/${DSYM_NAME}"
+
+    create_fixture "hog-nested-main-dsym"
+    TEST_INFOPLIST_FILE=""
+    install_fake_hog
+    move_app_dsym_beside_a_framework "${DSYM_FOLDER}/nested/${DSYM_NAME}"
+
+    run_upload EXECUTABLE_NAME="" PRODUCT_BUNDLE_IDENTIFIER="" MARKETING_VERSION="" CURRENT_PROJECT_VERSION=""
+
+    assert_release_from_app_dsym
+}
+
+test_uploads_a_folder_that_holds_only_symlinked_dsyms() {
+    create_fixture "symlinked-dsyms-only"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    mkdir -p "${FIXTURE_DIR}/elsewhere"
+    mv "${DSYM_FOLDER}/${DSYM_NAME}" "${FIXTURE_DIR}/elsewhere/${DSYM_NAME}"
+    ln -s "${FIXTURE_DIR}/elsewhere/${DSYM_NAME}" "${DSYM_FOLDER}/${DSYM_NAME}"
+
+    run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the upload to succeed, got status $STATUS: $OUTPUT"
+    [ -f "$CLI_ARGS_FILE" ] || fail "Expected posthog-cli to upload a symlinked dSYM, got: $OUTPUT"
+}
+
 test_passes_only_dsym_bundles_to_hog() {
     create_fixture "hog-bundles-only"
     write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
@@ -844,6 +910,156 @@ test_translates_legacy_names_in_the_mapped_dotenv_file() {
     assert_file_does_not_contain_line "$CLI_DOTENV_FILE" "HOG_PERSONAL_API_KEY=phx_legacy_key"
 }
 
+test_treats_empty_hog_entries_in_the_dotenv_file_as_unset() {
+    create_fixture "hog-legacy-dotenv-empty-hog-names"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    local dotenv="${FIXTURE_DIR}/posthog.env"
+    printf 'HOG_PERSONAL_API_KEY=\nHOG_PROJECT_ID=""\nHOG_HOST= \x27  \x27 \nPOSTHOG_CLI_API_KEY=phx_legacy_key\nPOSTHOG_CLI_PROJECT_ID=42\nPOSTHOG_CLI_HOST=https://legacy.example.com\n' > "$dotenv"
+
+    run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(grep '^HOG_PERSONAL_API_KEY=' "$CLI_DOTENV_FILE" | tail -n1)" = "HOG_PERSONAL_API_KEY=phx_legacy_key" ] || fail "Expected the legacy key after the empty HOG_ entry, got: $(cat "$CLI_DOTENV_FILE")"
+    [ "$(grep '^HOG_PROJECT_ID=' "$CLI_DOTENV_FILE" | tail -n1)" = "HOG_PROJECT_ID=42" ] || fail "Expected the legacy project after the quoted empty HOG_ entry"
+    [ "$(grep '^HOG_HOST=' "$CLI_DOTENV_FILE" | tail -n1)" = "HOG_HOST=https://legacy.example.com" ] || fail "Expected the legacy host after the blank HOG_ entry"
+}
+
+test_copies_the_dotenv_file_only_when_it_needs_translating() {
+    create_fixture "hog-legacy-dotenv-complete"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    local dotenv="${FIXTURE_DIR}/posthog.env"
+    local temp_dir="${FIXTURE_DIR}/tmp"
+    mkdir -p "$temp_dir"
+    printf 'HOG_PERSONAL_API_KEY=phx_hog_key\nHOG_PROJECT_ID=7\nHOG_HOST=https://hog.example.com\nPOSTHOG_CLI_API_KEY=phx_legacy_key\nPOSTHOG_CLI_PROJECT_ID=8\n' > "$dotenv"
+
+    run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv" TMPDIR="$temp_dir"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_DOTENV_FILE=$dotenv"
+    assert_output_lacks "POSTHOG_CLI_API_KEY is a posthog-cli variable"
+    [ -z "$(ls -A "$temp_dir")" ] || fail "Expected no temporary files to remain"
+}
+
+test_cleans_up_when_interrupted() {
+    create_fixture "hog-interrupted"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    local dotenv="${FIXTURE_DIR}/posthog.env"
+    local temp_dir="${FIXTURE_DIR}/tmp"
+    mkdir -p "$temp_dir"
+    printf 'POSTHOG_CLI_API_KEY=phx_legacy_key\nPOSTHOG_CLI_PROJECT_ID=8\n' > "$dotenv"
+
+    run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv" TMPDIR="$temp_dir" TEST_HOG_INTERRUPT=1
+
+    [ "$STATUS" -eq 130 ] || fail "Expected an interrupted upload to exit with 130, got status $STATUS: $OUTPUT"
+    [ -s "$CLI_DOTENV_FILE" ] || fail "Expected hog to read the translated copy before the interrupt"
+    [ -z "$(ls -A "$temp_dir")" ] || fail "Expected the translated copy to be removed after an interrupt"
+}
+
+test_uploads_with_hog_under_bin_sh() {
+    create_fixture "hog-bin-sh"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    mkdir -p "$DSYM_FOLDER/Example Kit.framework.dSYM"
+    local dotenv="${FIXTURE_DIR}/posthog.env"
+    printf 'POSTHOG_CLI_API_KEY=phx_legacy_key\nPOSTHOG_CLI_PROJECT_ID=8\n' > "$dotenv"
+
+    TEST_SHELL=/bin/sh run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv" POSTHOG_CLI_HOST="https://old.example.com" GITHUB_ACTIONS="true"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload under /bin/sh to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "hog" ] || fail "Expected hog to run under /bin/sh"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$DSYM_FOLDER/Example Kit.framework.dSYM"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$DSYM_FOLDER/$DSYM_NAME"
+    assert_file_contains_line "$CLI_DOTENV_FILE" "HOG_PERSONAL_API_KEY=phx_legacy_key"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_HOST=https://old.example.com"
+}
+
+test_prefers_hog_on_path_over_the_install_script_location() {
+    create_fixture "hog-on-path"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    install_fake_hog "$FAKE_BIN/hog"
+
+    run_upload
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$FAKE_BIN/hog" ] || fail "Expected hog on PATH to win over ~/.local/bin/hog, got: $(cat "$CLI_PATH_FILE")"
+}
+
+test_finds_posthog_cli_in_install_dir() {
+    create_fixture "posthog-cli-install-dir"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    local install_dir="${FIXTURE_DIR}/custom cli"
+    mkdir -p "$install_dir"
+    mv "$HOME_DIR/.posthog/posthog-cli" "$install_dir/posthog-cli"
+
+    run_upload POSTHOG_CLI_INSTALL_DIR="$install_dir"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected posthog-cli from POSTHOG_CLI_INSTALL_DIR to upload, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_PATH_FILE")" = "$install_dir/posthog-cli" ] || fail "Expected posthog-cli from POSTHOG_CLI_INSTALL_DIR to run"
+}
+
+test_maps_every_posthog_cli_variable_to_hog() {
+    create_fixture "hog-env-all"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    local hog_home="${FIXTURE_DIR}/hog home"
+
+    run_upload \
+        POSTHOG_CLI_API_KEY="phx_api_key" \
+        POSTHOG_CLI_TOKEN="phx_token_key" \
+        POSTHOG_CLI_PROJECT_ID="11" \
+        POSTHOG_CLI_ENV_ID="22" \
+        POSTHOG_CLI_HOST="https://old.example.com" \
+        POSTHOG_CLI_DRY_RUN="1" \
+        POSTHOG_CLIENT_RATE_LIMIT="5" \
+        POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY="3" \
+        POSTHOG_HOME="$hog_home"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PERSONAL_API_KEY=phx_api_key"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PROJECT_ID=11"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_HOST=https://old.example.com"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_DRY_RUN=1"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_RATE_LIMIT=5"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_UPLOAD_CONCURRENCY=3"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_HOME=$hog_home"
+
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_API_KEY HOG_PERSONAL_API_KEY)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_PROJECT_ID HOG_PROJECT_ID)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_HOST HOG_HOST)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_DRY_RUN HOG_DRY_RUN)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLIENT_RATE_LIMIT HOG_RATE_LIMIT)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY HOG_UPLOAD_CONCURRENCY)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_HOME HOG_HOME)"
+    assert_output_lacks "POSTHOG_CLI_TOKEN is a posthog-cli variable"
+    assert_output_lacks "POSTHOG_CLI_ENV_ID is a posthog-cli variable"
+}
+
+test_leaves_release_mode_unmapped_for_dsyms() {
+    create_fixture "hog-release-mode"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+
+    run_upload POSTHOG_RELEASE_MODE="symbol-set"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    if grep -q '^HOG_RELEASE_MODE=' "$CLI_ENV_FILE"; then
+        fail "POSTHOG_RELEASE_MODE must not reach hog for a dSYM upload"
+    fi
+    assert_output_lacks "POSTHOG_RELEASE_MODE"
+}
+
 test_explains_login_when_hog_needs_a_person() {
     create_fixture "hog-needs-login"
     write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
@@ -858,6 +1074,7 @@ test_explains_login_when_hog_needs_a_person() {
 }
 
 bash -n "$UPLOAD_SCRIPT"
+/bin/sh -n "$UPLOAD_SCRIPT"
 test_waits_for_current_dsym_and_uses_source_plist_versions
 test_uses_info_plist_with_supported_cli_versions
 test_waits_until_matching_dsym_is_closed_for_writing
@@ -884,8 +1101,18 @@ test_skips_oidc_hint_without_a_key_or_outside_oidc_ci
 test_names_setup_hog_only_in_github_actions
 test_leaves_hog_key_unset_without_a_key
 test_fills_unset_release_fields_from_main_dsym_plist_for_hog
+test_finds_a_symlinked_or_nested_main_dsym
+test_uploads_a_folder_that_holds_only_symlinked_dsyms
 test_passes_only_dsym_bundles_to_hog
 test_translates_legacy_names_in_the_mapped_dotenv_file
+test_treats_empty_hog_entries_in_the_dotenv_file_as_unset
+test_copies_the_dotenv_file_only_when_it_needs_translating
+test_cleans_up_when_interrupted
+test_uploads_with_hog_under_bin_sh
+test_prefers_hog_on_path_over_the_install_script_location
+test_finds_posthog_cli_in_install_dir
+test_maps_every_posthog_cli_variable_to_hog
+test_leaves_release_mode_unmapped_for_dsyms
 test_explains_login_when_hog_needs_a_person
 
 echo "upload-symbols tests passed"

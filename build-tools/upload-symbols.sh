@@ -96,17 +96,24 @@ else
     export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog"
 fi
 
-# Prints the path of the CLI named $1. Looks in the folder $2 when it is set, then at $3, in npm's
-# global and project folders, and on PATH.
+# Prints the path of the CLI named $1. Looks in the folder $2 when it is set, then on PATH, at $3, and
+# in npm's global and project folders. PATH comes before $3 so a CLI a CI job pins there, such as with
+# PostHog/setup-hog, wins over an older install, and a Homebrew install never starts npm.
 find_cli() {
     local name="$1"
     local install_dir="$2"
     local well_known="$3"
+    local on_path
     local npm_global_prefix
     local npm_local_root
 
     if [ -n "$install_dir" ] && [ -f "$install_dir/$name" ] && [ -x "$install_dir/$name" ]; then
         printf '%s' "$install_dir/$name"
+        return
+    fi
+    on_path=$(command -v "$name" 2>/dev/null)
+    if [ -n "$on_path" ]; then
+        printf '%s' "$on_path"
         return
     fi
     if [ -f "$well_known" ] && [ -x "$well_known" ]; then
@@ -121,9 +128,7 @@ find_cli() {
     npm_local_root=$(npm root 2>/dev/null)
     if [ -n "$npm_local_root" ] && [ -f "$npm_local_root/.bin/$name" ] && [ -x "$npm_local_root/.bin/$name" ]; then
         printf '%s' "$npm_local_root/.bin/$name"
-        return
     fi
-    command -v "$name" 2>/dev/null
 }
 
 # Succeeds when version $2 is version $1 or newer.
@@ -217,9 +222,31 @@ if [ ! -d "${DWARF_DSYM_FOLDER_PATH}" ]; then
     exit 0
 fi
 
-# Check if folder contains any dSYM bundles. This must run after the readiness wait because dsymutil
-# may not have created the bundle when the upload phase starts.
-if [ -z "$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.dSYM' -type d 2>/dev/null)" ]; then
+DSYM_LIST_FILE=""
+HOG_TRANSLATED_DOTENV=""
+
+cleanup_temp_files() {
+    rm -f "$DSYM_LIST_FILE" "$HOG_TRANSLATED_DOTENV"
+}
+
+# INT cleans up itself, so an interrupted build never depends on the shell running the EXIT trap.
+trap cleanup_temp_files EXIT
+trap 'cleanup_temp_files; exit 130' INT
+
+# Finds the dSYM bundles the way posthog-cli did, following symlinks. This must run after the readiness
+# wait because dsymutil may not have created the bundle when the upload phase starts. The list goes
+# through a file because Xcode phases often run this script with /bin/sh, which is bash in POSIX mode
+# and has no process substitution.
+DSYM_LIST_FILE=$(mktemp "${TMPDIR:-/tmp}/posthog-dsyms.XXXXXX") || exit 1
+find -L "${DWARF_DSYM_FOLDER_PATH}" -type d -name '*.dSYM' -prune -print0 2>/dev/null | sort -z > "$DSYM_LIST_FILE"
+DSYM_BUNDLES=()
+while IFS= read -r -d '' bundle; do
+    DSYM_BUNDLES+=("$bundle")
+done < "$DSYM_LIST_FILE"
+rm -f "$DSYM_LIST_FILE"
+DSYM_LIST_FILE=""
+
+if [ "${#DSYM_BUNDLES[@]}" -eq 0 ]; then
     echo "info: No dSYM bundles found in ${DWARF_DSYM_FOLDER_PATH}"
     exit 0
 fi
@@ -339,19 +366,37 @@ if [ "$PH_CLI_KIND" = "posthog-cli" ]; then
     exit 0
 fi
 
-# Prints the Info.plist of the dSYM posthog-cli's --main-dsym picked: the bundle Xcode names, then the
-# first app dSYM, then the first dSYM.
+# Prints the Info.plist of the dSYM posthog-cli's --main-dsym picked. With DWARF_DSYM_FILE_NAME set,
+# that is the bundle of that name, at the top of the folder or below it. Without it, the first app
+# dSYM. Either way, the first dSYM when nothing matches.
 main_dsym_info_plist() {
     local bundle=""
+    local candidate
     local plist
 
-    if [ -n "${DWARF_DSYM_FILE_NAME:-}" ] && [ -d "${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}" ]; then
-        bundle="${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}"
-    elif [ -z "${DWARF_DSYM_FILE_NAME:-}" ]; then
-        bundle=$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.app.dSYM' -type d 2>/dev/null | sort | head -n1)
+    if [ -n "${DWARF_DSYM_FILE_NAME:-}" ]; then
+        if [ -d "${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}" ]; then
+            bundle="${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}"
+        else
+            for candidate in "${DSYM_BUNDLES[@]}"; do
+                if [ "${candidate##*/}" = "$DWARF_DSYM_FILE_NAME" ]; then
+                    bundle="$candidate"
+                    break
+                fi
+            done
+        fi
+    else
+        for candidate in "${DSYM_BUNDLES[@]}"; do
+            case "$candidate" in
+                *.app.dSYM)
+                    bundle="$candidate"
+                    break
+                    ;;
+            esac
+        done
     fi
     if [ -z "$bundle" ]; then
-        bundle=$(find "${DWARF_DSYM_FOLDER_PATH}" -name '*.dSYM' -type d 2>/dev/null | sort | head -n1)
+        bundle="${DSYM_BUNDLES[0]}"
     fi
     plist="${bundle}/Contents/Info.plist"
     if [ -n "$bundle" ] && [ -f "$plist" ] && /usr/libexec/PlistBuddy -c "Print" "$plist" >/dev/null 2>&1; then
@@ -360,13 +405,9 @@ main_dsym_info_plist() {
 }
 
 # hog gets the dSYM bundles, not the folder, because given a folder it also uploads loose Mach-O files
-# with debug info, such as an app or framework binary. posthog-cli uploaded only the bundles, and
-# followed symlinks to find them. --kind dsym keeps hog from reading the bundles as anything else.
-CLI_ARGS=()
-while IFS= read -r -d '' bundle; do
-    CLI_ARGS+=("$bundle")
-done < <(find -L "${DWARF_DSYM_FOLDER_PATH}" -type d -name '*.dSYM' -prune -print0 2>/dev/null | sort -z)
-CLI_ARGS+=(--kind dsym)
+# with debug info, such as an app or framework binary. posthog-cli uploaded only the bundles. --kind
+# dsym keeps hog from reading the bundles as anything else.
+CLI_ARGS=("${DSYM_BUNDLES[@]}" --kind dsym)
 
 if [ -n "$POSTHOG_INFO_PLIST_PATH" ]; then
     CLI_ARGS+=(--info-plist "$POSTHOG_INFO_PLIST_PATH")
@@ -438,10 +479,23 @@ trim() {
     printf '%s' "$value"
 }
 
+# Succeeds when a dotenv value holds more than spaces once its quotes are gone. hog treats an empty
+# value as unset, so the script does too.
+dotenv_value_is_set() {
+    local value
+
+    value=$(trim "$1")
+    case "$value" in
+        \"*\" | \'*\') value="${value#?}" && value="${value%?}" ;;
+    esac
+    [ -n "$(trim "$value")" ]
+}
+
 # A file from POSTHOG_CLI_DOTENV_FILE names its credentials the posthog-cli way, and hog reads only
 # HOG_ names from it. hog gets a copy that adds each HOG_ name the file lacks, picked as posthog-cli
 # picked it, so the key, project and host still come from the file as one source. Values are copied
-# as written, because hog strips quotes and spaces the same way posthog-cli did.
+# as written, because hog strips quotes and spaces the same way posthog-cli did. An empty HOG_ entry
+# counts as missing, and the copy's entry comes after it, so hog reads the copy's.
 translate_legacy_dotenv() {
     local file="$1"
     local line
@@ -453,6 +507,7 @@ translate_legacy_dotenv() {
     local env_id=""
     local host=""
     local hog_names=" "
+    local entries
 
     [ -f "$file" ] && [ -r "$file" ] || return
 
@@ -471,26 +526,30 @@ translate_legacy_dotenv() {
             POSTHOG_CLI_PROJECT_ID) project_id="$value" ;;
             POSTHOG_CLI_ENV_ID) env_id="$value" ;;
             POSTHOG_CLI_HOST) host="$value" ;;
-            HOG_*) hog_names="${hog_names}${key} " ;;
+            HOG_*)
+                if dotenv_value_is_set "$value"; then
+                    hog_names="${hog_names}${key} "
+                fi
+                ;;
         esac
     done < "$file"
 
-    [ -n "${api_key}${token}${project_id}${env_id}${host}" ] || return
-
-    HOG_TRANSLATED_DOTENV=$(mktemp "${TMPDIR:-/tmp}/posthog-hog-env.XXXXXX") || return
-    trap 'rm -f "$HOG_TRANSLATED_DOTENV"' EXIT
-    {
-        cat "$file"
-        printf '\n'
-    } > "$HOG_TRANSLATED_DOTENV"
+    entries=""
     add_dotenv_entry HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY "$api_key" POSTHOG_CLI_TOKEN "$token"
     add_dotenv_entry HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID "$project_id" POSTHOG_CLI_ENV_ID "$env_id"
     add_dotenv_entry HOG_HOST POSTHOG_CLI_HOST "$host"
+    [ -n "$entries" ] || return
+
+    HOG_TRANSLATED_DOTENV=$(mktemp "${TMPDIR:-/tmp}/posthog-hog-env.XXXXXX") || return
+    {
+        cat "$file"
+        printf '\n%s' "$entries"
+    } > "$HOG_TRANSLATED_DOTENV"
     export HOG_DOTENV_FILE="$HOG_TRANSLATED_DOTENV"
 }
 
-# Appends $1=value to the copy from the first non-empty legacy name and value pair that follows,
-# unless the file already sets $1. Reads hog_names from translate_legacy_dotenv.
+# Adds $1=value to entries from the first set legacy name and value pair that follows, unless the
+# file already sets $1. Reads hog_names and entries from translate_legacy_dotenv.
 add_dotenv_entry() {
     local target="$1"
     shift
@@ -499,8 +558,9 @@ add_dotenv_entry() {
         *" $target "*) return ;;
     esac
     while [ "$#" -ge 2 ]; do
-        if [ -n "$2" ]; then
-            printf '%s=%s\n' "$target" "$2" >> "$HOG_TRANSLATED_DOTENV"
+        if dotenv_value_is_set "$2"; then
+            entries="${entries}${target}=${2}
+"
             warn_legacy_variable "$1" "$target"
             return
         fi
@@ -520,8 +580,9 @@ map_hog_env() {
     map_env HOG_DRY_RUN POSTHOG_CLI_DRY_RUN
     map_env HOG_RATE_LIMIT POSTHOG_CLIENT_RATE_LIMIT
     map_env HOG_UPLOAD_CONCURRENCY POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY
-    map_env HOG_RELEASE_MODE POSTHOG_RELEASE_MODE
     map_env HOG_HOME POSTHOG_HOME
+    # POSTHOG_RELEASE_MODE stays unmapped: dSYM uploads don't use a release mode, and React Native's
+    # posthog-xcode.sh still reads that name, so a rename warning here would break it.
 
     HOG_HAS_PERSONAL_API_KEY=0
     if [ -n "${HOG_PERSONAL_API_KEY:-}" ]; then

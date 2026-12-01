@@ -25,14 +25,15 @@
 #   Log in once with `hog auth login`, or `hog auth migrate` when posthog-cli was logged in on this
 #   machine. CI can set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID instead.
 #   When hog is not installed, the script uploads with posthog-cli as before.
-#   Moving from posthog-cli: https://github.com/PostHog/posthog/blob/master/hog/MIGRATING.md
+#   Moving from posthog-cli: https://posthog.com/docs/cli/migrating
 #
 # Environment Variables (optional):
 #   HOG_INSTALL_DIR - Custom directory containing the hog binary
 #   POSTHOG_CLI_INSTALL_DIR - Custom directory containing the posthog-cli binary, used when hog is
 #                             not installed
 #   POSTHOG_CLI_* - posthog-cli variables, such as POSTHOG_CLI_API_KEY and POSTHOG_CLI_PROJECT_ID.
-#                   hog reads them when its own HOG_* variable is not set.
+#                   hog reads them when its own HOG_* variable is not set, with a warning to rename
+#                   them.
 #   POSTHOG_INCLUDE_SOURCE - Set to "1" to include source files in dSYM upload
 #   POSTHOG_SKIP_ON_CONFLICT - Set to "1" to skip symbol sets that already exist
 #                              with different content instead of failing the build
@@ -79,7 +80,7 @@ if [ -n "${DEBUG_INFORMATION_FORMAT:-}" ] && [ "${DEBUG_INFORMATION_FORMAT}" != 
     exit 0
 fi
 
-MIN_HOG_VERSION="1.0.0"
+MIGRATION_GUIDE_URL="https://posthog.com/docs/cli/migrating"
 # hog exits with this code when a person has to act, such as logging in.
 HOG_EXIT_NEEDS_PERSON=3
 
@@ -136,39 +137,39 @@ cli_version() {
     "$1" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
 }
 
-# Prefer hog. Fall back to posthog-cli when hog is missing or older than MIN_HOG_VERSION, so a build
-# phase that uploads with posthog-cli today keeps uploading. The install script puts hog in
-# ~/.local/bin by default.
+# Prints the CI this build runs in when hog can log in there with the job's OIDC token. The checks
+# and their order match hog's, which treats a Depot CI job that also sets GITHUB_ACTIONS as Depot CI.
+oidc_ci_provider() {
+    if [ -n "${DEPOT_JOB_URL:-}" ]; then
+        printf 'Depot CI'
+    elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        printf 'GitHub Actions'
+    elif [ "${GITLAB_CI:-}" = "true" ] && [ "${CI_SERVER_URL:-}" = "https://gitlab.com" ]; then
+        printf 'GitLab.com'
+    fi
+}
+OIDC_CI_PROVIDER=$(oidc_ci_provider)
+
+# Prefer hog, and fall back to posthog-cli so a build phase that uploads with posthog-cli today keeps
+# uploading. The install script puts hog in ~/.local/bin by default.
 PH_CLI_KIND="hog"
 PH_CLI_PATH=$(find_cli hog "${HOG_INSTALL_DIR:-}" "$HOME/.local/bin/hog")
-OLD_HOG_PATH=""
-OLD_HOG_VERSION=""
-if [ -n "$PH_CLI_PATH" ]; then
-    PH_CLI_VERSION=$(cli_version "$PH_CLI_PATH")
-    if [ -z "$PH_CLI_VERSION" ] || ! version_at_least "$MIN_HOG_VERSION" "$PH_CLI_VERSION"; then
-        OLD_HOG_PATH="$PH_CLI_PATH"
-        OLD_HOG_VERSION="${PH_CLI_VERSION:-unknown}"
-        PH_CLI_PATH=""
-    fi
-fi
 if [ -z "$PH_CLI_PATH" ]; then
     PH_CLI_KIND="posthog-cli"
     PH_CLI_PATH=$(find_cli posthog-cli "${POSTHOG_CLI_INSTALL_DIR:-}" "$HOME/.posthog/posthog-cli")
 fi
 
 if [ -z "$PH_CLI_PATH" ] || [ ! -x "$PH_CLI_PATH" ]; then
-    if [ -n "$OLD_HOG_PATH" ]; then
-        echo "error: hog >= ${MIN_HOG_VERSION} required (found ${OLD_HOG_VERSION} at ${OLD_HOG_PATH}). Upgrade: hog upgrade"
-    else
-        echo "error: hog not found. Install it with: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh"
-    fi
+    echo "error: hog not found. Install it with: brew install posthog/tap/hog, npm install -g hog, or curl -fsSL https://releases.posthog.com/hog/install.sh | sh"
     exit 1
 fi
 
-if [ -n "$OLD_HOG_PATH" ]; then
-    echo "warning: hog ${OLD_HOG_VERSION} at ${OLD_HOG_PATH} is older than ${MIN_HOG_VERSION}, so the upload uses posthog-cli. Run \`hog upgrade\` to upload with hog."
-elif [ "$PH_CLI_KIND" = "posthog-cli" ]; then
-    echo "warning: posthog-cli is deprecated and has been replaced by hog. You can upgrade by following https://posthog.com/docs/cli/migrating."
+if [ "$PH_CLI_KIND" = "posthog-cli" ]; then
+    POSTHOG_CLI_DEPRECATION="warning: posthog-cli is deprecated and has been replaced by hog. You can upgrade by following ${MIGRATION_GUIDE_URL}."
+    if [ "$OIDC_CI_PROVIDER" = "GitHub Actions" ]; then
+        POSTHOG_CLI_DEPRECATION="${POSTHOG_CLI_DEPRECATION} In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its OIDC token instead of a personal API key."
+    fi
+    echo "$POSTHOG_CLI_DEPRECATION"
 fi
 
 # Xcode can start this phase before dsymutil finishes. Declaring the dSYM as an input can create
@@ -383,19 +384,43 @@ map_env() {
     for source in "$@"; do
         if [ -n "${!source:-}" ]; then
             export "$target=${!source}"
+            echo "warning: [PostHog] ${source} is a posthog-cli variable. hog reads it as ${target} for you, but a future major release will stop reading it. Rename it to ${target}. Migration guide: ${MIGRATION_GUIDE_URL}"
             return
         fi
     done
 }
-map_env HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY POSTHOG_CLI_TOKEN
-map_env HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID POSTHOG_CLI_ENV_ID
-map_env HOG_HOST POSTHOG_CLI_HOST
-map_env HOG_DOTENV_FILE POSTHOG_CLI_DOTENV_FILE
-map_env HOG_DRY_RUN POSTHOG_CLI_DRY_RUN
-map_env HOG_RATE_LIMIT POSTHOG_CLIENT_RATE_LIMIT
-map_env HOG_UPLOAD_CONCURRENCY POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY
-map_env HOG_RELEASE_MODE POSTHOG_RELEASE_MODE
-map_env HOG_HOME POSTHOG_HOME
+
+# Tracing is off while these run, so a build phase that sets -x doesn't print the key.
+map_hog_env() {
+    map_env HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY POSTHOG_CLI_TOKEN
+    map_env HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID POSTHOG_CLI_ENV_ID
+    map_env HOG_HOST POSTHOG_CLI_HOST
+    map_env HOG_DOTENV_FILE POSTHOG_CLI_DOTENV_FILE
+    map_env HOG_DRY_RUN POSTHOG_CLI_DRY_RUN
+    map_env HOG_RATE_LIMIT POSTHOG_CLIENT_RATE_LIMIT
+    map_env HOG_UPLOAD_CONCURRENCY POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY
+    map_env HOG_RELEASE_MODE POSTHOG_RELEASE_MODE
+    map_env HOG_HOME POSTHOG_HOME
+
+    HOG_HAS_PERSONAL_API_KEY=0
+    if [ -n "${HOG_PERSONAL_API_KEY:-}" ]; then
+        HOG_HAS_PERSONAL_API_KEY=1
+    fi
+}
+
+case $- in
+    *x*) XTRACE_WAS_ON=1 ;;
+    *) XTRACE_WAS_ON=0 ;;
+esac
+{ set +x; } 2>/dev/null
+map_hog_env
+if [ "$XTRACE_WAS_ON" -eq 1 ]; then
+    set -x
+fi
+
+if [ "$HOG_HAS_PERSONAL_API_KEY" -eq 1 ] && [ -n "$OIDC_CI_PROVIDER" ]; then
+    echo "warning: [PostHog] This build runs in ${OIDC_CI_PROVIDER}, which can upload with the job's OIDC token instead of a personal API key. Run \`hog ci setup --scope error_tracking:write\` once in the repository, then remove the key. Migration guide: ${MIGRATION_GUIDE_URL}"
+fi
 
 # -o text keeps the Xcode build log readable. hog prints JSON when stdout is not a terminal.
 "${PH_CLI_PATH}" error-tracking upload "${CLI_ARGS[@]}" "${UPLOAD_ARGS[@]}" -o text

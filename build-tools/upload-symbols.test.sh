@@ -7,8 +7,7 @@ UPLOAD_SCRIPT="${ROOT_DIR}/build-tools/upload-symbols.sh"
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT
 
-SUPPORTED_HOG_VERSION="1.0.0"
-OLD_HOG_VERSION="0.3.0"
+PRE_RELEASE_HOG_VERSION="0.3.0"
 HOG_EXIT_SUCCESS=0
 HOG_EXIT_NEEDS_PERSON=3
 
@@ -22,6 +21,34 @@ assert_file_contains_line() {
     local expected="$2"
     grep -Fxq -- "$expected" "$file" || fail "Expected '$expected' in $file"
 }
+
+# Fails unless the script printed the line exactly once.
+assert_output_has_line_once() {
+    local expected="$1"
+    local count
+
+    count=$(printf '%s\n' "$OUTPUT" | grep -Fxc -- "$expected" || true)
+    [ "$count" = "1" ] || fail "Expected '$expected' once in the output, found it $count times: $OUTPUT"
+}
+
+assert_output_lacks() {
+    local unexpected="$1"
+
+    if [[ "$OUTPUT" == *"$unexpected"* ]]; then
+        fail "Did not expect '$unexpected' in the output: $OUTPUT"
+    fi
+}
+
+legacy_variable_warning() {
+    echo "warning: [PostHog] $1 is a posthog-cli variable. hog reads it as $2 for you, but a future major release will stop reading it. Rename it to $2. Migration guide: https://posthog.com/docs/cli/migrating"
+}
+
+oidc_hint() {
+    echo "warning: [PostHog] This build runs in $1, which can upload with the job's OIDC token instead of a personal API key. Run \`hog ci setup --scope error_tracking:write\` once in the repository, then remove the key. Migration guide: https://posthog.com/docs/cli/migrating"
+}
+
+POSTHOG_CLI_DEPRECATION="warning: posthog-cli is deprecated and has been replaced by hog. You can upgrade by following https://posthog.com/docs/cli/migrating."
+SETUP_HOG_SENTENCE="In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its OIDC token instead of a personal API key."
 
 assert_file_does_not_contain_line() {
     local file="$1"
@@ -51,6 +78,7 @@ create_fixture() {
     DWARFDUMP_ATTEMPTS="${FIXTURE_DIR}/dwarfdump-attempts"
     LSOF_ATTEMPTS="${FIXTURE_DIR}/lsof-attempts"
     XCRUN_MARKER="${FIXTURE_DIR}/xcrun-ran"
+    HOG_VERSION_MARKER="${FIXTURE_DIR}/hog-version-ran"
     TEST_CONFIGURATION="Release"
     TEST_DEBUG_INFORMATION_FORMAT="dwarf-with-dsym"
     TEST_DSYM_TIMEOUT="60"
@@ -62,8 +90,8 @@ create_fixture() {
     TEST_INFOPLIST_PREPROCESS="NO"
     TEST_INFOPLIST_PATH=""
     TEST_CLI_VERSION="0.10.0"
-    TEST_HOG_VERSION="$SUPPORTED_HOG_VERSION"
     TEST_HOG_EXIT="$HOG_EXIT_SUCCESS"
+    TEST_BASH_XTRACE=""
 
     mkdir -p "$HOME_DIR/.posthog" "$FAKE_BIN" "$SRC_ROOT/Config" "$(dirname "$MAIN_DWARF")" "$(dirname "$APP_EXECUTABLE")"
     printf 'dwarf' > "$MAIN_DWARF"
@@ -100,13 +128,15 @@ EOF
 }
 
 # Installs a fake hog where the install script puts it. It records its arguments and HOG_ variables.
+# It reports a pre-release version and records that it was asked, so a version check would show.
 install_fake_hog() {
     local path="${1:-$HOG_PATH}"
     mkdir -p "$(dirname "$path")"
     cat > "$path" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
-    echo "$TEST_HOG_VERSION"
+    touch "$TEST_HOG_VERSION_MARKER"
+    echo "hog $TEST_PRE_RELEASE_HOG_VERSION"
     exit 0
 fi
 printf 'hog' > "$TEST_CLI_NAME_FILE"
@@ -142,6 +172,7 @@ run_upload() {
         -u HOG_PERSONAL_API_KEY -u HOG_PROJECT_ID -u HOG_HOST -u HOG_INSTALL_DIR -u HOG_DRY_RUN \
         -u POSTHOG_CLI_API_KEY -u POSTHOG_CLI_TOKEN -u POSTHOG_CLI_PROJECT_ID -u POSTHOG_CLI_ENV_ID \
         -u POSTHOG_CLI_HOST -u POSTHOG_CLI_INSTALL_DIR -u POSTHOG_CLI_DRY_RUN \
+        -u DEPOT_JOB_URL -u GITHUB_ACTIONS -u GITLAB_CI -u CI_SERVER_URL \
         HOME="$HOME_DIR" \
         POSTHOG_CLI_SEARCH_PATH="" \
         PATH="$FAKE_BIN:/usr/bin:/bin" \
@@ -173,10 +204,11 @@ run_upload() {
         TEST_CLI_VERSION="$TEST_CLI_VERSION" \
         TEST_CLI_ENV_FILE="$CLI_ENV_FILE" \
         TEST_CLI_NAME_FILE="$CLI_NAME_FILE" \
-        TEST_HOG_VERSION="$TEST_HOG_VERSION" \
+        TEST_HOG_VERSION_MARKER="$HOG_VERSION_MARKER" \
+        TEST_PRE_RELEASE_HOG_VERSION="$PRE_RELEASE_HOG_VERSION" \
         TEST_HOG_EXIT="$TEST_HOG_EXIT" \
         "$@" \
-        bash "$UPLOAD_SCRIPT" 2>&1)
+        bash ${TEST_BASH_XTRACE:+-x} "$UPLOAD_SCRIPT" 2>&1)
     STATUS=$?
     set -e
 }
@@ -547,36 +579,21 @@ test_falls_back_to_posthog_cli_without_hog() {
     assert_file_contains_line "$CLI_ARGS_FILE" "--main-dsym"
     assert_file_contains_line "$CLI_ARGS_FILE" "$DSYM_NAME"
     assert_file_does_not_contain_line "$CLI_ARGS_FILE" "-o"
-    [[ "$OUTPUT" == *"warning: posthog-cli is deprecated and has been replaced by hog"*"posthog.com/docs/cli/migrating"* ]] || fail "Expected the posthog-cli deprecation warning, got: $OUTPUT"
+    assert_output_has_line_once "$POSTHOG_CLI_DEPRECATION"
 }
 
-test_falls_back_to_posthog_cli_when_hog_is_old() {
-    create_fixture "old-hog-with-posthog-cli"
+test_runs_hog_without_a_version_check() {
+    create_fixture "hog-pre-release-version"
     write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
     TEST_INFOPLIST_FILE="Config/Info.plist"
     install_fake_hog
-    TEST_HOG_VERSION="$OLD_HOG_VERSION"
 
     run_upload
 
-    [ "$STATUS" -eq 0 ] || fail "Expected an old hog with posthog-cli to upload with posthog-cli, got status $STATUS: $OUTPUT"
-    [ "$(cat "$CLI_NAME_FILE")" = "posthog-cli" ] || fail "Expected posthog-cli to run instead of an old hog"
-    [[ "$OUTPUT" == *"hog ${OLD_HOG_VERSION} at ${HOG_PATH} is older than ${SUPPORTED_HOG_VERSION}"*"hog upgrade"* ]] || fail "Expected the old hog note, got: $OUTPUT"
-}
-
-test_fails_when_hog_is_old_without_posthog_cli() {
-    create_fixture "old-hog-alone"
-    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
-    TEST_INFOPLIST_FILE="Config/Info.plist"
-    rm "$HOME_DIR/.posthog/posthog-cli"
-    install_fake_hog
-    TEST_HOG_VERSION="$OLD_HOG_VERSION"
-
-    run_upload
-
-    [ "$STATUS" -eq 1 ] || fail "Expected an old hog without posthog-cli to fail the build"
-    [[ "$OUTPUT" == *"hog >= ${SUPPORTED_HOG_VERSION} required (found ${OLD_HOG_VERSION}"*"Upgrade: hog upgrade"* ]] || fail "Expected the minimum hog version error, got: $OUTPUT"
-    [ ! -f "$CLI_ARGS_FILE" ] || fail "An old hog must not upload"
+    [ "$STATUS" -eq 0 ] || fail "Expected hog to upload whatever version it reports, got status $STATUS: $OUTPUT"
+    [ "$(cat "$CLI_NAME_FILE")" = "hog" ] || fail "Expected hog ${PRE_RELEASE_HOG_VERSION} to run instead of posthog-cli"
+    [ ! -f "$HOG_VERSION_MARKER" ] || fail "The script must not ask hog for its version"
+    assert_output_lacks "posthog-cli is deprecated"
 }
 
 test_maps_posthog_cli_variables_to_hog() {
@@ -595,6 +612,109 @@ test_maps_posthog_cli_variables_to_hog() {
     assert_file_contains_line "$CLI_ENV_FILE" "HOG_PERSONAL_API_KEY=phx_token_key"
     assert_file_contains_line "$CLI_ENV_FILE" "HOG_PROJECT_ID=4242"
     assert_file_contains_line "$CLI_ENV_FILE" "HOG_HOST=https://hog.example.com"
+
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_TOKEN HOG_PERSONAL_API_KEY)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_ENV_ID HOG_PROJECT_ID)"
+    assert_output_lacks "POSTHOG_CLI_HOST is a posthog-cli variable"
+    assert_output_lacks "phx_token_key"
+    assert_output_lacks "4242"
+}
+
+test_keeps_the_key_out_of_xtrace() {
+    create_fixture "hog-xtrace"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    TEST_BASH_XTRACE=1
+
+    run_upload POSTHOG_CLI_API_KEY="phx_traced_key" GITHUB_ACTIONS="true"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the traced hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_PERSONAL_API_KEY=phx_traced_key"
+    [[ "$OUTPUT" == *"+ "*"/hog error-tracking upload "* ]] || fail "Expected tracing to cover the hog call, got: $OUTPUT"
+    assert_output_lacks "phx_traced_key"
+}
+
+test_hints_oidc_login_in_ci_with_a_key() {
+    local provider
+    local ci_env
+    local key_env
+
+    for provider in "Depot CI" "GitHub Actions" "GitLab.com"; do
+        case "$provider" in
+            "Depot CI") ci_env=(DEPOT_JOB_URL="https://depot.dev/orgs/example/jobs/1" GITHUB_ACTIONS="true") ;;
+            "GitHub Actions") ci_env=(GITHUB_ACTIONS="true") ;;
+            "GitLab.com") ci_env=(GITLAB_CI="true" CI_SERVER_URL="https://gitlab.com") ;;
+        esac
+
+        for key_env in HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY; do
+            create_fixture "oidc-hint-${provider// /-}-${key_env}"
+            write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+            TEST_INFOPLIST_FILE="Config/Info.plist"
+            install_fake_hog
+
+            run_upload "${ci_env[@]}" "${key_env}=phx_ci_key"
+
+            [ "$STATUS" -eq 0 ] || fail "Expected the hog upload in $provider to succeed, got status $STATUS: $OUTPUT"
+            assert_output_has_line_once "$(oidc_hint "$provider")"
+            assert_output_lacks "phx_ci_key"
+        done
+    done
+}
+
+test_skips_oidc_hint_without_a_key_or_outside_oidc_ci() {
+    local case_env
+    local cases=(
+        "GITHUB_ACTIONS=true"
+        "HOG_PERSONAL_API_KEY=phx_ci_key"
+        "HOG_PERSONAL_API_KEY=phx_ci_key GITHUB_ACTIONS=1"
+        "HOG_PERSONAL_API_KEY=phx_ci_key GITLAB_CI=true CI_SERVER_URL=https://gitlab.example.com"
+        "HOG_PERSONAL_API_KEY=phx_ci_key GITLAB_CI=true"
+    )
+
+    for case_env in "${cases[@]}"; do
+        create_fixture "no-oidc-hint-${case_env//[^A-Za-z0-9]/-}"
+        write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+        TEST_INFOPLIST_FILE="Config/Info.plist"
+        install_fake_hog
+
+        # shellcheck disable=SC2086
+        run_upload $case_env
+
+        [ "$STATUS" -eq 0 ] || fail "Expected the hog upload with '$case_env' to succeed, got status $STATUS: $OUTPUT"
+        assert_output_lacks "OIDC token instead of a personal API key"
+    done
+}
+
+test_names_setup_hog_only_in_github_actions() {
+    create_fixture "posthog-cli-github-actions"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+
+    run_upload GITHUB_ACTIONS="true"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    assert_output_has_line_once "${POSTHOG_CLI_DEPRECATION} ${SETUP_HOG_SENTENCE}"
+
+    create_fixture "posthog-cli-depot-ci"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+
+    run_upload DEPOT_JOB_URL="https://depot.dev/orgs/example/jobs/1" GITHUB_ACTIONS="true"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    assert_output_has_line_once "$POSTHOG_CLI_DEPRECATION"
+    assert_output_lacks "setup-hog"
+
+    create_fixture "posthog-cli-gitlab"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+
+    run_upload GITLAB_CI="true" CI_SERVER_URL="https://gitlab.com"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the posthog-cli upload to succeed, got status $STATUS: $OUTPUT"
+    assert_output_has_line_once "$POSTHOG_CLI_DEPRECATION"
+    assert_output_lacks "setup-hog"
 }
 
 test_leaves_hog_key_unset_without_a_key() {
@@ -658,9 +778,12 @@ test_requires_newer_cli_for_conflict_flags
 test_uploads_with_hog_when_installed
 test_finds_hog_in_install_dir
 test_falls_back_to_posthog_cli_without_hog
-test_falls_back_to_posthog_cli_when_hog_is_old
-test_fails_when_hog_is_old_without_posthog_cli
+test_runs_hog_without_a_version_check
 test_maps_posthog_cli_variables_to_hog
+test_keeps_the_key_out_of_xtrace
+test_hints_oidc_login_in_ci_with_a_key
+test_skips_oidc_hint_without_a_key_or_outside_oidc_ci
+test_names_setup_hog_only_in_github_actions
 test_leaves_hog_key_unset_without_a_key
 test_passes_main_dsym_info_plist_to_hog_without_source_plist
 test_explains_login_when_hog_needs_a_person

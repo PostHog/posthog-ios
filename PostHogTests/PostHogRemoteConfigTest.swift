@@ -1301,6 +1301,28 @@ enum PostHogRemoteConfigTest {
                 #expect(recorder.keys == ["flag-a", "flag-a"])
             }
 
+            @Test("a reset() during a trigger group flag leg report stops the remaining reports of that pass")
+            func resetDuringTriggerGroupFlagLegReportStopsRemainingReports() async throws {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                let recorder = ExposureRecorder()
+                var sut: PostHogRemoteConfig?
+                sut = getSut(storage: storage) { key, value in
+                    recorder.record(key, value)
+                    sut?.clear()
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a"), flagGroup("g2", flag: "flag-b")]
+                server.featureFlags = ["flag-a": true, "flag-b": true]
+
+                await reloadConfigThenFlags(remoteConfig)
+
+                #expect(recorder.keys == ["flag-a"])
+            }
+
             @Test("trigger group flag leg report after a flags response sees the committed flags, not the bootstrap")
             func triggerGroupFlagLegReportAfterFlagsResponseSeesCommittedFlags() async throws {
                 let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")

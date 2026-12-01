@@ -457,8 +457,10 @@ class PostHogRemoteConfig {
         return [(flagKey, flagValue)]
     }
 
-    private func reportLinkedFlagExposures(_ exposures: [LinkedFlagExposure]) {
+    /// The report runs beforeSend, which can call reset(): stop once the load that supplied the flags is stale.
+    private func reportLinkedFlagExposures(_ exposures: [LinkedFlagExposure], generation: Int? = nil) {
         for exposure in exposures {
+            if let generation, isStaleFeatureFlagsLoad(generation) { return }
             featureFlagCalledCallback?(exposure.flagKey, exposure.flagValue)
         }
     }
@@ -701,7 +703,7 @@ class PostHogRemoteConfig {
                 }
             }
             // `$feature_flag_called` reads replay state under sessionReplayLock. Report after releasing it.
-            reportLinkedFlagExposures(exposures)
+            reportLinkedFlagExposures(exposures, generation: generation)
         }
 
         /// Applies a `sessionRecording` config dict to the in-memory replay state (active flag,
@@ -728,7 +730,7 @@ class PostHogRemoteConfig {
             return triggerGroupFlagExposures(groups, featureFlags: featureFlags)
         }
 
-        /// React Native evaluates trigger groups in its JS layer, so native reports none of them.
+        /// Off when `sendFeatureFlagEvent` is off, and under React Native, whose JS layer evaluates trigger groups.
         private func triggerGroupFlagExposures(_ groups: [PostHogTriggerGroup], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
             guard config.sendFeatureFlagEvent, postHogSdkName != "posthog-react-native" else { return [] }
             var seen = Set<String>()

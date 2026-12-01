@@ -542,6 +542,7 @@
 
         @Test("an unmatched v1 linked flag next to trigger groups sends no $feature_flag_called event")
         func linkedFlagNextToTriggerGroupsSendsNoFeatureFlagCalledEvent() async throws {
+            server.featureFlags = ["unmatched_replay_flag": true]
             let sut = getSut(
                 linkedFlagNotMatched: true,
                 triggerGroups: [["id": "unconditional", "sampleRate": 1, "conditions": ["matchType": "any"]]]

@@ -510,6 +510,51 @@
             #expect(sut.remoteConfig?.sessionReplayLinkedFlagSnapshot().configured == false)
         }
 
+        private func reloadFlags(_ sut: PostHogSDK) async {
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in continuation.resume() }
+            }
+        }
+
+        private func flagCalledEvents(_ sut: PostHogSDK) async throws -> [PostHogEvent] {
+            sut.capture("flush-marker")
+            sut.flush()
+            return try await getServerEvents(server).filter { $0.event == "$feature_flag_called" }
+        }
+
+        @Test("a trigger group flag leg sends one $feature_flag_called event")
+        func triggerGroupFlagLegSendsOneFeatureFlagCalledEvent() async throws {
+            server.featureFlags = ["flag-a": true]
+            let sut = getSut(triggerGroups: [
+                ["id": "g1", "sampleRate": 1, "conditions": ["matchType": "any", "flag": "flag-a"]],
+                ["id": "g2", "sampleRate": 1, "conditions": ["matchType": "any", "flag": ["flag": "flag-a", "variant": "b"]]],
+            ])
+            defer { sut.close() }
+            server.reset(batchCount: 1)
+
+            await reloadFlags(sut)
+            await reloadFlags(sut)
+
+            let calls = try await flagCalledEvents(sut).filter { $0.properties["$feature_flag"] as? String == "flag-a" }
+            #expect(calls.count == 1)
+            #expect(calls.first?.properties["$feature_flag_response"] as? Bool == true)
+        }
+
+        @Test("an unmatched v1 linked flag next to trigger groups sends no $feature_flag_called event")
+        func linkedFlagNextToTriggerGroupsSendsNoFeatureFlagCalledEvent() async throws {
+            let sut = getSut(
+                linkedFlagNotMatched: true,
+                triggerGroups: [["id": "unconditional", "sampleRate": 1, "conditions": ["matchType": "any"]]]
+            )
+            defer { sut.close() }
+            server.reset(batchCount: 1)
+
+            await reloadFlags(sut)
+
+            let calls = try await flagCalledEvents(sut)
+            #expect(calls.allSatisfy { $0.properties["$feature_flag"] as? String != "unmatched_replay_flag" })
+        }
+
         @Test("v1 event triggers do not gate recording under trigger groups")
         func eventTriggersIgnoredUnderTriggerGroups() async throws {
             let sut = getSut(

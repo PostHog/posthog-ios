@@ -1073,6 +1073,250 @@ enum PostHogRemoteConfigTest {
 
                 #expect(sut.isSessionReplayFlagActive() == false)
             }
+
+            final class ExposureRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                private var entries: [(key: String, value: Any?)] = []
+
+                func record(_ key: String, _ value: Any?) {
+                    lock.withLock { entries.append((key, value)) }
+                }
+
+                var all: [(key: String, value: Any?)] { lock.withLock { entries } }
+                var keys: [String] { all.map(\.key) }
+                func values(for key: String) -> [Any?] {
+                    all.filter { $0.key == key }.map(\.value)
+                }
+            }
+
+            private func flagGroup(_ id: String, flag: Any) -> [String: Any] {
+                ["id": id, "sampleRate": 1, "conditions": ["matchType": "any", "flag": flag]]
+            }
+
+            private func exposureSut(
+                recorder: ExposureRecorder,
+                groups: [[String: Any]],
+                flags: [String: Any]? = nil,
+                config: PostHogConfig? = nil,
+                storage: PostHogStorage? = nil
+            ) -> PostHogRemoteConfig {
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = groups
+                server.featureFlags = flags
+                return getSut(storage: storage, config: config) { key, value in
+                    recorder.record(key, value)
+                }
+            }
+
+            @Test("trigger group flag leg reports a true value")
+            func triggerGroupFlagLegReportsTrueValue() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")], flags: ["flag-a": true])
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: "flag-a").first as? Bool == true)
+            }
+
+            @Test("trigger group flag leg reports a false value")
+            func triggerGroupFlagLegReportsFalseValue() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")], flags: ["flag-a": false])
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: "flag-a").first as? Bool == false)
+            }
+
+            @Test("trigger group flag leg reports a variant value")
+            func triggerGroupFlagLegReportsVariantValue() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [flagGroup("g1", flag: ["flag": "flag-a", "variant": "b"])],
+                    flags: ["flag-a": "b"]
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: "flag-a").first as? String == "b")
+            }
+
+            @Test("trigger group variant form reports a boolean flag value unchanged")
+            func triggerGroupVariantFormReportsBoolValueUnchanged() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [flagGroup("g1", flag: ["flag": "flag-a", "variant": "b"])],
+                    flags: ["flag-a": true]
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: "flag-a").first as? Bool == true)
+            }
+
+            @Test("trigger group flag leg reports nothing when the flag is absent")
+            func triggerGroupAbsentFlagReportsNothing() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")])
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.values(for: "flag-a").isEmpty)
+            }
+
+            @Test("two groups naming the same flag report it once per pass")
+            func twoGroupsWithSameFlagReportOncePerPass() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [flagGroup("g1", flag: "flag-a"), flagGroup("g2", flag: ["flag": "flag-a", "variant": "b"])],
+                    flags: ["flag-a": true]
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+            }
+
+            @Test("two groups naming different flags report both in group order")
+            func twoGroupsWithDifferentFlagsReportBoth() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [flagGroup("g1", flag: "flag-a"), flagGroup("g2", flag: "flag-b")],
+                    flags: ["flag-a": true, "flag-b": "x"]
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a", "flag-b"])
+            }
+
+            @Test("trigger group without a flag leg reports nothing")
+            func triggerGroupWithoutFlagLegReportsNothing() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [
+                        ["id": "g1", "sampleRate": 1, "conditions": ["matchType": "any", "events": [["name": "purchase_completed"]]]],
+                        ["id": "g2", "sampleRate": 1, "conditions": ["matchType": "any", "urls": [["url": "/checkout", "matching": "regex"]]]],
+                    ],
+                    flags: ["flag-a": true]
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.all.isEmpty)
+            }
+
+            @Test("trigger group flag leg is not reported when sendFeatureFlagEvent is disabled")
+            func triggerGroupFlagLegRespectsSendFeatureFlagEventFalse() async {
+                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
+                config.sendFeatureFlagEvent = false
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(
+                    recorder: recorder,
+                    groups: [flagGroup("g1", flag: "flag-a")],
+                    flags: ["flag-a": true],
+                    config: config,
+                    storage: storage
+                )
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.all.isEmpty)
+            }
+
+            @Test("v1 linked flag next to trigger groups is not reported")
+            func v1LinkedFlagNextToTriggerGroupsIsNotReported() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")], flags: ["flag-a": false])
+                server.returnReplayWithVariant = true
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: server.replayVariantName).isEmpty)
+                #expect(sut.isSessionReplayFlagActive() == true)
+            }
+
+            @Test("trigger group flag callback does not run while sessionReplayLock is held")
+            func triggerGroupFlagCallbackDoesNotRunUnderSessionReplayLock() async {
+                final class Probe: @unchecked Sendable {
+                    var sut: PostHogRemoteConfig?
+                    private let lock = NSLock()
+                    private var acquired = 0
+                    private var timedOut = 0
+                    func note(acquiredInTime: Bool) {
+                        lock.withLock {
+                            if acquiredInTime {
+                                acquired += 1
+                            } else {
+                                timedOut += 1
+                            }
+                        }
+                    }
+
+                    var acquiredCount: Int { lock.withLock { acquired } }
+                    var timedOutCount: Int { lock.withLock { timedOut } }
+                }
+                let probe = Probe()
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a")]
+                server.featureFlags = ["flag-a": true]
+                let sut = getSut { _, _ in
+                    let entered = DispatchSemaphore(value: 0)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        _ = probe.sut?.isSessionReplayFlagActive()
+                        _ = probe.sut?.getRecordingMinimumDuration()
+                        entered.signal()
+                    }
+                    probe.note(acquiredInTime: entered.wait(timeout: .now() + 1) == .success)
+                }
+                probe.sut = sut
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(probe.timedOutCount == 0)
+                #expect(probe.acquiredCount > 0)
+            }
+
+            @Test("trigger group flag leg is not reported under react native")
+            func triggerGroupFlagLegIsNotReportedUnderReactNative() async {
+                let originalSdkName = postHogSdkName
+                postHogSdkName = "posthog-react-native"
+                defer { postHogSdkName = originalSdkName }
+
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")], flags: ["flag-a": true])
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(recorder.all.isEmpty)
+            }
+
+            @Test("quota limited flags reload reports the group flag again from cache")
+            func quotaLimitedFlagsReloadRearmsGroupFlagFromCache() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "flag-a")], flags: ["flag-a": true])
+
+                await reloadConfigThenFlags(sut)
+                #expect(recorder.keys == ["flag-a"])
+
+                server.quotaLimitFeatureFlags = true
+                await loadFeatureFlags(sut)
+
+                #expect(recorder.keys == ["flag-a", "flag-a"])
+            }
         }
     #endif
 

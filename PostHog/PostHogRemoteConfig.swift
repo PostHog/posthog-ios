@@ -8,6 +8,8 @@
 
 import Foundation
 
+typealias LinkedFlagExposure = (flagKey: String, flagValue: Any)
+
 class PostHogRemoteConfig {
     private let hasFeatureFlagsKey = "hasFeatureFlags"
 
@@ -359,19 +361,20 @@ class PostHogRemoteConfig {
             guard !Self.isMobileRecordingsQuotaLimited(cachedRemoteConfig) else { return }
 
             let gateConfig = Self.linkedFlagFreeConfig(sessionReplay)
-            let exposure = sessionReplayLock.withLock { () -> (String?, Any?) in
+            let exposures = sessionReplayLock.withLock { () -> [LinkedFlagExposure] in
                 let decision = isRecordingActive(featureFlags ?? [:], gateConfig)
                 sessionReplayFlagActive = decision.active
                 sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
+                var exposures = Self.linkedFlagExposures(flagKey: decision.flagKey, flagValue: decision.flagValue)
                 #if os(iOS)
                     recordingSampleRate = parseSampleRate(sessionReplay["sampleRate"])
                     recordingMinimumDuration = parseMinimumDuration(sessionReplay["minimumDurationMilliseconds"])
-                    applyTriggerGroupsConfigLocked(sessionReplay)
+                    exposures += applyTriggerGroupsConfigLocked(sessionReplay, featureFlags: featureFlags ?? [:])
                 #endif
-                return (decision.flagKey, decision.flagValue)
+                return exposures
             }
             // `$feature_flag_called` reads replay state under this same lock. Report after releasing it.
-            reportLinkedFlagExposure(flagKey: exposure.0, flagValue: exposure.1)
+            reportLinkedFlagExposures(exposures)
         }
     }
 
@@ -449,9 +452,14 @@ class PostHogRemoteConfig {
         return (recordingActive, nil, nil)
     }
 
-    private func reportLinkedFlagExposure(flagKey: String?, flagValue: Any?) {
-        if let flagKey, let flagValue {
-            featureFlagCalledCallback?(flagKey, flagValue)
+    private static func linkedFlagExposures(flagKey: String?, flagValue: Any?) -> [LinkedFlagExposure] {
+        guard let flagKey, let flagValue else { return [] }
+        return [(flagKey, flagValue)]
+    }
+
+    private func reportLinkedFlagExposures(_ exposures: [LinkedFlagExposure]) {
+        for exposure in exposures {
+            featureFlagCalledCallback?(exposure.flagKey, exposure.flagValue)
         }
     }
 
@@ -673,8 +681,7 @@ class PostHogRemoteConfig {
                 sessionRecording = false
             }
 
-            var exposureKey: String?
-            var exposureValue: Any?
+            var exposures: [LinkedFlagExposure] = []
             if let sessionRecording = sessionRecording as? Bool {
                 sessionReplayLock.withLock {
                     if let generation, isStaleFeatureFlagsLoad(generation) { return }
@@ -688,37 +695,50 @@ class PostHogRemoteConfig {
                 if let endpoint = sessionRecording["endpoint"] as? String {
                     config.snapshotEndpoint = endpoint
                 }
-                let exposure = sessionReplayLock.withLock { () -> (flagKey: String?, flagValue: Any?)? in
-                    if let generation, isStaleFeatureFlagsLoad(generation) { return nil }
+                exposures = sessionReplayLock.withLock { () -> [LinkedFlagExposure] in
+                    if let generation, isStaleFeatureFlagsLoad(generation) { return [] }
                     return applySessionRecordingConfigLocked(sessionRecording, featureFlags: featureFlags)
                 }
-                exposureKey = exposure?.flagKey
-                exposureValue = exposure?.flagValue
             }
             // `$feature_flag_called` reads replay state under sessionReplayLock. Report after releasing it.
-            reportLinkedFlagExposure(flagKey: exposureKey, flagValue: exposureValue)
+            reportLinkedFlagExposures(exposures)
         }
 
         /// Applies a `sessionRecording` config dict to the in-memory replay state (active flag,
         /// sample rate, minimum duration). The caller must already hold `sessionReplayLock`.
-        /// The linked-flag exposure is returned so the caller can report it after releasing the lock.
-        private func applySessionRecordingConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) -> (flagKey: String?, flagValue: Any?) {
+        /// The linked-flag exposures are returned so the caller can report them after releasing the lock.
+        private func applySessionRecordingConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
             let gateConfig = Self.linkedFlagFreeConfig(recordingConfig)
             let decision = isRecordingActive(featureFlags, gateConfig)
             sessionReplayFlagActive = decision.active
             sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
             recordingSampleRate = parseSampleRate(recordingConfig["sampleRate"])
             recordingMinimumDuration = parseMinimumDuration(recordingConfig["minimumDurationMilliseconds"])
-            applyTriggerGroupsConfigLocked(recordingConfig)
-            return (decision.flagKey, decision.flagValue)
+            return Self.linkedFlagExposures(flagKey: decision.flagKey, flagValue: decision.flagValue)
+                + applyTriggerGroupsConfigLocked(recordingConfig, featureFlags: featureFlags)
         }
 
-        private func applyTriggerGroupsConfigLocked(_ recordingConfig: [String: Any]) {
+        private func applyTriggerGroupsConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
             let parsed = parseTriggerGroupsConfig(recordingConfig)
             // Push the groups before publishing them, so a reader that sees v2 in effect never
             // evaluates an evaluator still holding no or stale groups.
             triggerGroupsEvaluator.onConfig(parsed?.groups ?? [])
             sessionRecordingTriggerGroups = parsed
+            return triggerGroupFlagExposures(parsed?.groups ?? [], featureFlags: featureFlags)
+        }
+
+        /// One exposure per distinct group flag, so a flag shared by several groups is reported once.
+        private func triggerGroupFlagExposures(_ groups: [PostHogTriggerGroup], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
+            guard config.sendFeatureFlagEvent, postHogSdkName != "posthog-react-native" else { return [] }
+            var seen = Set<String>()
+            return groups.compactMap { group -> LinkedFlagExposure? in
+                guard group.conditions.hasFlagLeg,
+                      let key = group.conditions.flag?.flag,
+                      seen.insert(key).inserted,
+                      let value = featureFlags[key]
+                else { return nil }
+                return (key, value)
+            }
         }
 
         /// Parses and validates a sample rate value which may come as a String (from the API JSON)

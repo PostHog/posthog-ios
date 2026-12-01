@@ -572,10 +572,6 @@ class PostHogRemoteConfig {
                     return
                 }
 
-                // /flags carries no config; re-arm from the cached remote config
-                #if os(iOS)
-                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
-                #endif
                 self.processErrorTrackingConfig(nil)
 
                 // Grab the request ID and evaluated timestamp from the response
@@ -645,6 +641,17 @@ class PostHogRemoteConfig {
                     self.releaseStaleFeatureFlagsLoad(callback: callback)
                     return
                 }
+
+                // /flags carries no config; re-arm from the cached remote config. After the commit above,
+                // so the linked flag report reads this response's flags, metadata, and loaded state.
+                #if os(iOS)
+                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
+                    // The report runs beforeSend, which can call reset().
+                    if self.isStaleFeatureFlagsLoad(generation) {
+                        self.releaseStaleFeatureFlagsLoad(callback: callback)
+                        return
+                    }
+                #endif
 
                 self.notifyFeatureFlagsAndRelease(loadedFeatureFlags, generation: generation)
                 callback?(FeatureFlagsLoadResult(featureFlags: loadedFeatureFlags, lastKnownFeatureFlags: loadedFeatureFlags ?? [:]))

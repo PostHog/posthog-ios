@@ -74,6 +74,7 @@ create_fixture() {
     CLI_ARGS_FILE="${FIXTURE_DIR}/cli-args"
     CLI_ENV_FILE="${FIXTURE_DIR}/cli-env"
     CLI_NAME_FILE="${FIXTURE_DIR}/cli-name"
+    CLI_DOTENV_FILE="${FIXTURE_DIR}/cli-dotenv"
     HOG_PATH="${HOME_DIR}/.local/bin/hog"
     DWARFDUMP_ATTEMPTS="${FIXTURE_DIR}/dwarfdump-attempts"
     LSOF_ATTEMPTS="${FIXTURE_DIR}/lsof-attempts"
@@ -142,20 +143,32 @@ fi
 printf 'hog' > "$TEST_CLI_NAME_FILE"
 printf '%s\n' "$@" > "$TEST_CLI_ARGS_FILE"
 env | grep '^HOG_' | sort > "$TEST_CLI_ENV_FILE"
+if [ -n "$HOG_DOTENV_FILE" ]; then
+    cat "$HOG_DOTENV_FILE" > "$TEST_CLI_DOTENV_FILE"
+fi
 exit "$TEST_HOG_EXIT"
 EOF
     chmod +x "$path"
 }
 
+# An optional fourth argument sets CFBundleIdentifier.
 write_plist() {
     local path="$1"
     local release_version="$2"
     local build_version="$3"
+    local bundle_identifier="${4:-}"
+    local identifier_entry=""
+
+    if [ -n "$bundle_identifier" ]; then
+        identifier_entry="<key>CFBundleIdentifier</key><string>${bundle_identifier}</string>"
+    fi
+
     cat > "$path" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    ${identifier_entry}
     <key>CFBundleShortVersionString</key>
     <string>${release_version}</string>
     <key>CFBundleVersion</key>
@@ -173,6 +186,7 @@ run_upload() {
         -u POSTHOG_CLI_API_KEY -u POSTHOG_CLI_TOKEN -u POSTHOG_CLI_PROJECT_ID -u POSTHOG_CLI_ENV_ID \
         -u POSTHOG_CLI_HOST -u POSTHOG_CLI_INSTALL_DIR -u POSTHOG_CLI_DRY_RUN \
         -u DEPOT_JOB_URL -u GITHUB_ACTIONS -u GITLAB_CI -u CI_SERVER_URL \
+        -u HOG_DOTENV_FILE -u POSTHOG_CLI_DOTENV_FILE \
         HOME="$HOME_DIR" \
         POSTHOG_CLI_SEARCH_PATH="" \
         PATH="$FAKE_BIN:/usr/bin:/bin" \
@@ -204,6 +218,7 @@ run_upload() {
         TEST_CLI_VERSION="$TEST_CLI_VERSION" \
         TEST_CLI_ENV_FILE="$CLI_ENV_FILE" \
         TEST_CLI_NAME_FILE="$CLI_NAME_FILE" \
+        TEST_CLI_DOTENV_FILE="$CLI_DOTENV_FILE" \
         TEST_HOG_VERSION_MARKER="$HOG_VERSION_MARKER" \
         TEST_PRE_RELEASE_HOG_VERSION="$PRE_RELEASE_HOG_VERSION" \
         TEST_HOG_EXIT="$TEST_HOG_EXIT" \
@@ -538,7 +553,7 @@ test_uploads_with_hog_when_installed() {
 
     [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
     [ "$(cat "$CLI_NAME_FILE")" = "hog" ] || fail "Expected hog to run instead of posthog-cli"
-    [ "$(sed -n '1,4p' "$CLI_ARGS_FILE")" = "$(printf '%s\n' error-tracking upload "$DSYM_FOLDER" --kind)" ] || fail "Expected hog error-tracking upload of the dSYM folder, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '1,4p' "$CLI_ARGS_FILE")" = "$(printf '%s\n' error-tracking upload "$DSYM_FOLDER/$DSYM_NAME" --kind)" ] || fail "Expected hog error-tracking upload of the dSYM folder, got: $(cat "$CLI_ARGS_FILE")"
     assert_file_contains_line "$CLI_ARGS_FILE" "dsym"
     assert_file_contains_line "$CLI_ARGS_FILE" "--info-plist"
     assert_file_contains_line "$CLI_ARGS_FILE" "$SRC_ROOT/Config/Info.plist"
@@ -732,18 +747,101 @@ test_leaves_hog_key_unset_without_a_key() {
     fi
 }
 
-test_passes_main_dsym_info_plist_to_hog_without_source_plist() {
+test_fills_unset_release_fields_from_main_dsym_plist_for_hog() {
     create_fixture "hog-dsym-plist"
     TEST_INFOPLIST_FILE=""
     local dsym_plist="${DSYM_FOLDER}/${DSYM_NAME}/Contents/Info.plist"
+    write_plist "$dsym_plist" "3.0.0" "77" "com.example.dsym"
+    install_fake_hog
+
+    run_upload PRODUCT_BUNDLE_IDENTIFIER="" MARKETING_VERSION="" CURRENT_PROJECT_VERSION=""
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(sed -n '/^--release-name$/{n;p;}' "$CLI_ARGS_FILE")" = "com.example.dsym" ] || fail "Expected the release name from the dSYM plist, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '/^--release-version$/{n;p;}' "$CLI_ARGS_FILE")" = "3.0.0" ] || fail "Expected the version from the dSYM plist, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '/^--build$/{n;p;}' "$CLI_ARGS_FILE")" = "77" ] || fail "Expected the build from the dSYM plist, got: $(cat "$CLI_ARGS_FILE")"
+
+    create_fixture "hog-dsym-plist-per-field"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" ""
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    dsym_plist="${DSYM_FOLDER}/${DSYM_NAME}/Contents/Info.plist"
     write_plist "$dsym_plist" "3.0.0" "77"
+    install_fake_hog
+
+    run_upload CURRENT_PROJECT_VERSION=""
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ARGS_FILE" "$SRC_ROOT/Config/Info.plist"
+    [ "$(sed -n '/^--release-version$/{n;p;}' "$CLI_ARGS_FILE")" = "2.10.0" ] || fail "Expected the source plist version to win over the dSYM, got: $(cat "$CLI_ARGS_FILE")"
+    [ "$(sed -n '/^--build$/{n;p;}' "$CLI_ARGS_FILE")" = "77" ] || fail "Expected the build the source plist lacks from the dSYM plist, got: $(cat "$CLI_ARGS_FILE")"
+}
+
+test_passes_only_dsym_bundles_to_hog() {
+    create_fixture "hog-bundles-only"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    mkdir -p "$DSYM_FOLDER/Example Kit.framework.dSYM/Contents" "$DSYM_FOLDER/ExampleApp.app" "$DSYM_FOLDER/Tools"
+    printf 'executable' > "$DSYM_FOLDER/ExampleApp.app/ExampleApp"
+    printf 'mach-o' > "$DSYM_FOLDER/Tools/helper"
     install_fake_hog
 
     run_upload
 
     [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
-    assert_file_contains_line "$CLI_ARGS_FILE" "--info-plist"
-    assert_file_contains_line "$CLI_ARGS_FILE" "$dsym_plist"
+    [ "$(sed -n '3,/^--kind$/p' "$CLI_ARGS_FILE")" = "$(printf '%s\n' "$DSYM_FOLDER/Example Kit.framework.dSYM" "$DSYM_FOLDER/$DSYM_NAME" --kind)" ] || fail "Expected hog to get only the dSYM bundles, got: $(cat "$CLI_ARGS_FILE")"
+    assert_file_does_not_contain_line "$CLI_ARGS_FILE" "$DSYM_FOLDER"
+}
+
+test_translates_legacy_names_in_the_mapped_dotenv_file() {
+    create_fixture "hog-legacy-dotenv"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    local dotenv="${FIXTURE_DIR}/posthog.env"
+    local temp_dir="${FIXTURE_DIR}/tmp"
+    mkdir -p "$temp_dir"
+    printf '# PostHog\nPOSTHOG_CLI_TOKEN=phx_token_from_file\n  POSTHOG_CLI_API_KEY = "phx_key_from_file"\nPOSTHOG_CLI_ENV_ID=4242\nPOSTHOG_CLI_HOST=https://file.example.com' > "$dotenv"
+
+    run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv" TMPDIR="$temp_dir"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_DOTENV_FILE" "POSTHOG_CLI_TOKEN=phx_token_from_file"
+    assert_file_contains_line "$CLI_DOTENV_FILE" 'HOG_PERSONAL_API_KEY= "phx_key_from_file"'
+    assert_file_contains_line "$CLI_DOTENV_FILE" "HOG_PROJECT_ID=4242"
+    assert_file_contains_line "$CLI_DOTENV_FILE" "HOG_HOST=https://file.example.com"
+    [ "$(grep -c '^HOG_PERSONAL_API_KEY=' "$CLI_DOTENV_FILE")" = "1" ] || fail "Expected one key in the dotenv file hog read"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_DOTENV_FILE HOG_DOTENV_FILE)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_API_KEY HOG_PERSONAL_API_KEY)"
+    assert_output_has_line_once "$(legacy_variable_warning POSTHOG_CLI_ENV_ID HOG_PROJECT_ID)"
+    assert_output_lacks "phx_key_from_file"
+    [ -z "$(ls -A "$temp_dir")" ] || fail "Expected the translated dotenv copy to be removed"
+    [ "$(cat "$dotenv")" = "$(printf '# PostHog\nPOSTHOG_CLI_TOKEN=phx_token_from_file\n  POSTHOG_CLI_API_KEY = "phx_key_from_file"\nPOSTHOG_CLI_ENV_ID=4242\nPOSTHOG_CLI_HOST=https://file.example.com')" ] || fail "The original dotenv file must not change"
+
+    create_fixture "hog-legacy-dotenv-hog-names"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    dotenv="${FIXTURE_DIR}/posthog.env"
+    printf 'HOG_PERSONAL_API_KEY=phx_hog_key\nPOSTHOG_CLI_API_KEY=phx_legacy_key\nPOSTHOG_CLI_PROJECT_ID=7\n' > "$dotenv"
+
+    run_upload POSTHOG_CLI_DOTENV_FILE="$dotenv"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    [ "$(grep '^HOG_PERSONAL_API_KEY=' "$CLI_DOTENV_FILE")" = "HOG_PERSONAL_API_KEY=phx_hog_key" ] || fail "Expected the file's own HOG_ key to stay the only one"
+    assert_file_contains_line "$CLI_DOTENV_FILE" "HOG_PROJECT_ID=7"
+
+    create_fixture "hog-own-dotenv"
+    write_plist "$SRC_ROOT/Config/Info.plist" "2.10.0" "154"
+    TEST_INFOPLIST_FILE="Config/Info.plist"
+    install_fake_hog
+    dotenv="${FIXTURE_DIR}/hog.env"
+    printf 'POSTHOG_CLI_API_KEY=phx_legacy_key\n' > "$dotenv"
+
+    run_upload HOG_DOTENV_FILE="$dotenv"
+
+    [ "$STATUS" -eq 0 ] || fail "Expected the hog upload to succeed, got status $STATUS: $OUTPUT"
+    assert_file_contains_line "$CLI_ENV_FILE" "HOG_DOTENV_FILE=$dotenv"
+    assert_file_does_not_contain_line "$CLI_DOTENV_FILE" "HOG_PERSONAL_API_KEY=phx_legacy_key"
 }
 
 test_explains_login_when_hog_needs_a_person() {
@@ -785,7 +883,9 @@ test_hints_oidc_login_in_ci_with_a_key
 test_skips_oidc_hint_without_a_key_or_outside_oidc_ci
 test_names_setup_hog_only_in_github_actions
 test_leaves_hog_key_unset_without_a_key
-test_passes_main_dsym_info_plist_to_hog_without_source_plist
+test_fills_unset_release_fields_from_main_dsym_plist_for_hog
+test_passes_only_dsym_bundles_to_hog
+test_translates_legacy_names_in_the_mapped_dotenv_file
 test_explains_login_when_hog_needs_a_person
 
 echo "upload-symbols tests passed"

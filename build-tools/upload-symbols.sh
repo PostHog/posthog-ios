@@ -359,22 +359,62 @@ main_dsym_info_plist() {
     fi
 }
 
-# --kind dsym keeps hog to the dSYM bundles posthog-cli uploaded. Without it, hog also uploads other
-# symbol files it finds in the build folder, such as React Native sourcemaps.
-CLI_ARGS=("${DWARF_DSYM_FOLDER_PATH}" --kind dsym)
+# hog gets the dSYM bundles, not the folder, because given a folder it also uploads loose Mach-O files
+# with debug info, such as an app or framework binary. posthog-cli uploaded only the bundles, and
+# followed symlinks to find them. --kind dsym keeps hog from reading the bundles as anything else.
+CLI_ARGS=()
+while IFS= read -r -d '' bundle; do
+    CLI_ARGS+=("$bundle")
+done < <(find -L "${DWARF_DSYM_FOLDER_PATH}" -type d -name '*.dSYM' -prune -print0 2>/dev/null | sort -z)
+CLI_ARGS+=(--kind dsym)
 
-# hog has no --main-dsym. posthog-cli read the release fields nothing else set from the main dSYM's
-# Info.plist, so hog gets that plist when the source Info.plist can't be used.
-HOG_INFO_PLIST_PATH="$POSTHOG_INFO_PLIST_PATH"
-if [ -z "$HOG_INFO_PLIST_PATH" ]; then
-    HOG_INFO_PLIST_PATH=$(main_dsym_info_plist)
+if [ -n "$POSTHOG_INFO_PLIST_PATH" ]; then
+    CLI_ARGS+=(--info-plist "$POSTHOG_INFO_PLIST_PATH")
 fi
-if [ -n "$HOG_INFO_PLIST_PATH" ]; then
-    CLI_ARGS+=(--info-plist "$HOG_INFO_PLIST_PATH")
+
+# hog has no --main-dsym. posthog-cli filled each release field that the flags and the source plist
+# left unset from the main dSYM's Info.plist, so the script passes those fields as flags.
+MAIN_DSYM_INFO_PLIST=$(main_dsym_info_plist)
+
+main_dsym_plist_value() {
+    [ -n "$MAIN_DSYM_INFO_PLIST" ] || return
+    /usr/libexec/PlistBuddy -c "Print :$1" "$MAIN_DSYM_INFO_PLIST" 2>/dev/null
+}
+
+if [ -z "${PRODUCT_BUNDLE_IDENTIFIER}" ]; then
+    HOG_RELEASE_NAME=$(resolve_source_plist_value "CFBundleIdentifier")
+    if [ -z "$HOG_RELEASE_NAME" ]; then
+        HOG_RELEASE_NAME=$(main_dsym_plist_value "CFBundleIdentifier")
+    fi
+    if [ -n "$HOG_RELEASE_NAME" ]; then
+        UPLOAD_ARGS+=(--release-name "$HOG_RELEASE_NAME")
+    fi
+fi
+if [ -z "$POSTHOG_RELEASE_VERSION" ] && [ -z "${MARKETING_VERSION}" ]; then
+    HOG_RELEASE_VERSION=$(main_dsym_plist_value "CFBundleShortVersionString")
+    if [ -n "$HOG_RELEASE_VERSION" ]; then
+        UPLOAD_ARGS+=(--release-version "$HOG_RELEASE_VERSION")
+    fi
+fi
+if [ -z "$POSTHOG_BUILD_VERSION" ] && [ -z "${CURRENT_PROJECT_VERSION}" ]; then
+    HOG_BUILD_VERSION=$(main_dsym_plist_value "CFBundleVersion")
+    if [ -n "$HOG_BUILD_VERSION" ]; then
+        UPLOAD_ARGS+=(--build "$HOG_BUILD_VERSION")
+    fi
 fi
 
 # hog reads only HOG_ variables. Carry over the posthog-cli variables a build phase sets today, unless
 # the HOG_ one is set. An unset key stays unset, because HOG_PERSONAL_API_KEY wins over a CI login.
+LEGACY_WARNED=" "
+
+warn_legacy_variable() {
+    case "$LEGACY_WARNED" in
+        *" $1 "*) return ;;
+    esac
+    LEGACY_WARNED="${LEGACY_WARNED}$1 "
+    echo "warning: [PostHog] $1 is a posthog-cli variable. hog reads it as $2 for you, but a future major release will stop reading it. Rename it to $2. Migration guide: ${MIGRATION_GUIDE_URL}"
+}
+
 map_env() {
     local target="$1"
     local source
@@ -384,9 +424,87 @@ map_env() {
     for source in "$@"; do
         if [ -n "${!source:-}" ]; then
             export "$target=${!source}"
-            echo "warning: [PostHog] ${source} is a posthog-cli variable. hog reads it as ${target} for you, but a future major release will stop reading it. Rename it to ${target}. Migration guide: ${MIGRATION_GUIDE_URL}"
+            warn_legacy_variable "$source" "$target"
             return
         fi
+    done
+}
+
+trim() {
+    local value="$1"
+
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+# A file from POSTHOG_CLI_DOTENV_FILE names its credentials the posthog-cli way, and hog reads only
+# HOG_ names from it. hog gets a copy that adds each HOG_ name the file lacks, picked as posthog-cli
+# picked it, so the key, project and host still come from the file as one source. Values are copied
+# as written, because hog strips quotes and spaces the same way posthog-cli did.
+translate_legacy_dotenv() {
+    local file="$1"
+    local line
+    local key
+    local value
+    local api_key=""
+    local token=""
+    local project_id=""
+    local env_id=""
+    local host=""
+    local hog_names=" "
+
+    [ -f "$file" ] && [ -r "$file" ] || return
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(trim "$line")
+        case "$line" in
+            '' | '#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=$(trim "${line%%=*}")
+        value="${line#*=}"
+        case "$key" in
+            POSTHOG_CLI_API_KEY) api_key="$value" ;;
+            POSTHOG_CLI_TOKEN) token="$value" ;;
+            POSTHOG_CLI_PROJECT_ID) project_id="$value" ;;
+            POSTHOG_CLI_ENV_ID) env_id="$value" ;;
+            POSTHOG_CLI_HOST) host="$value" ;;
+            HOG_*) hog_names="${hog_names}${key} " ;;
+        esac
+    done < "$file"
+
+    [ -n "${api_key}${token}${project_id}${env_id}${host}" ] || return
+
+    HOG_TRANSLATED_DOTENV=$(mktemp "${TMPDIR:-/tmp}/posthog-hog-env.XXXXXX") || return
+    trap 'rm -f "$HOG_TRANSLATED_DOTENV"' EXIT
+    {
+        cat "$file"
+        printf '\n'
+    } > "$HOG_TRANSLATED_DOTENV"
+    add_dotenv_entry HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY "$api_key" POSTHOG_CLI_TOKEN "$token"
+    add_dotenv_entry HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID "$project_id" POSTHOG_CLI_ENV_ID "$env_id"
+    add_dotenv_entry HOG_HOST POSTHOG_CLI_HOST "$host"
+    export HOG_DOTENV_FILE="$HOG_TRANSLATED_DOTENV"
+}
+
+# Appends $1=value to the copy from the first non-empty legacy name and value pair that follows,
+# unless the file already sets $1. Reads hog_names from translate_legacy_dotenv.
+add_dotenv_entry() {
+    local target="$1"
+    shift
+
+    case "$hog_names" in
+        *" $target "*) return ;;
+    esac
+    while [ "$#" -ge 2 ]; do
+        if [ -n "$2" ]; then
+            printf '%s=%s\n' "$target" "$2" >> "$HOG_TRANSLATED_DOTENV"
+            warn_legacy_variable "$1" "$target"
+            return
+        fi
+        shift 2
     done
 }
 
@@ -395,7 +513,10 @@ map_hog_env() {
     map_env HOG_PERSONAL_API_KEY POSTHOG_CLI_API_KEY POSTHOG_CLI_TOKEN
     map_env HOG_PROJECT_ID POSTHOG_CLI_PROJECT_ID POSTHOG_CLI_ENV_ID
     map_env HOG_HOST POSTHOG_CLI_HOST
-    map_env HOG_DOTENV_FILE POSTHOG_CLI_DOTENV_FILE
+    if [ -z "${HOG_DOTENV_FILE:-}" ] && [ -n "${POSTHOG_CLI_DOTENV_FILE:-}" ]; then
+        map_env HOG_DOTENV_FILE POSTHOG_CLI_DOTENV_FILE
+        translate_legacy_dotenv "$HOG_DOTENV_FILE"
+    fi
     map_env HOG_DRY_RUN POSTHOG_CLI_DRY_RUN
     map_env HOG_RATE_LIMIT POSTHOG_CLIENT_RATE_LIMIT
     map_env HOG_UPLOAD_CONCURRENCY POSTHOG_CLI_SOURCEMAP_UPLOAD_CONCURRENCY

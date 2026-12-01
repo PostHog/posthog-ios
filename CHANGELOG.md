@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.2
+
+### Patch Changes
+
+- 9ae36f2: Add a `PostHogInternal` SPI flush that waits for the request, so the PostHog React Native plugin no longer resends a fatal JS exception on the next launch.
+
 ## 4.2.1
 
 ### Patch Changes

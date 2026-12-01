@@ -3101,6 +3101,8 @@ Default: true
 
 Note: Event triggers will only work with the instance that first enables surveys. In case of multiple instances, please make sure you are capturing events on the instance that has config.surveys = true
 
+The React Native plugin finds this setter at runtime by its Objective-C selector `setSurveys:` to turn off native surveys, so keep the name and `@objc`. A rename makes the plugin silently leave native surveys on.
+
 #### `PostHogConfig.surveysConfig`
 
 ```swift

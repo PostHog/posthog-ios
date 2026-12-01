@@ -821,6 +821,55 @@ enum PostHogRemoteConfigTest {
                 #expect(calledFlagValue as? String == "web")
             }
 
+            @Test("linked flag report after a flags response sees the committed flags, not the bootstrap", arguments: [false, true])
+            func linkedFlagReportAfterFlagsResponseSeesCommittedFlags(errorsWhileComputingFlags: Bool) async throws {
+                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.bootstrap = PostHogBootstrapConfig(featureFlags: ["recording-platform-check": "ios"], featureFlagPayloads: nil)
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                struct Report {
+                    let value: String?
+                    let usedBootstrapValue: Bool?
+                    let requestId: String?
+                    let flagId: Int?
+                }
+                var reports: [Report] = []
+                var sut: PostHogRemoteConfig?
+                sut = getSut(storage: storage, config: config) { flagKey, flagValue in
+                    let details = sut?.getFeatureFlagDetails(flagKey) as? [String: Any]
+                    let metadata = details?["metadata"] as? [String: Any]
+                    reports.append(Report(
+                        value: flagValue as? String,
+                        usedBootstrapValue: sut?.getBootstrapCallMetadata(flagKey)?.usedBootstrapValue,
+                        requestId: sut?.lastRequestId,
+                        flagId: metadata?["id"] as? Int
+                    ))
+                }
+                let remoteConfig = try #require(sut)
+
+                server.version = 4
+                server.returnReplay = true
+                server.returnReplayWithVariant = true
+                server.returnReplayWithMultiVariant = true
+                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
+                server.errorsWhileComputingFlags = errorsWhileComputingFlags
+
+                await reloadRemoteConfig(remoteConfig)
+                let beforeFlags = try #require(reports.last)
+                #expect(beforeFlags.value == "ios")
+                #expect(beforeFlags.usedBootstrapValue == true)
+
+                await loadFeatureFlags(remoteConfig)
+                let afterFlags = try #require(reports.last)
+                #expect(reports.count == 2)
+                #expect(afterFlags.value == "web")
+                #expect(afterFlags.usedBootstrapValue == false)
+                #expect(afterFlags.requestId == "0f801b5b-0776-42ca-b0f7-8375c95730bf")
+                #expect(afterFlags.flagId == 6)
+            }
+
             @Test("does not call featureFlagCalledCallback when sendFeatureFlagEvent is disabled")
             func doesNotCallFeatureFlagCalledCallbackWhenSendFeatureFlagEventDisabled() async {
                 let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")

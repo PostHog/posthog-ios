@@ -88,17 +88,20 @@ HOG_EXIT_NEEDS_PERSON=3
 # CLIs as Node scripts, so node has to be on PATH as well as the CLI. These folders go after the
 # caller's PATH, and nvm's last, so a CLI the caller pins, such as with PostHog/setup-hog, or one in
 # ~/.local/bin or ~/.posthog wins over an older one an nvm Node version still holds.
-# POSTHOG_CLI_SEARCH_PATH replaces these folders so the tests don't find the CLIs installed on the
-# machine.
+# POSTHOG_CLI_SEARCH_PATH replaces the folders outside HOME, so the tests, which set HOME to a fixture,
+# never reach the CLIs installed on the machine.
+NVM_DIRS=("$HOME/.nvm/versions/node"/*/bin)
 if [ -n "${POSTHOG_CLI_SEARCH_PATH+set}" ]; then
-    export PATH="${PATH}${POSTHOG_CLI_SEARCH_PATH:+:$POSTHOG_CLI_SEARCH_PATH}"
+    SYSTEM_PATH="$POSTHOG_CLI_SEARCH_PATH"
 else
-    NVM_PATH=""
-    for dir in "$HOME/.nvm/versions/node"/*/bin /opt/homebrew/Cellar/nvm/*/versions/node/*/bin; do
-        [ -d "$dir" ] && NVM_PATH="$dir${NVM_PATH:+:$NVM_PATH}"
-    done
-    export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog${NVM_PATH:+:$NVM_PATH}"
+    SYSTEM_PATH="/usr/local/bin:/opt/homebrew/bin"
+    NVM_DIRS+=(/opt/homebrew/Cellar/nvm/*/versions/node/*/bin)
 fi
+NVM_PATH=""
+for dir in "${NVM_DIRS[@]}"; do
+    [ -d "$dir" ] && NVM_PATH="$dir${NVM_PATH:+:$NVM_PATH}"
+done
+export PATH="${PATH}${SYSTEM_PATH:+:$SYSTEM_PATH}:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.posthog${NVM_PATH:+:$NVM_PATH}"
 
 # Prints the path of the CLI named $1. Looks in the folder $2 when it is set, then on PATH, at $3, and
 # in npm's global and project folders. PATH comes before $3 so a CLI a CI job pins there, such as with

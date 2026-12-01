@@ -1323,6 +1323,30 @@ enum PostHogRemoteConfigTest {
                 #expect(recorder.keys == ["flag-a"])
             }
 
+            @Test("the cache preload at init reports the trigger group flag legs from the cached flags")
+            func cachePreloadReportsTriggerGroupFlagLegsFromCachedFlags() {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                storage.setDictionary(forKey: .remoteConfig, contents: [
+                    "sessionRecording": [
+                        "endpoint": "/s/",
+                        "linkedFlag": "v1-flag",
+                        "version": 2,
+                        "triggerGroups": [flagGroup("g1", flag: "flag-a"), flagGroup("g2", flag: "flag-b")],
+                    ],
+                ])
+                storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["flag-a": "control", "v1-flag": true])
+
+                let recorder = ExposureRecorder()
+                _ = getSut(storage: storage) { key, value in
+                    recorder.record(key, value)
+                }
+
+                #expect(recorder.keys == ["flag-a"])
+                #expect(recorder.values(for: "flag-a").first as? String == "control")
+            }
+
             @Test("trigger group flag leg report after a flags response sees the committed flags, not the bootstrap")
             func triggerGroupFlagLegReportAfterFlagsResponseSeesCommittedFlags() async throws {
                 let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")

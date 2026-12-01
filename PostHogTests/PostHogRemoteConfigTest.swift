@@ -870,6 +870,36 @@ enum PostHogRemoteConfigTest {
                 #expect(afterFlags.flagId == 6)
             }
 
+            @Test("a flags response dropped by reset() reports no linked flag")
+            func flagsResponseDroppedByResetReportsNoLinkedFlag() async {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                var reportedValues: [Any?] = []
+                let sut = getSut(storage: storage) { _, flagValue in
+                    reportedValues.append(flagValue)
+                }
+
+                server.returnReplay = true
+                server.returnReplayWithVariant = true
+                server.returnReplayWithMultiVariant = true
+                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
+
+                await reloadRemoteConfig(sut)
+                #expect(reportedValues.isEmpty)
+
+                server.flagsResponseDelay = 0.3
+                await withCheckedContinuation { continuation in
+                    sut.loadFeatureFlags(distinctId: "distinctId", anonymousId: "anonymousId", groups: [:]) { _ in
+                        continuation.resume()
+                    }
+                    sut.clear()
+                }
+
+                #expect(reportedValues.isEmpty)
+                #expect(sut.isSessionReplayFlagActive() == false)
+            }
+
             @Test("does not call featureFlagCalledCallback when sendFeatureFlagEvent is disabled")
             func doesNotCallFeatureFlagCalledCallbackWhenSendFeatureFlagEventDisabled() async {
                 let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")

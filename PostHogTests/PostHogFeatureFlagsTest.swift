@@ -1289,7 +1289,7 @@ enum PostHogFeatureFlagsTest {
         @Test("reports a flag read while opted out once the user opts in and reads it again")
         func reportsFlagReadAfterOptIn() async throws {
             config.sendFeatureFlagEvent = true
-            config.flushAt = 1
+            config.flushAt = 10
             let sut = track(PostHogSDK.with(config))
 
             await withCheckedContinuation { continuation in
@@ -1300,7 +1300,6 @@ enum PostHogFeatureFlagsTest {
 
             sut.optOut()
             #expect(sut.getFeatureFlagResult("bool-value") != nil)
-            config.flushAt = 10
             server.reset(batchCount: 1)
             sut.optIn()
 

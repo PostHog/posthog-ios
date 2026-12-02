@@ -155,6 +155,8 @@
            description != appearance?.introScreenDescription { return true }
         if let buttonText = translation.introScreenButtonText,
            buttonText != appearance?.introScreenButtonText { return true }
+        if let skipText = translation.skipButtonText,
+           skipText != appearance?.skipButtonText { return true }
         return false
     }
 

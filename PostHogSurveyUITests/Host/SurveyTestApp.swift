@@ -46,6 +46,7 @@ private final class SurveyFixture: ObservableObject {
         let flag = environment["SURVEY_SKIP"] ?? "true"
         position = environment["SURVEY_POSITION"]
         let fontFamily = environment["SURVEY_FONT"]
+        let skipButtonText = environment["SURVEY_SKIP_TEXT"]
         let type = kind == "number" || kind == "emoji" ? "rating" : kind == "multiple" ? "multiple_choice" : "single_choice"
         var first: [String: Any] = [
             "id": "first", "question": "First question", "type": type,
@@ -75,8 +76,8 @@ private final class SurveyFixture: ObservableObject {
         }
         survey = PostHogDisplaySurvey(
             id: "ui-test", name: "UI test", questions: questions,
-            appearance: position != nil || fontFamily != nil
-                ? Self.appearance(position: position, fontFamily: fontFamily) : nil,
+            appearance: position != nil || fontFamily != nil || skipButtonText != nil
+                ? Self.appearance(position: position, fontFamily: fontFamily, skipButtonText: skipButtonText) : nil,
             startDate: nil, endDate: nil
         )
         controller.onSurveyResponse = { [weak self] _, index, response in
@@ -115,7 +116,7 @@ private final class SurveyFixture: ObservableObject {
         }
     }
 
-    private static func appearance(position: String?, fontFamily: String?) -> PostHogDisplaySurveyAppearance {
+    private static func appearance(position: String?, fontFamily: String?, skipButtonText: String?) -> PostHogDisplaySurveyAppearance {
         PostHogDisplaySurveyAppearance(
             fontFamily: fontFamily,
             backgroundColor: nil,
@@ -136,7 +137,8 @@ private final class SurveyFixture: ObservableObject {
             thankYouMessageDescription: nil,
             thankYouMessageDescriptionContentType: nil,
             thankYouMessageCloseButtonText: nil,
-            position: position
+            position: position,
+            skipButtonText: skipButtonText
         )
     }
 }

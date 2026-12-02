@@ -507,7 +507,8 @@
                             thankYouMessageCloseButtonText: nil,
                             introScreenHeader: nil,
                             introScreenDescription: nil,
-                            introScreenButtonText: nil
+                            introScreenButtonText: nil,
+                            skipButtonText: nil
                         )]
                     )
                 }
@@ -965,8 +966,23 @@
                 #expect(display.appearance?.thankYouMessageHeader == "Merci!")
                 #expect(display.appearance?.introScreenHeader == "Bienvenue!")
                 #expect(display.appearance?.introScreenButtonText == "Commencer")
+                #expect(display.appearance?.skipButtonText == "Passer")
                 // introScreenDescription was not translated — falls back
                 #expect(display.appearance?.introScreenDescription == "Two quick questions.")
+            }
+
+            @Test("skipButtonText decodes from appearance and falls back when a translation omits it")
+            func skipButtonTextDecodesAndFallsBack() throws {
+                let data = try loadFixture("fixture_survey_translations")
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+                #expect(survey.appearance?.skipButtonText == "Skip")
+
+                let resolved = resolveSurveyTranslations(survey: survey, targetLanguage: "pt")
+                let display = survey.toDisplaySurvey(
+                    surveyTranslation: resolved.survey,
+                    questionTranslations: resolved.questions
+                )
+                #expect(display.appearance?.skipButtonText == "Skip")
             }
 
             @Test("display survey without translations renders original")

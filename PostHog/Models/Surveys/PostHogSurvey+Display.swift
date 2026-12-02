@@ -136,7 +136,8 @@
                 introScreenDescription: translation?.introScreenDescription ?? introScreenDescription,
                 introScreenDescriptionContentType: introScreenDescriptionContentType?.toDisplayContentType(),
                 introScreenButtonText: translation?.introScreenButtonText ?? introScreenButtonText,
-                position: position?.wireValue
+                position: position?.wireValue,
+                skipButtonText: translation?.skipButtonText ?? skipButtonText
             )
         }
     }

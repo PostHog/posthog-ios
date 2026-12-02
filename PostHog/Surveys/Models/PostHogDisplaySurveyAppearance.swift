@@ -25,6 +25,8 @@ import Foundation
         public let submitButtonText: String?
         /// Optional text color for the submit button as web color
         public let submitButtonTextColor: String?
+        /// Optional custom text for the skip button shown on optional questions
+        public let skipButtonText: String?
 
         // Text colors
         /// Optional primary text color as web color (for questions, close button, etc.)
@@ -105,7 +107,8 @@ import Foundation
             introScreenDescription: String? = nil,
             introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = nil,
             introScreenButtonText: String? = nil,
-            position: String? = nil
+            position: String? = nil,
+            skipButtonText: String? = nil
         ) {
             self.fontFamily = fontFamily
             self.backgroundColor = backgroundColor
@@ -132,6 +135,7 @@ import Foundation
             self.introScreenDescriptionContentType = introScreenDescriptionContentType
             self.introScreenButtonText = introScreenButtonText
             self.position = position
+            self.skipButtonText = skipButtonText
             super.init()
         }
     }

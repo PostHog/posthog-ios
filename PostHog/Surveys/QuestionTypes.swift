@@ -48,16 +48,19 @@
                             .stroke(appearance.borderColor, lineWidth: 1)
                     )
 
-                BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                BottomSection(
+                    label: question.buttonText ?? appearance.submitButtonText,
+                    isSubmitEnabled: canSubmit,
+                    onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                ) {
                     let resp = text.trimmingCharacters(in: .whitespaces)
                     onNextQuestion(resp.isEmpty ? nil : text)
                 }
-                .disabled(!canSubmit)
             }
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
+            if question.isOptional { return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             return !text.isEmpty
         }
 
@@ -143,10 +146,16 @@
                 }
 
                 if !question.skipSubmitButton {
-                    BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                    BottomSection(
+                        label: question.buttonText ?? appearance.submitButtonText,
+                        isSubmitEnabled: canSubmit,
+                        onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                    ) {
                         onNextQuestion(rating)
                     }
-                    .disabled(!canSubmit)
+                } else if question.isOptional {
+                    SkipSection { onNextQuestion(nil) }
+                        .padding(.bottom, 16)
                 }
             }
         }
@@ -161,8 +170,7 @@
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return rating != nil
+            rating != nil
         }
 
         private var scale: PostHogSurveyRatingScale {
@@ -197,10 +205,16 @@
                 )
 
                 if !question.shouldAutoSubmit {
-                    BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                    BottomSection(
+                        label: question.buttonText ?? appearance.submitButtonText,
+                        isSubmitEnabled: canSubmit,
+                        onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                    ) {
                         onNextQuestion(response)
                     }
-                    .disabled(!canSubmit)
+                } else if question.isOptional {
+                    SkipSection { onNextQuestion(nil) }
+                        .padding(.bottom, 16)
                 }
             }
         }
@@ -227,8 +241,7 @@
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {
@@ -262,10 +275,13 @@
                     shuffleOptions: question.shuffleOptions
                 )
 
-                BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                BottomSection(
+                    label: question.buttonText ?? appearance.submitButtonText,
+                    isSubmitEnabled: canSubmit,
+                    onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                ) {
                     onNextQuestion(response)
                 }
-                .disabled(!canSubmit)
             }
         }
 
@@ -279,8 +295,7 @@
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {

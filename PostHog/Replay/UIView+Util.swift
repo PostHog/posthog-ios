@@ -565,36 +565,54 @@
     }
 
     /// Case-insensitive token search that answers exactly like `String.range(of:options: .caseInsensitive)`
-    /// but stays on UTF-8 bytes. Foundation's case folding is slow for non-ASCII strings, so it only runs
-    /// where it can change the answer: on a hit in a non-ASCII string (a combining mark can split the
-    /// match) or when a scalar that folds to ASCII is present (Kelvin sign, long s, ...).
+    /// for a lowercase ASCII token, without Foundation's slow case folding in the common case. It scans the
+    /// string's UTF-8 storage, or one UTF-16 copy of a bridged non-ASCII `NSString`, and asks Foundation only
+    /// when a scalar that folds to ASCII is present (Kelvin sign, long s, sharp s, ...) or a non-ASCII string has a hit.
     enum AccessibilityTokenScan {
         /// `token` must be lowercase ASCII.
         static func contains(_ string: String, token: String) -> Bool {
-            var string = string
-            let (found, hasNonASCII) = string.withUTF8 { bytes in
-                (asciiContains(bytes, token: token), bytes.contains { $0 >= 0x80 })
+            if let answer = string.utf8.withContiguousStorageIfAvailable({ contains($0, in: string, token: token) }) {
+                return answer
             }
-            guard hasNonASCII else { return found }
-            guard found || string.unicodeScalars.contains(where: mayFoldToASCII) else { return false }
+            // Bridged non-ASCII NSStrings: one bulk UTF-16 copy is cheaper than transcoding to UTF-8.
+            let scan = { (units: UnsafeBufferPointer<UInt16>) in contains(units, in: string, token: token) }
+            return string.utf16.withContiguousStorageIfAvailable(scan) ?? Array(string.utf16).withUnsafeBufferPointer(scan)
+        }
+
+        /// Whether Foundation's case-insensitive search can fold this non-ASCII scalar to ASCII letters.
+        static func foldsToASCII(_ value: UInt32) -> Bool {
+            switch value {
+            case 0xDF, 0x130, 0x131, 0x149, 0x17F, 0x1F0, 0x1E96 ... 0x1E9A, 0x1E9E, 0x212A, 0xFB00 ... 0xFB06:
+                return true
+            default:
+                return false
+            }
+        }
+
+        private static func contains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, in string: String, token: String
+        ) -> Bool {
+            guard let firstNonASCII = units.firstIndex(where: { $0 >= 0x80 }) else {
+                return asciiContains(units, token: token)
+            }
+            // Only Foundation can answer when a scalar folds to ASCII, or when a combining mark could split a hit.
+            let mayFold = Unit.bitWidth == 16
+                ? units[firstNonASCII...].contains { foldsToASCII(UInt32($0)) }
+                : string.unicodeScalars.contains { foldsToASCII($0.value) }
+            guard mayFold || asciiContains(units, token: token) else { return false }
             return string.range(of: token, options: .caseInsensitive) != nil
         }
 
-        static func mayFoldToASCII(_ scalar: Unicode.Scalar) -> Bool {
-            guard !scalar.isASCII else { return false }
-            let properties = scalar.properties
-            return [properties.lowercaseMapping, properties.uppercaseMapping, properties.titlecaseMapping]
-                .contains { $0.unicodeScalars.contains(where: \.isASCII) }
-        }
-
-        private static func asciiContains(_ bytes: UnsafeBufferPointer<UInt8>, token: String) -> Bool {
+        private static func asciiContains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, token: String
+        ) -> Bool {
             var token = token
             return token.withUTF8 { needle in
-                let last = bytes.count - needle.count
+                let last = units.count - needle.count
                 guard last >= 0 else { return false }
                 for start in 0 ... last {
                     var index = 0
-                    while index < needle.count, lowercased(bytes[start + index]) == needle[index] {
+                    while index < needle.count, lowercased(units[start + index]) == Unit(needle[index]) {
                         index += 1
                     }
                     if index == needle.count {
@@ -605,8 +623,8 @@
             }
         }
 
-        private static func lowercased(_ byte: UInt8) -> UInt8 {
-            byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte
+        private static func lowercased<Unit: FixedWidthInteger & UnsignedInteger>(_ unit: Unit) -> Unit {
+            unit >= 0x41 && unit <= 0x5A ? unit | 0x20 : unit
         }
     }
 #endif

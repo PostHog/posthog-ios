@@ -3628,13 +3628,19 @@ let maxRetryDelay = 30.0
         "$session_id",
         "$lib",
         "$lib_version",
-        // Mobile's debug/breakdown analog to python's $os/$os_version/$python_runtime and browser
-        // JS's $current_url/$pathname: kept so OS- and app-version-segmented insights still work.
+        // Mobile's analog to python's $os/$os_version/$python_runtime. They keep OS- and app-version breakdowns working.
         "$os_name",
         "$os_version",
         "$app_version",
-        // Sessions v2 stores a session's initial device type from its first event, which can be a minimal flag call.
+        // Sessions v2 stores a session's initial device properties and its entry URL from its first event,
+        // which can be a minimal flag call. iOS sets only $device_type itself, but apps can register the others.
         "$device_type",
+        "$browser",
+        "$browser_version",
+        "$os",
+        "$viewport_width",
+        "$viewport_height",
+        "$current_url",
         // Session attribution: web analytics reads session-initial attribution from the first event
         // in a session, which can be a minimized $feature_flag_called. iOS doesn't register these
         // itself, but apps can via register(). The full $referrer is intentionally excluded.

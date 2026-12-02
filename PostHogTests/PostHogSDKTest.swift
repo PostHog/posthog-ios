@@ -1280,6 +1280,40 @@ final class PostHogSDKTests {
         sut.close()
     }
 
+    @Test("keeps registered session-initial device properties and $current_url on minimal feature flag events")
+    func keepsRegisteredSessionPropertiesOnMinimalFeatureFlagEvents() throws {
+        server.minimalFlagCalledEvents = true
+        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
+
+        waitForFeatureFlagsLoaded(server, sut)
+
+        // iOS doesn't collect these itself, but an app can register them, and sessions v2 reads them.
+        let sessionProperties: [String: Any] = [
+            "$browser": "Safari",
+            "$browser_version": "18",
+            "$os": "iOS",
+            "$viewport_width": 390,
+            "$viewport_height": 844,
+            "$current_url": "https://app.example.com/pricing",
+        ]
+        sut.register(sessionProperties)
+        #expect(sut.isFeatureEnabled("string-value") == true)
+
+        let events = getBatchedEvents(server)
+        let event = try #require(events.first)
+        #expect(event.event == "$feature_flag_called")
+        #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$browser"] as? String == "Safari")
+        #expect(event.properties["$browser_version"] as? String == "18")
+        #expect(event.properties["$os"] as? String == "iOS")
+        #expect(event.properties["$viewport_width"] as? Int == 390)
+        #expect(event.properties["$viewport_height"] as? Int == 844)
+        #expect(event.properties["$current_url"] as? String == "https://app.example.com/pricing")
+
+        sut.reset()
+        sut.close()
+    }
+
     @Test("keeps session-attribution super properties but not $referrer on minimal feature flag events")
     func keepsSessionAttributionOnMinimalFeatureFlagEvents() throws {
         server.minimalFlagCalledEvents = true

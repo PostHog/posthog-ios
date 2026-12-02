@@ -25,6 +25,8 @@
         // also where the observer callback runs, so the hot path takes no lock.
         private var observer: CFRunLoopObserver?
         private var didConsiderCurrentCycle = false
+        private var isInBackground = false
+        private var lifecycleTokens: [RegistrationToken] = []
 
         var isObserving: Bool {
             observer != nil
@@ -104,6 +106,7 @@
             }
 
             self.observer = observer
+            trackBackgroundState()
             // commonModes so tracking modes (scrolling, gestures) are covered as well as the default mode.
             CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
@@ -112,9 +115,22 @@
             guard let observer else { return }
             self.observer = nil
             didConsiderCurrentCycle = false
+            lifecycleTokens = []
             // Invalidate removes the observer from every run loop it was added to, so an explicit
             // CFRunLoopRemoveObserver first would be redundant.
             CFRunLoopObserverInvalidate(observer)
+        }
+
+        /// Reading `UIApplication.applicationState` takes a lock, too costly for every run-loop cycle, so the
+        /// state is read once here, which pauses a publisher installed mid-background at once, and then
+        /// follows the lifecycle callbacks.
+        private func trackBackgroundState() {
+            let lifecycle = DI.main.appLifecyclePublisher
+            isInBackground = lifecycle.isInBackground
+            lifecycleTokens = [
+                lifecycle.onDidEnterBackground.subscribe { [weak self] in self?.onMain { $0.isInBackground = true } },
+                lifecycle.onDidBecomeActive.subscribe { [weak self] in self?.onMain { $0.isInBackground = false } },
+            ]
         }
 
         // MARK: - Observer callback
@@ -126,9 +142,8 @@
                 didConsiderCurrentCycle = false
                 return
             }
-            // A backgrounded app has nothing to capture for anybody. Read rather than tracked, so a
-            // publisher installed mid-background is paused without waiting for the next notification.
-            guard !DI.main.appLifecyclePublisher.isInBackground, !didConsiderCurrentCycle else { return }
+            // A backgrounded app has nothing to capture for anybody.
+            guard !didConsiderCurrentCycle, !isInBackground else { return }
             didConsiderCurrentCycle = true
             #if TESTING
                 emittedOpportunities += 1

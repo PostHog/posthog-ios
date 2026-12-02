@@ -501,17 +501,15 @@
         }
 
         /// Whether this layer or an ancestor has an animation, so the model may not match the screen.
+        /// Never memoized: app code a walk calls (a `text` getter, say) can start an animation, and a stale "not
+        /// animating" would keep a moving view's mask where the model is instead of failing closed.
         var hasAnimationInChain: Bool {
-            if let memo = ChainMemo.current {
-                return memo.animationInChain(self)
-            }
-            return animationKeys() != nil || superlayer?.hasAnimationInChain == true
+            animationKeys() != nil || superlayer?.hasAnimationInChain == true
         }
 
-        /// Answers the chain questions once per layer for the duration of `body`, so a walk that measures many regions
-        /// under the same ancestors pays for each ancestor once rather than once per region. The tree must not change
-        /// inside `body`: the memo ends with it, so the next walk reads layers and animations afresh. Off the main
-        /// thread, or nested, `body` runs unmemoized.
+        /// Answers `hasAppDefinedLayerInChain` once per layer for the duration of `body`, so a walk that measures many
+        /// regions under the same ancestors pays for each ancestor once rather than once per region. The memo ends with
+        /// `body`, so the next walk reads the tree afresh. Off the main thread, or nested, `body` runs unmemoized.
         static func memoizingChains<T>(_ body: () -> T) -> T {
             guard Thread.isMainThread, ChainMemo.active == nil else {
                 return body()
@@ -535,31 +533,20 @@
             }
 
             // Values retain their layer so an identifier can't be reused by a new layer inside the scope.
+            // A stale "not app-defined" after app code moves a layer during the walk is safe: the move isn't committed
+            // yet, so `presentation()` still reads the chain the cached answer describes.
             private var appDefined: [ObjectIdentifier: (layer: CALayer, inChain: Bool)] = [:]
-            private var animating: [ObjectIdentifier: (layer: CALayer, inChain: Bool)] = [:]
 
             func appDefinedInChain(_ layer: CALayer) -> Bool {
-                Self.inChain(layer, &appDefined) {
-                    #if TESTING
-                        CALayer.chainStepsForTesting += 1
-                    #endif
-                    return $0.isAppDefined
-                }
-            }
-
-            func animationInChain(_ layer: CALayer) -> Bool {
-                Self.inChain(layer, &animating) { $0.animationKeys() != nil }
-            }
-
-            private static func inChain(_ layer: CALayer, _ cache: inout [ObjectIdentifier: (layer: CALayer, inChain: Bool)],
-                                        _ holds: (CALayer) -> Bool) -> Bool
-            {
                 let key = ObjectIdentifier(layer)
-                if let cached = cache[key] {
+                if let cached = appDefined[key] {
                     return cached.inChain
                 }
-                let inChain = holds(layer) || layer.superlayer.map { inChain($0, &cache, holds) } == true
-                cache[key] = (layer, inChain)
+                #if TESTING
+                    CALayer.chainStepsForTesting += 1
+                #endif
+                let inChain = layer.isAppDefined || layer.superlayer.map(appDefinedInChain) == true
+                appDefined[key] = (layer, inChain)
                 return inChain
             }
         }

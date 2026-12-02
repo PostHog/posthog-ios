@@ -248,6 +248,11 @@
             return containers
         }
 
+        /// The layers above the window's, which every chain walk also reaches.
+        private func windowAncestors(_ window: UIWindow) -> Int {
+            sequence(first: window.layer, next: { $0.superlayer }).reduce(-1) { count, _ in count + 1 }
+        }
+
         private func allLayers(_ layer: CALayer) -> [CALayer] {
             [layer] + (layer.sublayers ?? []).flatMap(allLayers) + (layer.mask.map(allLayers) ?? [])
         }
@@ -267,17 +272,23 @@
             }
             let layers = allLayers(window.layer)
 
+            CALayer.chainStepsForTesting = 0
             let walked = layers.map { ($0.hasAppDefinedLayerInChain, $0.hasAnimationInChain) }
+            let walkedSteps = CALayer.chainStepsForTesting
+            CALayer.chainStepsForTesting = 0
             let memoized = CALayer.memoizingChains { layers.map { ($0.hasAppDefinedLayerInChain, $0.hasAnimationInChain) } }
+            let memoizedSteps = CALayer.chainStepsForTesting
             #expect(memoized.elementsEqual(walked) { $0 == $1 })
+            #expect(memoizedSteps <= walkedSteps, "memo: \(memoizedSteps), walk: \(walkedSteps)")
+            #expect(memoizedSteps <= layers.count + windowAncestors(window), "steps: \(memoizedSteps), layers: \(layers.count)")
 
             CALayer.chainStepsForTesting = 0
             let rects = try #require(sut.integration.collectMaskableRects(in: window))
+            #expect(CALayer.chainStepsForTesting <= layers.count + windowAncestors(window), "walk steps: \(CALayer.chainStepsForTesting)")
             #expect(rects.count == Self.depth + Self.leafFields)
             if appDefinedAt != nil, animating {
                 #expect(rects.contains { $0.contains(window.bounds) }, "\(rects)")
             }
-            #expect(CALayer.chainStepsForTesting <= layers.count, "steps: \(CALayer.chainStepsForTesting), layers: \(layers.count)")
         }
 
         enum Change: CaseIterable {
@@ -324,6 +335,61 @@
             #expect(second.contains { $0.contains(window.bounds) }, "\(second)")
         }
 
+        enum MidWalkChange: CaseIterable {
+            /// An app-defined ancestor starts to animate.
+            case startsAnimating
+            /// The fields' container moves under an app-defined layer.
+            case becomesAppDefined
+        }
+
+        /// Two masked fields in a container; the second's `text` getter, which the walk reads after it measured the
+        /// first, makes the change. The walk must answer the second field's chain afresh.
+        @Test("A chain change made by app code during a walk reaches the fields measured after it", arguments: MidWalkChange.allCases)
+        func midWalkChainChange(change: MidWalkChange) async throws {
+            let sut = makeSut()
+            defer { teardown(sut) }
+            let window = makeReplayTestWindow()
+            defer { window.isHidden = true }
+            let wrapper = AppLayerView(frame: window.bounds)
+            window.addSubview(wrapper)
+            let container = change == .startsAnimating
+                ? AppLayerView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
+                : UIView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
+            let first = UITextField(frame: CGRect(x: 10, y: 10, width: 120, height: 30))
+            first.text = "secret"
+            let second = TextReadTriggerField(frame: CGRect(x: 10, y: 60, width: 120, height: 30))
+            second.text = "secret"
+            container.addSubview(first)
+            container.addSubview(second)
+            window.addSubview(container)
+            window.layoutIfNeeded()
+            try await commit()
+
+            var fired = 0
+            second.onTextRead = { [weak container] in
+                fired += 1
+                guard let container else { return }
+                switch change {
+                case .startsAnimating:
+                    let animation = CABasicAnimation(keyPath: "position.y")
+                    animation.fromValue = 120
+                    animation.toValue = 260
+                    animation.duration = 10
+                    container.layer.add(animation, forKey: "midWalk")
+                case .becomesAppDefined:
+                    wrapper.addSubview(container)
+                }
+            }
+            AppLayer.copies = 0
+
+            let rects = try #require(sut.integration.collectMaskableRects(in: window))
+            #expect(fired == 1)
+            #expect(AppLayer.copies == 0)
+            if change == .startsAnimating {
+                #expect(rects.contains { $0.contains(window.bounds) }, "\(rects)")
+            }
+        }
+
         @Test("Off the main thread the chain checks bypass a walk's memo")
         func offMainSkipsMemo() {
             let parent = CALayer()
@@ -331,21 +397,37 @@
             parent.addSublayer(child)
 
             let (onMain, offMain) = CALayer.memoizingChains { () -> (Bool, Bool) in
-                _ = child.hasAnimationInChain
-                parent.add(CABasicAnimation(keyPath: "opacity"), forKey: "test")
+                _ = child.hasAppDefinedLayerInChain
+                AppLayer().addSublayer(parent)
                 nonisolated(unsafe) let child = child
                 nonisolated(unsafe) var offMain = false
                 let done = DispatchSemaphore(value: 0)
                 Thread.detachNewThread {
-                    offMain = child.hasAnimationInChain
+                    offMain = child.hasAppDefinedLayerInChain
                     done.signal()
                 }
                 done.wait()
-                return (child.hasAnimationInChain, offMain)
+                return (child.hasAppDefinedLayerInChain, offMain)
             }
             #expect(!onMain, "the walk's memo answers on main")
             #expect(offMain)
-            #expect(child.hasAnimationInChain, "the memo ends with the walk")
+            #expect(child.hasAppDefinedLayerInChain, "the memo ends with the walk")
+        }
+    }
+
+    /// A text field that runs `onTextRead` once, the first time its text is read.
+    private final class TextReadTriggerField: UITextField {
+        var onTextRead: (() -> Void)?
+
+        override var text: String? {
+            get {
+                if let onTextRead {
+                    self.onTextRead = nil
+                    onTextRead()
+                }
+                return super.text
+            }
+            set { super.text = newValue }
         }
     }
 

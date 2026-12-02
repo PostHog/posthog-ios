@@ -1369,6 +1369,35 @@ enum PostHogFeatureFlagsTest {
             sut.close()
         }
 
+        @Test("drops a flag read while opted out when reset() runs before opt in")
+        func dropsPendingFlagReadAfterReset() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 10
+            // Keeps the distinct id across reset(), so only the reset clears the held read.
+            config.reuseAnonymousId = true
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            sut.reset()
+            server.reset(batchCount: 1)
+            sut.optIn()
+            sut.capture("marker")
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            #expect(events.contains { $0.event == "marker" })
+            #expect(!events.contains { $0.event == "$feature_flag_called" })
+
+            sut.close()
+        }
+
         @Test("getFeatureFlag returns consistent values with getFeatureFlagResult")
         func getFeatureFlagReturnsSameValue() async throws {
             let sut = track(PostHogSDK.with(config))

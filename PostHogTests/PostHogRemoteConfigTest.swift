@@ -1423,6 +1423,91 @@ enum PostHogRemoteConfigTest {
                 #expect(didReset)
                 #expect(result.featureFlags?["post-reset-flag"] as? Bool == true)
             }
+
+            @Test("a reset() during the first /config trigger group flag leg report stops the second report")
+            func resetDuringConfigTriggerGroupFlagLegReportStopsRemainingReports() async throws {
+                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.bootstrap = PostHogBootstrapConfig(featureFlags: ["flag-a": true, "flag-b": true], featureFlagPayloads: nil)
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                let recorder = ExposureRecorder()
+                var sut: PostHogRemoteConfig?
+                sut = getSut(storage: storage, config: config) { key, value in
+                    recorder.record(key, value)
+                    sut?.clear()
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a"), flagGroup("g2", flag: "flag-b")]
+
+                await reloadRemoteConfig(remoteConfig)
+
+                #expect(recorder.keys == ["flag-a"])
+            }
+
+            @Test("a reset() during the /config trigger group flag leg report keeps the project's trigger groups")
+            func resetDuringConfigTriggerGroupFlagLegReportKeepsTriggerGroups() async throws {
+                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.bootstrap = PostHogBootstrapConfig(featureFlags: ["flag-a": true], featureFlagPayloads: nil)
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                var sut: PostHogRemoteConfig?
+                var didReset = false
+                sut = getSut(storage: storage, config: config) { _, _ in
+                    didReset = true
+                    sut?.clear()
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a")]
+
+                await reloadRemoteConfig(remoteConfig)
+
+                #expect(didReset)
+                #expect(remoteConfig.hasSessionRecordingTriggerGroups())
+            }
+
+            @Test("a reset() during the quota limited reload's trigger group flag leg report hands the callback the post-reset result")
+            func resetDuringQuotaLimitedFlagLegReportHandsCallbackPostResetResult() async throws {
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                var sut: PostHogRemoteConfig?
+                var armed = false
+                var didReset = false
+                sut = getSut(storage: storage) { _, _ in
+                    guard armed, !didReset, let sut else { return }
+                    didReset = true
+                    sut.clear()
+                    self.server.quotaLimitFeatureFlags = false
+                    self.server.featureFlags = ["post-reset-flag": true]
+                    sut.loadFeatureFlags(distinctId: "newDistinctId", anonymousId: "newAnonymousId", groups: [:])
+                }
+                let remoteConfig = try #require(sut)
+
+                server.returnReplay = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a")]
+                server.featureFlags = ["flag-a": true]
+
+                await reloadConfigThenFlags(remoteConfig)
+
+                armed = true
+                server.quotaLimitFeatureFlags = true
+                let result = await withCheckedContinuation { continuation in
+                    remoteConfig.loadFeatureFlags(distinctId: "distinctId", anonymousId: "anonymousId", groups: [:]) { result in
+                        continuation.resume(returning: result)
+                    }
+                }
+
+                #expect(didReset)
+                #expect(result.featureFlags?["post-reset-flag"] as? Bool == true)
+            }
         }
     #endif
 

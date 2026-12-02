@@ -268,8 +268,11 @@ class PostHogRemoteConfig {
 
                 // process session replay config
                 #if os(iOS)
-                    let featureFlags = self.featureFlagsLock.withLock { self.featureFlags }
-                    self.processSessionRecordingConfig(config, featureFlags: featureFlags ?? [:])
+                    // One read: a reset() between two reads would pair the old flags with the new generation.
+                    let (featureFlags, generation) = self.featureFlagsLock.withLock { (self.featureFlags, self.featureFlagsResetGeneration) }
+                    // No generation: the project's replay config applies even after a reset().
+                    let exposures = self.processSessionRecordingConfig(config, featureFlags: featureFlags ?? [:])
+                    self.reportLinkedFlagExposures(exposures, generation: generation)
                 #endif
 
                 // process error tracking config
@@ -549,10 +552,12 @@ class PostHogRemoteConfig {
                     }
 
                     // quota-limited /flags carries no config; re-arm from the cached remote config
-                    #if os(iOS)
-                        self.processSessionRecordingConfig(nil, featureFlags: cachedFeatureFlags, generation: generation)
-                    #endif
                     self.processErrorTrackingConfig(nil)
+                    #if os(iOS)
+                        if self.rearmSessionReplayAndReportIsStale(featureFlags: cachedFeatureFlags, generation: generation, callback: callback) {
+                            return
+                        }
+                    #endif
 
                     self.notifyFeatureFlagsAndRelease(cachedFeatureFlags, generation: generation)
                     callback?(FeatureFlagsLoadResult(featureFlags: cachedFeatureFlags, lastKnownFeatureFlags: cachedFeatureFlags))
@@ -655,10 +660,7 @@ class PostHogRemoteConfig {
                 // /flags carries no config; re-arm from the cached remote config. After the commit above,
                 // so the linked flag report reads this response's flags, metadata, and loaded state.
                 #if os(iOS)
-                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
-                    // The report runs beforeSend, which can call reset().
-                    if self.isStaleFeatureFlagsLoad(generation) {
-                        self.releaseStaleFeatureFlagsLoad(callback: callback)
+                    if self.rearmSessionReplayAndReportIsStale(featureFlags: featureFlags, generation: generation, callback: callback) {
                         return
                     }
                 #endif
@@ -670,10 +672,21 @@ class PostHogRemoteConfig {
     }
 
     #if os(iOS)
+        /// Re-arms replay for a `/flags` load and reports its linked flags. Returns true when the report's
+        /// beforeSend ran reset(): the load is then stale and already released, so the caller must return.
+        private func rearmSessionReplayAndReportIsStale(featureFlags: [String: Any], generation: Int, callback: ((FeatureFlagsLoadResult) -> Void)?) -> Bool {
+            let exposures = processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
+            reportLinkedFlagExposures(exposures, generation: generation)
+            guard isStaleFeatureFlagsLoad(generation) else { return false }
+            releaseStaleFeatureFlagsLoad(callback: callback)
+            return true
+        }
+
         /// `generation` is the reset generation of the `/flags` load that supplied `featureFlags`. It is
         /// re-checked under `sessionReplayLock`: reset() bumps it before clearing replay state, so a load
         /// that reset() discarded can't apply the previous identity's linked flag to the new one.
-        private func processSessionRecordingConfig(_ data: [String: Any]?, featureFlags: [String: Any], generation: Int? = nil) {
+        /// Returns the linked flag exposures for the caller to report after the lock is released.
+        private func processSessionRecordingConfig(_ data: [String: Any]?, featureFlags: [String: Any], generation: Int? = nil) -> [LinkedFlagExposure] {
             let cachedRemoteConfig = remoteConfigLock.withLock { getCachedRemoteConfig() }
             // fall back to the cached remote config (survives reset()) so replay re-arms; only Bool false disables
             var sessionRecording: Any? = data?["sessionRecording"] ?? cachedRemoteConfig?["sessionRecording"]
@@ -702,8 +715,8 @@ class PostHogRemoteConfig {
                     return applySessionRecordingConfigLocked(sessionRecording, featureFlags: featureFlags)
                 }
             }
-            // `$feature_flag_called` reads replay state under sessionReplayLock. Report after releasing it.
-            reportLinkedFlagExposures(exposures, generation: generation)
+            // `$feature_flag_called` reads replay state under sessionReplayLock. The caller reports after the release.
+            return exposures
         }
 
         /// Applies a `sessionRecording` config dict to the in-memory replay state (active flag,

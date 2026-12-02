@@ -3612,8 +3612,15 @@ let maxRetryDelay = 30.0
         "$feature_flag_error",
         "$groups",
         "$process_person_profile",
-        // Ingestion skips GeoIP enrichment for an event that carries it. Dropping it would undo the disableGeoIp opt-out.
+        // Ingestion inputs, kept whether or not the event is cookieless. Ingestion skips GeoIP enrichment
+        // for an event that carries $geoip_disable. It takes $ip from the request only when the event has none.
+        // A cookieless event needs the others to get the same distinct id and session as the user's other events.
         "$geoip_disable",
+        "$ip",
+        "$raw_user_agent",
+        "$host",
+        "$timezone",
+        "$cookieless_extra",
         // Legacy option properties, e.g. registered as super properties, so they still become options.
         "$cookieless_mode",
         "$ignore_sent_at",
@@ -3626,6 +3633,8 @@ let maxRetryDelay = 30.0
         "$os_name",
         "$os_version",
         "$app_version",
+        // Sessions v2 stores a session's initial device type from its first event, which can be a minimal flag call.
+        "$device_type",
         // Session attribution: web analytics reads session-initial attribution from the first event
         // in a session, which can be a minimized $feature_flag_called. iOS doesn't register these
         // itself, but apps can via register(). The full $referrer is intentionally excluded.

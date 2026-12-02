@@ -103,6 +103,11 @@ private func hostAppInfoHas(_ key: String) -> Bool {
     Bundle.main.infoDictionary?[key] != nil
 }
 
+/// The device-type key the minimal `$feature_flag_called` allowlist keeps, when the platform reports one.
+private var hostDeviceTypeKeys: Set<String> {
+    PostHogContext.deviceType != nil ? ["$device_type"] : []
+}
+
 /// The app-version key the minimal `$feature_flag_called` allowlist keeps, when the host provides it.
 private var hostAppVersionKeys: Set<String> {
     hostAppInfoHas("CFBundleShortVersionString") ? ["$app_version"] : []
@@ -1167,9 +1172,8 @@ final class PostHogSDKTests {
 
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
-        // Strict allowlist: everything else (super properties, $active_feature_flags,
-        // $feature/<key>, $is_identified) is stripped; $os_name/$os_version/$app_version
-        // survive as mobile's OS- and app-version-breakdown analog.
+        // Strict allowlist: super properties, $active_feature_flags, $feature/<key> and $is_identified are stripped.
+        // The platform context that survives is $os_name, $os_version, $app_version, $device_type and $timezone.
         #expect(Set(event.properties.keys) == Set([
             "$feature_flag",
             "$feature_flag_response",
@@ -1185,7 +1189,8 @@ final class PostHogSDKTests {
             "$lib_version",
             "$os_name",
             "$os_version",
-        ]).union(hostAppVersionKeys))
+            "$timezone",
+        ]).union(hostAppVersionKeys).union(hostDeviceTypeKeys))
         #expect(event.properties["$feature_flag"] as? String == "string-value")
         #expect(event.properties["$feature_flag_response"] as? String == "test")
         #expect(event.properties["$feature_flag_has_experiment"] as? Bool == false)
@@ -1215,6 +1220,61 @@ final class PostHogSDKTests {
         #expect(event.properties["$feature_flag_has_experiment"] as? Bool == false)
         #expect(event.properties["$active_feature_flags"] == nil)
         #expect(event.properties["$geoip_disable"] as? Bool == true)
+
+        sut.reset()
+        sut.close()
+    }
+
+    @Test("minimal feature flag events carry the same $timezone and $device_type as other events")
+    func keepsSessionInitialContextOnMinimalFeatureFlagEvents() throws {
+        server.minimalFlagCalledEvents = true
+        // flushAt 2 so both events share one batch
+        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true, flushAt: 2)
+
+        waitForFeatureFlagsLoaded(server, sut)
+        sut.capture("normal event")
+        #expect(sut.isFeatureEnabled("string-value") == true)
+
+        let events = getBatchedEvents(server)
+        let normal = try #require(events.first { $0.event == "normal event" })
+        let flagCall = try #require(events.first { $0.event == "$feature_flag_called" })
+        #expect(flagCall.properties["$active_feature_flags"] == nil)
+
+        let timezone = try #require(normal.properties["$timezone"] as? String)
+        #expect(flagCall.properties["$timezone"] as? String == timezone)
+        #expect(flagCall.properties["$device_type"] as? String == normal.properties["$device_type"] as? String)
+        if PostHogContext.deviceType != nil {
+            #expect(flagCall.properties["$device_type"] != nil)
+        }
+
+        sut.reset()
+        sut.close()
+    }
+
+    @Test("keeps registered ingestion inputs on minimal feature flag events")
+    func keepsRegisteredIngestionInputsOnMinimalFeatureFlagEvents() throws {
+        server.minimalFlagCalledEvents = true
+        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
+
+        waitForFeatureFlagsLoaded(server, sut)
+
+        // iOS doesn't collect these itself, but an app can register them, and ingestion reads them.
+        let ingestionInputs = [
+            "$ip": "203.0.113.7",
+            "$raw_user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+            "$host": "app.example.com",
+            "$cookieless_extra": "extra",
+        ]
+        sut.register(ingestionInputs)
+        #expect(sut.isFeatureEnabled("string-value") == true)
+
+        let events = getBatchedEvents(server)
+        let event = try #require(events.first)
+        #expect(event.event == "$feature_flag_called")
+        #expect(event.properties["$active_feature_flags"] == nil)
+        for (key, value) in ingestionInputs {
+            #expect(event.properties[key] as? String == value, "\(key)")
+        }
 
         sut.reset()
         sut.close()
@@ -1322,7 +1382,8 @@ final class PostHogSDKTests {
             "$lib_version",
             "$os_name",
             "$os_version",
-        ]).union(hostAppVersionKeys))
+            "$timezone",
+        ]).union(hostAppVersionKeys).union(hostDeviceTypeKeys))
         let groups = event.properties["$groups"] as? [String: String]
         #expect(groups?["some-type"] == "some-key")
 

@@ -1285,6 +1285,39 @@ final class PostHogSDKTests {
         sut.close()
     }
 
+    @Test("keeps every posthog-js campaign param and linkage key on minimal feature flag events")
+    func keepsPosthogJsAllowlistKeysOnMinimalFeatureFlagEvents() throws {
+        server.minimalFlagCalledEvents = true
+        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
+
+        waitForFeatureFlagsLoaded(server, sut)
+
+        // posthog-js's MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES and the other keys its allowlist keeps.
+        let campaignParams = [
+            "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "gad_source", "mc_cid",
+            "gclid", "gclsrc", "dclid", "gbraid", "wbraid", "fbclid", "msclkid", "twclid", "li_fat_id",
+            "igshid", "ttclid", "rdt_cid", "epik", "qclid", "sccid", "oppref", "bfcid", "irclid", "_kx",
+        ]
+        var registered: [String: AnyHashable] = Dictionary(uniqueKeysWithValues: campaignParams.map { ($0, "value-\($0)") })
+        registered["$pathname"] = "/pricing"
+        registered["$release_id"] = "release-1"
+        registered["$is_server"] = false
+        registered["locally_evaluated"] = false
+        sut.register(registered)
+        #expect(sut.isFeatureEnabled("string-value") == true)
+
+        let events = getBatchedEvents(server)
+        let event = try #require(events.first)
+        #expect(event.event == "$feature_flag_called")
+        #expect(event.properties["$active_feature_flags"] == nil)
+        for (key, value) in registered {
+            #expect(event.properties[key] as? AnyHashable == value, "\(key)")
+        }
+
+        sut.reset()
+        sut.close()
+    }
+
     @Test("keeps session-attribution super properties but not $referrer on minimal feature flag events")
     func keepsSessionAttributionOnMinimalFeatureFlagEvents() throws {
         server.minimalFlagCalledEvents = true

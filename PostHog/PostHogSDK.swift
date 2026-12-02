@@ -3610,6 +3610,7 @@ let maxRetryDelay = 30.0
         "$feature_flag_request_id",
         "$feature_flag_evaluated_at",
         "$feature_flag_error",
+        "locally_evaluated",
         "$groups",
         "$process_person_profile",
         // The allowlist keeps these ingestion inputs whether or not the event is cookieless. Ingestion skips GeoIP
@@ -3641,9 +3642,11 @@ let maxRetryDelay = 30.0
         "$viewport_width",
         "$viewport_height",
         "$current_url",
+        "$pathname",
         // Session attribution: web analytics reads session-initial attribution from the first event
         // in a session, which can be a minimized $feature_flag_called. iOS doesn't register these
         // itself, but apps can via register(). The full $referrer is intentionally excluded.
+        // The campaign params match posthog-js's MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES.
         "$referring_domain",
         "utm_source",
         "utm_medium",
@@ -3653,13 +3656,32 @@ let maxRetryDelay = 30.0
         "gad_source",
         "mc_cid",
         "gclid",
+        "gclsrc",
+        "dclid",
+        "gbraid",
+        "wbraid",
         "fbclid",
+        "msclkid",
+        "twclid",
+        "li_fat_id",
+        "igshid",
+        "ttclid",
+        "rdt_cid",
+        "epik",
+        "qclid",
+        "sccid",
+        "oppref",
+        "bfcid",
+        "irclid",
+        "_kx",
         // Forward-looking cross-SDK contract entries: not produced by buildProperties for
         // $feature_flag_called on iOS today ($device_id is added later by PostHogApi on the
         // /flags request only; $window_id is snapshot-only). Kept so the allowlist matches the
         // shared contract as those signals land.
         "$window_id",
         "$device_id",
+        "$is_server",
+        "$release_id",
     ]
 
     private func reportFeatureFlagCalled(flagKey: String, flagValue: Any?) {

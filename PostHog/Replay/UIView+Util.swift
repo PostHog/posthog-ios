@@ -113,12 +113,12 @@
         }
 
         private func containsAccessibilityToken(_ token: String) -> Bool {
-            if let identifier = accessibilityIdentifier, identifier.range(of: token, options: .caseInsensitive) != nil {
+            if let identifier = accessibilityIdentifier, AccessibilityTokenScan.contains(identifier, token: token) {
                 return true
             }
             // read accessibilityLabel from the parent's view to skip the RCTRecursiveAccessibilityLabel on RN which is slow and may cause an endless loop
             // see https://github.com/facebook/react-native/issues/33084
-            if let label = super.accessibilityLabel, label.range(of: token, options: .caseInsensitive) != nil {
+            if let label = super.accessibilityLabel, AccessibilityTokenScan.contains(label, token: token) {
                 return true
             }
             return false
@@ -561,6 +561,52 @@
 
         func setPostHogNoRageClick(_ enabled: Bool, owner: UIView) {
             setPostHogFlag(&AssociatedKeys.phNoRageClick, enabled: enabled, owner: owner)
+        }
+    }
+
+    /// Case-insensitive token search that answers exactly like `String.range(of:options: .caseInsensitive)`
+    /// but stays on UTF-8 bytes. Foundation's case folding is slow for non-ASCII strings, so it only runs
+    /// where it can change the answer: on a hit in a non-ASCII string (a combining mark can split the
+    /// match) or when a scalar that folds to ASCII is present (Kelvin sign, long s, ...).
+    enum AccessibilityTokenScan {
+        /// `token` must be lowercase ASCII.
+        static func contains(_ string: String, token: String) -> Bool {
+            var string = string
+            let (found, hasNonASCII) = string.withUTF8 { bytes in
+                (asciiContains(bytes, token: token), bytes.contains { $0 >= 0x80 })
+            }
+            guard hasNonASCII else { return found }
+            guard found || string.unicodeScalars.contains(where: mayFoldToASCII) else { return false }
+            return string.range(of: token, options: .caseInsensitive) != nil
+        }
+
+        static func mayFoldToASCII(_ scalar: Unicode.Scalar) -> Bool {
+            guard !scalar.isASCII else { return false }
+            let properties = scalar.properties
+            return [properties.lowercaseMapping, properties.uppercaseMapping, properties.titlecaseMapping]
+                .contains { $0.unicodeScalars.contains(where: \.isASCII) }
+        }
+
+        private static func asciiContains(_ bytes: UnsafeBufferPointer<UInt8>, token: String) -> Bool {
+            var token = token
+            return token.withUTF8 { needle in
+                let last = bytes.count - needle.count
+                guard last >= 0 else { return false }
+                for start in 0 ... last {
+                    var index = 0
+                    while index < needle.count, lowercased(bytes[start + index]) == needle[index] {
+                        index += 1
+                    }
+                    if index == needle.count {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        private static func lowercased(_ byte: UInt8) -> UInt8 {
+            byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte
         }
     }
 #endif

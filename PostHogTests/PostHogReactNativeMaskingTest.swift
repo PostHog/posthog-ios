@@ -320,4 +320,117 @@
         }
     }
 
+    @Suite("Accessibility token scan matches the case-insensitive Foundation search")
+    struct AccessibilityTokenScanTest {
+        private static let tokens = ["ph-no-mask", "ph-no-capture", "ph-no-rageclick"]
+
+        /// The case-insensitive Foundation search whose answers the scan must reproduce.
+        private static func reference(_ string: String, _ token: String) -> Bool {
+            string.range(of: token, options: .caseInsensitive) != nil
+        }
+
+        private func agrees(_ string: String, _ token: String) -> Bool {
+            AccessibilityTokenScan.contains(string, token: token) == Self.reference(string, token)
+        }
+
+        @Test("Finds the token at the start, middle and end, in any case and next to non-ASCII text",
+              arguments: [
+                  "ph-no-mask", "PH-NO-MASK", "Ph-No-MaSk", "ph-no-mask trailing", "xx ph-no-mask yy",
+                  "leading ph-no-mask", "caf\u{E9} ph-no-mask", "\u{65E5}\u{672C}\u{8A9E} PH-NO-MASK \u{1F600}",
+              ])
+        func findsToken(_ string: String) {
+            #expect(AccessibilityTokenScan.contains(string, token: "ph-no-mask"))
+        }
+
+        @Test("Rejects empty, partial and look-alike tokens",
+              arguments: [
+                  "", "p", "ph-", "ph-no-captur", "PH-NO-CAPTUR", "h-no-capture", "ph\u{2013}no-capture",
+                  "ph-no_capture", "ph-no-cap ture", "\u{65E5}\u{672C}\u{8A9E}", "caf\u{E9}",
+              ])
+        func rejectsNonToken(_ string: String) {
+            #expect(!AccessibilityTokenScan.contains(string, token: "ph-no-capture"))
+        }
+
+        @Test("Exact, mixed case, embedded, near-miss, non-ASCII, Kelvin, long s and empty inputs agree",
+              arguments: [
+                  "", "ph-no-mask", "PH-NO-MASK", "Ph-No-MaSk", "xx ph-no-mask yy", "label ph-no-capture.",
+                  "PH-NO-CAPTURE", "ph-no-rageclick", "PH-NO-RAGECLICK", "ph-no-mas", "ph-no-masks", "ph\u{2013}no-mask",
+                  "ph-no_mask", "ph-no-ma sk", "p", "h-no-mask", "caf\u{E9} ph-no-mask", "\u{65E5}\u{672C}\u{8A9E}",
+                  "\u{1F600} ph-no-capture \u{1F600}", "ph-no-mas\u{212A}", "ph-no-rageclic\u{212A}",
+                  "PH-NO-MA\u{17F}K", "ph-no-ma\u{17F}k", "ph-no-mask\u{301}", "ph-no-mas\u{212A}\u{301}",
+                  "\u{130}ph-no-mask", "ph-no-rageclick\u{131}", "\u{FB01}ph-no-capture", "ph-no-capt\u{17F}",
+                  "ph-no-captu\u{212A}", "e\u{301}ph-no-mask", "ph-no-m\u{200B}ask",
+              ])
+        func fixedCasesAgree(_ string: String) {
+            for token in Self.tokens {
+                #expect(agrees(string, token), "\(string.debugDescription) vs \(token)")
+            }
+        }
+
+        @Test("Every BMP scalar substituted into or appended to a token agrees")
+        func bmpScalarsAgree() {
+            var mismatches: [String] = []
+            for value in UInt32(0x80) ... 0xFFFF {
+                guard let scalar = Unicode.Scalar(value) else { continue }
+                let text = String(scalar)
+                for token in Self.tokens {
+                    let characters = Array(token)
+                    var candidates = [token + text, text + token]
+                    for index in characters.indices {
+                        var copy = characters
+                        copy[index] = Character(text)
+                        candidates.append(String(copy))
+                    }
+                    for candidate in candidates where !agrees(candidate, token) {
+                        mismatches.append("U+\(String(value, radix: 16)) in \(candidate.debugDescription)")
+                    }
+                }
+            }
+            #expect(mismatches.isEmpty, "\(mismatches.prefix(10))")
+        }
+
+        @Test("Supplementary-plane scalars agree")
+        func supplementaryScalarsAgree() {
+            var mismatches = 0
+            for value in UInt32(0x10000) ... 0x1FFFF {
+                guard let scalar = Unicode.Scalar(value) else { continue }
+                let text = String(scalar)
+                for token in Self.tokens where !agrees(text + token + text, token) || !agrees(text + String(token.dropFirst()), token) {
+                    mismatches += 1
+                }
+            }
+            #expect(mismatches == 0)
+        }
+
+        @Test("Only a small known set of non-ASCII scalars needs the Foundation fallback")
+        func foldableSetIsSmall() {
+            let foldable = (UInt32(0x80) ... 0xFFFF).compactMap(Unicode.Scalar.init).filter(AccessibilityTokenScan.mayFoldToASCII)
+            for required: UInt32 in [0x212A, 0x17F, 0x130, 0x131] {
+                #expect(foldable.contains { $0.value == required }, "U+\(String(required, radix: 16))")
+            }
+            #expect(foldable.count < 100, "\(foldable.count)")
+        }
+
+        @Test("Views agree for identifier, label, nil and empty carriers")
+        @MainActor
+        func viewCarriersAgree() {
+            let carriers: [(String?, String?)] = [
+                (nil, nil), ("", ""), ("PH-NO-MASK", nil), (nil, "x ph-no-mask"),
+                ("ph-no-mas\u{212A}", "ph-no-rageclic\u{212A}"), ("\u{65E5}\u{672C}", "ph-no-capture"),
+                ("ph\u{2013}no-mask", "ph-no-mas"),
+            ]
+            for (identifier, label) in carriers {
+                let view = UIView()
+                view.accessibilityIdentifier = identifier
+                view.accessibilityLabel = label
+                func expected(_ token: String) -> Bool {
+                    [identifier, label].contains { $0.map { Self.reference($0, token) } ?? false }
+                }
+                let actual = (view.isNoMask(), view.isNoCapture(), view.isNoRageClick())
+                #expect(actual == (expected("ph-no-mask"), expected("ph-no-capture"), expected("ph-no-rageclick")),
+                        "\(String(describing: identifier)) / \(String(describing: label))")
+            }
+        }
+    }
+
 #endif

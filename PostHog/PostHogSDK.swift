@@ -3763,7 +3763,8 @@ let maxRetryDelay = 30.0
     /// integrations that were disabled while opted out. Session replay restarts in a new session if the app
     /// wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called,
     /// and `stopSessionRecording()` wasn't called after. Sampling, linked flags and event triggers apply
-    /// again to the new session.
+    /// again to the new session. Feature flags read while opted out send `$feature_flag_called` now,
+    /// unless the distinct id changed since the read.
     @objc public func optIn() {
         if !isEnabled() {
             return

@@ -112,8 +112,6 @@ let maxRetryDelay = 30.0
         private var reachability: Reachability?
     #endif
     private var flagCallReported: [String: [Any?]] = .init()
-    /// Flag keys read while opted out, with the distinct id that read them; `optIn()` reports them.
-    private var flagCallsPendingOptIn: [String: String] = .init()
     private var _remoteConfig: PostHogRemoteConfig?
     private(set) var remoteConfig: PostHogRemoteConfig? {
         get { setupLock.withLock { _remoteConfig } }
@@ -1087,7 +1085,6 @@ let maxRetryDelay = 30.0
         #endif
         flagCallReportedLock.withLock {
             flagCallReported.removeAll()
-            flagCallsPendingOptIn.removeAll()
         }
         wrapperSendLock.withLock { wrapperResetGeneration += 1 }
         sessionManager.reset()
@@ -3648,29 +3645,12 @@ let maxRetryDelay = 30.0
         "$device_id",
     ]
 
-    private func reportFlagCallsPendingOptIn() {
-        let pending = flagCallReportedLock.withLock { () -> [String: String] in
-            let pending = flagCallsPendingOptIn
-            flagCallsPendingOptIn.removeAll()
-            return pending
-        }
-        // A read made before identify() or reset() belongs to the previous user.
-        for (flagKey, distinctId) in pending where getDistinctId() == distinctId {
-            _ = getFeatureFlagResult(flagKey, sendEvent: true)
-        }
-    }
-
     private func reportFeatureFlagCalled(flagKey: String, flagValue: Any?) {
         if remoteConfig == nil {
             return
         }
         // Capture drops the event while opted out, so marking the flag as reported would suppress it after opt in.
-        // Code that read the flag once may not read it again, so optIn() reports this read.
         if isOptOutState() {
-            let distinctId = getDistinctId()
-            flagCallReportedLock.withLock {
-                flagCallsPendingOptIn[flagKey] = distinctId
-            }
             return
         }
         var shouldCapture = true
@@ -3763,8 +3743,7 @@ let maxRetryDelay = 30.0
     /// integrations that were disabled while opted out. Session replay restarts in a new session if the app
     /// wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called,
     /// and `stopSessionRecording()` wasn't called after. Sampling, linked flags and event triggers apply
-    /// again to the new session. Feature flags read while opted out send `$feature_flag_called` now,
-    /// unless the distinct id changed since the read.
+    /// again to the new session.
     @objc public func optIn() {
         if !isEnabled() {
             return
@@ -3816,7 +3795,6 @@ let maxRetryDelay = 30.0
         }
 
         pushSubscriptionHandler?.onOptIn()
-        reportFlagCallsPendingOptIn()
 
         #if os(iOS)
             // A prior logout unregister cleared the push token; opt-in re-installs the subscription
@@ -3939,7 +3917,6 @@ let maxRetryDelay = 30.0
             #endif
             flagCallReportedLock.withLock {
                 flagCallReported.removeAll()
-                flagCallsPendingOptIn.removeAll()
             }
             context = nil
             sessionManager.endSession()

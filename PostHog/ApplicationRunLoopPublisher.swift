@@ -123,13 +123,22 @@
 
         /// Reading `UIApplication.applicationState` takes a lock, too costly for every run-loop cycle, so the
         /// state is read once here, which pauses a publisher installed mid-background at once, and then
-        /// follows the lifecycle callbacks.
+        /// follows the lifecycle callbacks. Paused delivery resumes when the app becomes active.
+        ///
+        /// The state is read again at didFinishLaunching: before UIKit creates the app the read above sees
+        /// "not backgrounded", and a background launch posts no didEnterBackground.
         private func trackBackgroundState() {
             let lifecycle = DI.main.appLifecyclePublisher
             isInBackground = lifecycle.isInBackground
             lifecycleTokens = [
                 lifecycle.onDidEnterBackground.subscribe { [weak self] in self?.onMain { $0.isInBackground = true } },
                 lifecycle.onDidBecomeActive.subscribe { [weak self] in self?.onMain { $0.isInBackground = false } },
+                lifecycle.onDidFinishLaunching.subscribe { [weak self, weak lifecycle] in
+                    self?.onMain { publisher in
+                        guard let lifecycle else { return }
+                        publisher.isInBackground = lifecycle.isInBackground
+                    }
+                },
             ]
         }
 

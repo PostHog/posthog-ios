@@ -1,5 +1,210 @@
 ## Next
 
+## 4.2.4
+
+### Patch Changes
+
+- d2a635d: `upload-symbols.sh` uploads dSYMs with hog, PostHog's new CLI, and falls back to posthog-cli when hog isn't installed, with a warning that posthog-cli is deprecated. hog reads the `POSTHOG_CLI_*` variables a build phase already sets when the matching `HOG_*` variable is unset, and the script warns to rename them. In CI that supports OIDC, the script suggests uploading with the job's token instead of a personal API key. See [moving from posthog-cli to hog](https://posthog.com/docs/cli/migrating).
+
+## 4.2.3
+
+### Patch Changes
+
+- 48072ee: Session replay's linked flag `$feature_flag_called` event now reports the fresh `/flags` response's flag metadata and `$used_bootstrap_value: false`, not the bootstrapped state.
+
+## 4.2.2
+
+### Patch Changes
+
+- 9ae36f2: Add a `PostHogInternal` SPI flush that waits for the request, so the PostHog React Native plugin no longer resends a fatal JS exception on the next launch.
+
+## 4.2.1
+
+### Patch Changes
+
+- b1befad: Expose the SDK's gzip helper to the PostHog React Native plugin through the `PostHogInternal` SPI, so React Native capture requests are compressed with the same code.
+
+## 4.2.0
+
+### Minor Changes
+
+- d41a371: Session replay turns on text and image masking when the project's mobile masking setting asks for it. The setting can only add masking, never remove it. Flutter apps get this once posthog-flutter reads the resolved masking flags.
+
+## 4.1.3
+
+### Patch Changes
+
+- ec6ebb3: Fix session replay screenshots dropping the app screen while a window such as React Native's `Alert` is shown above it.
+
+## 4.1.2
+
+### Patch Changes
+
+- ab3a700: Remove the empty `NSPrivacyAccessedAPITypes` key from the bundled crash reporter's privacy manifest, since Apple treats an empty array there as invalid and the crash reporter uses no required-reason APIs
+
+## 4.1.1
+
+### Patch Changes
+
+- e483351: Session replay no longer starts the console log and network plugins while the recorder is off, for example when a session is sampled out or waiting for an event trigger. Stopping replay, opting out, or closing the SDK now stops any plugins left running.
+
+## 4.1.0
+
+### Minor Changes
+
+- 9bf7ed2: Support session replay v2 trigger groups from remote config
+  
+  Session replay sampling now handles negative hashes like posthog-js, so a session gets the same sampling decision on mobile and web
+
+## 4.0.11
+
+### Patch Changes
+
+- 870259f: Fix an app hang where the main thread waited for `setup()` to finish when it ran off the main thread (as in React Native) and remote config or feature flags loaded meanwhile, and stop session replay looking up two iOS 26-only SwiftUI class names on earlier iOS versions
+
+## 4.0.10
+
+### Patch Changes
+
+- 93ef04d: Fix a crash on iOS 27.2 in apps built with Xcode 27.2 when session replay, surveys, or crash reporting are enabled.
+
+## 4.0.9
+
+### Patch Changes
+
+- b31d239: Show the current screen name in session replay after navigating to a screen of the same size. The replay kept the screen name of the first frame until the window size changed.
+
+## 4.0.8
+
+### Patch Changes
+
+- ba9fa9e: Fix main-thread hangs on tap when rage-click detection is enabled, most noticeable in large React Native apps.
+
+## 4.0.7
+
+### Patch Changes
+
+- 414765b: Send a session replay frame or touch with the session it was captured in, or drop it. On a busy device a frame or touch could be sent late under a newer session, or after recording stopped, and that session could miss its first full snapshot. A new session's first buffered snapshots are also no longer lost when the previous session's buffer is cleared.
+
+## 4.0.6
+
+### Patch Changes
+
+- 890bd64: Apply the survey's `appearance.fontFamily` in the built-in survey UI. The first family of the CSS font list is used when it's installed on the device, keeping each element's size, weight and Dynamic Type scaling; `inherit`, `system-ui`, empty values and unavailable fonts keep the system font.
+
+## 4.0.5
+
+### Patch Changes
+
+- 7db331f: Keep the background colour of enclosing views under a `postHogMask()` region and draw SwiftUI text `*` rows in grey when `captureMethod` is `.gpu`, so masked text no longer uploads as a solid black box; colours belonging to the masked view itself stay black.
+
+## 4.0.4
+
+### Patch Changes
+
+- f10aeb4: Fix GPU session replay capture showing content drawn over a `ph-no-capture` view, such as the text of a React Native `View` tagged `ph-no-capture`, which is now a solid black block as on the default capture path.
+- 4ad26ec: Mask the text of a `CATextLayer` under a `postHogMask()` extent with `captureMethod = .gpu`. Its glyphs were uploaded readable.
+
+## 4.0.3
+
+### Patch Changes
+
+- 9e2ba68: Draw masked text in a newly presented alert, sheet or screen as `*` on its first capture with `captureMethod = .gpu`, instead of showing placeholder bars for a few seconds.
+- 370574f: Drop the `$sdk_debug_replay_*` and `$sdk_debug_session_start` keys from events while session replay is off locally or remotely; `$recording_status` stays
+
+## 4.0.2
+
+### Patch Changes
+
+- 4285e5b: Only attach `$sdk_debug_pending_queue_size` once the event queue reaches `flushAt`, so healthy queues no longer add it to every event
+
+## 4.0.1
+
+### Patch Changes
+
+- 58b9065: Fix GPU session replay capture showing masked React Native New Architecture text as blank space instead of `*` rows.
+
+## 4.0.0
+
+### Major Changes
+
+- 0dbc224: To upgrade to posthog-ios 4.0.0 from 3.x.x, follow the [migration guide](https://github.com/PostHog/posthog-ios/blob/main/MIGRATION.md).
+  
+  - **Breaking:** stop publishing to CocoaPods. Install with Swift Package Manager (3.x.x versions stay on CocoaPods)
+  - **Breaking:** raise minimum deployment targets to iOS and Mac Catalyst 15.0, macOS 12.0, tvOS 15.0 and watchOS 10.0
+  - **Breaking:** require Xcode 26 or later (`swift-tools-version` 6.2)
+  - **Breaking:** always record session replay as masked screenshots, which shows custom-drawn content and uses more bandwidth and CPU than wireframes. Remove `screenshotMode` assignments and mask sensitive content with `postHogMask()` or `ph-no-capture`
+  - **Breaking:** pass a `PostHogFeatureFlagsLoaded` to the `reloadFeatureFlags(_:)` callback. Use `{ result in ... }` or `{ _ in ... }`
+  - **Breaking:** mark `reloadFeatureFlags(_:)`, `setBeforeSend(_:)`, `getAnonymousId`, `pushIdentityProvider` and `logSanitizer` callbacks `@Sendable`, fixing a crash in Swift 6 apps
+  - **Breaking:** rename `PostHogLogLevel` to `PostHogConsoleLogLevel` and `PostHogLogEntry` to `PostHogConsoleLogEntry`
+  - **Breaking:** return `nil` instead of the raw string for a malformed, empty or whitespace-only feature flag payload
+  - **Breaking:** treat a feature flag whose variant is an empty string as disabled in `isFeatureEnabled`, `getFeatureFlagResult(_:).enabled`, `PostHogFeatureFlagsLoaded` and `$active_feature_flags`
+  - **Breaking:** stop decoding string payloads in `PostHogBootstrapConfig.featureFlagPayloads` a second time, so a bootstrapped `"123"` stays a `String`
+  - **Breaking:** delete events still queued on disk by a 2.x.x SDK instead of sending them, and ignore a top-level `$set` and `message_id` in queued events
+  - **Breaking:** remove `version` and `build` from `Application Installed`, `Application Updated` and `Application Opened` events. Use `$app_version` and `$app_build`
+  - **Breaking:** remove `PostHogConfig.apiKey`, `PostHogConfig(apiKey:)` and `PostHogConfig(apiKey:host:)`. Use `projectToken`, `PostHogConfig(projectToken:)` and `PostHogConfig(projectToken:host:)`
+  - **Breaking:** remove `PostHogConfig.propertiesSanitizer` and `PostHogPropertiesSanitizer`. Use `setBeforeSend(_:)`
+  - **Breaking:** remove `PostHogConfig.evaluationEnvironments`. Use `evaluationContexts`
+  - **Breaking:** remove the no-op `PostHogConfig.remoteConfig` and `PostHogSessionReplayConfig.maskPhotoLibraryImages` options
+  - **Breaking:** remove `PostHogSDK.getFeatureFlagPayload(_:)`. Use `getFeatureFlagResult(_:sendFeatureFlagEvent:)?.payload`
+  - **Breaking:** remove `PostHogSessionReplayConfig.debouncerDelay`. Use `throttleDelay`
+  - **Breaking:** remove background screenshot capture (`PostHogSessionReplayConfig.screenshotModeBackgroundCapture`), which rendered off the main thread, so a frame could show content that had moved away from its mask. Delete the assignment, or use `captureMethod = .gpu`
+  - **Breaking:** replace `PostHogSessionReplayConfig.screenshotModeGPUCapture` with `captureMethod`. Use `captureMethod = .gpu`
+  - **Breaking:** remove the `PostHogSDK.didReceiveFeatureFlags` notification. Use `onFeatureFlags(_:)`
+  - **Breaking:** remove `PostHogDataMode.cellular`. Use `.any`
+  - **Breaking:** move `postHogSdkName`, `postHogVersion`, `PostHogConfig.snapshotEndpoint`, `PostHogSessionManager`, `PostHogStorageManager`, `PostHogConfig.storageManager`, `dateToMillis(_:)` and `imageToBase64(_:_:)` behind `@_spi(PostHogInternal)`. Use `PostHogSDK` session and identity methods
+  - **Breaking:** remove `toISO8601String(_:)`, `toISO8601Date(_:)`, `sanitizeDictionary(_:)`, `deleteSafely(_:)`, `postHogiOSSdkName`, `Gzip`, `GzipError`, `CompressionLevel`, `ReachabilityError`, `ReachabilityChangedNotification`, `UIColor.init(hex:)` and `UIColor.hexDescription(_:)` from the public API
+  - **Breaking:** send analytics events to capture V1 (`/i/v1/analytics/events`) with the project token in an `Authorization: Bearer` header, replacing any `Authorization` from `requestHeaders`. Update your reverse proxy to serve this path
+  - **Breaking:** follow only 307 and 308 redirects to the same origin as `host`, at most 5 times, and drop events on any other redirect
+  - **Breaking:** drop an event whose distinct ID is over 200 UTF-8 bytes instead of shortening the ID
+  - **Breaking:** disable the SDK at setup when `projectToken` is a personal API key (`phx_...`). Use your project token (`phc_...`)
+  - **Breaking:** pause sending for at most 30 seconds on `Retry-After`, including session replay and logs
+  - **Breaking:** send `$process_person_profile`, `$cookieless_mode`, `$ignore_sent_at` and `$product_tour_id` as capture options, so PostHog drops an event whose option value it can't read
+  - **Breaking:** let registered super properties override SDK properties such as `$os`, and let super and event properties override `$is_identified`, `$process_person_profile`, `$geoip_disable` and the session replay debug values
+  - Ignore a registered `$process_person_profile` or `process_person_profile` option on `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and `$set_once`, so a registered `false` doesn't stop identifying users
+  - **Breaking:** fill `$lib` and `$lib_version` as a pair after your properties, so a `$lib` you pass without `$lib_version` is sent without one and a `$lib_version` without `$lib` is replaced
+  - **Breaking:** let `userProperties`, `userPropertiesSetOnce` and `groups` win key by key over `$set`, `$set_once` and `$groups` passed in the same call's properties
+  - **Breaking:** rename `maxRetries` to `pushNotificationSubscriptionMaxRetries`
+  - **Breaking:** send `$session_id` and `$window_id` as top-level `session_id` and `window_id` fields, and drop a value that isn't a string
+  - **Breaking:** omit event properties whose value is `NSNull` or a `nil` optional, including in nested dictionaries and dictionaries inside arrays, instead of sending them as `null`. `null` array elements and `$set`, `$set_once` and `$group_set` values are still sent
+  - **Breaking:** let PostHog drop an event whose name is over 200 UTF-8 bytes, or whose distinct ID is empty or whitespace-only, instead of rejecting the whole batch
+  - **Breaking:** retry a capture request that gets a 404 and keep its events queued, with no fallback to `/batch`, and stop retrying 3xx responses
+  - **Breaking:** with `debug` on, log capture failures as one line per batch with counts and PostHog's drop reasons, and stop logging each queued event and PostHog's response body. Update log-based alerts
+  - **Breaking:** change `$locale` to the device's preferred language with its region, such as `de-CH` instead of `de`. Filter on `$app_language` for the language the app shows
+  - **Breaking:** mark error tracking stack frames from frameworks other than your app as not in-app by default. Append your own dynamic frameworks to `errorTrackingConfig.inAppIncludes` (assigning it drops your app's own entries), or set `inAppByDefault = true` for the 3.x.x behavior. Some existing error tracking issues may open as new issues after upgrading
+  - Add per-event capture options with `capture(..., timestamp:options:)` and `PostHogEvent.options`, also accepted by `screen`, `identify`, `setPersonProperties`, `alias`, `group` and `captureException`
+  - Add `captureAi(...)` to send AI events such as `$ai_generation` to `/i/v1/ai/events`, tuned with `captureAiCompression`, `captureAiMaxQueueSize`, `captureAiTimeout` and `captureAiMaxEventBytes`
+  - Add the `$app_language` property with the language the app displays, and `setAppLanguage(_:)` to set it when the app translates some other way
+  - `screenshotScale` is no longer experimental
+  - Add `SessionReplay`, `CrashReporting` and `Surveys` Swift package traits (on by default) that remove the feature and its public API when turned off
+  - Add `isFeatureEnabled(_:defaultValue:)` and `isFeatureEnabled(_:defaultValue:sendFeatureFlagEvent:)` to return a default you choose when a flag has no value
+  - Add `PostHogSDK.setSdkName(_:version:)` behind `@_spi(PostHogInternal)`, exposed to Objective-C so wrapper SDKs that can't assign `postHogSdkName` and `postHogVersion`, such as Kotlin Multiplatform, can report their own name and version
+  - Add `registerOptionsForWrapper(_:)` and `unregisterOptionsForWrapper(_:)` behind `@_spi(PostHogInternal)` so wrapper SDKs can register capture options sent with every event
+  - Add compile errors that name the replacement, with an Xcode fix-it for renames, when Swift code uses most removed or renamed 3.x.x APIs
+  - Change the wait after a failed send to double from 1 second up to 30 seconds with jitter, for events, session replay and logs
+  - Change network reachability detection to `NWPathMonitor`, so a path needing user action counts as reachable, queues pause while cellular data is off for the app, and early events may omit `$network_wifi` and `$network_cellular`
+  - Change the replay screen name to the visible screen, reporting the view name for SwiftUI screens and no longer using a plain `UIViewController`'s `title`
+  - Cap analytics batches at 5 MiB per request and send a larger event on its own
+  - Drop an event with an empty name before sending it, including one `beforeSend` renames to `""`
+  - Ignore `identify` with a whitespace-only distinct ID
+  - Send a nested dictionary's number and boolean keys as strings instead of dropping the whole dictionary
+  - Use the current distinct ID for an empty or whitespace-only `distinctId` argument
+  - Give each capture its own UUID, even when `beforeSend` returns an event kept from an earlier call
+  - Print a warning, also without `debug`, when `setup` leaves the SDK disabled because `projectToken` is empty or a personal API key
+  - Fix session replay recording nothing for apps whose window root is a SwiftUI view
+  - Fix secure-entry text fields being unmasked inside a `postHogNoMask()` or `ph-no-mask` subtree
+
+### Patch Changes
+
+- 0dbc224: Stop sending a plain `UIViewController`'s `title` as the session replay screen name for frames captured through the Flutter native-screen bridge, matching other replay frames.
+
+## 3.98.2
+
+### Patch Changes
+
+- cba7829: Reduce the main-thread cost of the screenshot-mode session replay mask walk by checking each view class for Compose Multiplatform once instead of on every capture.
+- 8cace5e: Reduce main-thread time per GPU session replay capture by measuring a masked view's rect only when the capture paints that rect, instead of for every masked view during the mask walk.
+
 ## 3.98.1
 
 ### Patch Changes

@@ -1,6 +1,6 @@
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
-    @testable import PostHog
+    @_spi(PostHogInternal) @testable import PostHog
     import Testing
     import UIKit
 
@@ -92,6 +92,28 @@
             #expect(snapshots.touches.count == 2)
             #expect(Set(snapshots.touches.compactMap { $0["type"] as? Int }) == [7, 9])
             #expect(snapshots.touches.allSatisfy { $0["x"] as? Int == 123 && $0["y"] as? Int == 456 })
+        }
+
+        @Test("A touch on a window above the app window is recorded in the app window's space when the frame is layered",
+              arguments: [PostHogSessionReplayCaptureMethod.standard, .gpu])
+        func layeredFrameTouchSpace(captureMethod: PostHogSessionReplayCaptureMethod) async throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut {
+                $0.captureMethod = captureMethod
+            }
+            defer { sut.close() }
+            let app = makeWindow()
+            let alert = UIWindow(frame: CGRect(x: 20, y: 40, width: 200, height: 300))
+            alert.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
+            alert.isHidden = false
+            defer { [app, alert].forEach { $0.isHidden = true } }
+            PostHogReplayIntegration.windowLayerCandidatesForTesting = [app, alert]
+            defer { PostHogReplayIntegration.windowLayerCandidatesForTesting = nil }
+
+            integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 10, y: 10)), date: Date(), window: alert)
+            await drainReplayQueue()
+
+            #expect(snapshots.touches.count == 2)
+            #expect(snapshots.touches.allSatisfy { [$0["x"], $0["y"]] as? [Int] == [30, 50] })
         }
 
         @Test("Touches inside a ph-no-capture view are dropped", arguments: [true, false])
@@ -299,6 +321,88 @@
             #expect(snapshots.touches.count == 2)
         }
 
+        /// Sends a touch whose queued block only runs after `change`.
+        private func touchLate(
+            _ integration: PostHogReplayIntegration,
+            at date: Date = Date(),
+            then change: () -> Void
+        ) {
+            withReplayQueueHeld {
+                integration.handleApplicationEvent(event: TouchEvent(), date: date, window: UIWindow())
+                change()
+            }
+        }
+
+        /// The session of each event that carries a touch.
+        private func touchSessions(in snapshots: ReplaySnapshots) -> [String?] {
+            snapshots.posts
+                .filter { post in post.data.contains { $0["type"] as? Int == 3 } }
+                .map(\.sessionId)
+        }
+
+        @Test("A touch whose block runs in the session it happened in is sent")
+        func sameSessionTouchIsSent() throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+            let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            touchLate(integration) {}
+
+            #expect(touchSessions(in: snapshots) == [session])
+        }
+
+        @Test("A touch after the inactivity timeout starts a new session and is sent with it")
+        func touchAfterTimeoutIsSentWithNewSession() throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+            let previous = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            touchLate(integration, at: Date().addingTimeInterval(60 * 60)) {}
+
+            let current = try #require(sut.sessionManager.getSessionId(readOnly: true))
+            #expect(current != previous)
+            #expect(touchSessions(in: snapshots) == [current])
+        }
+
+        @Test("A touch whose block runs in a later session is dropped")
+        func laterSessionTouchIsDropped() throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+            let captured = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            touchLate(integration) {
+                sut.startSession()
+            }
+
+            #expect(sut.sessionManager.getSessionId(readOnly: true) != captured)
+            #expect(touchSessions(in: snapshots).isEmpty)
+        }
+
+        @Test("A touch whose block runs after the session ended is dropped and creates no session")
+        func endedSessionTouchIsDropped() throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+
+            touchLate(integration) {
+                sut.endSession()
+            }
+
+            #expect(sut.sessionManager.getSessionId(readOnly: true) == nil)
+            #expect(touchSessions(in: snapshots).isEmpty)
+        }
+
+        @Test("A touch whose block runs after replay stopped is dropped")
+        func stoppedReplayTouchIsDropped() throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+
+            touchLate(integration) {
+                sut.stopSessionRecording()
+            }
+
+            #expect(touchSessions(in: snapshots).isEmpty)
+        }
+
         @Test("Initially disabled touch capture does not even read coordinates")
         func initiallyDisabled() async throws {
             let (sut, integration, snapshots) = try makeSut(captureTouches: false)
@@ -321,7 +425,7 @@
             defer { window.isHidden = true }
             // drawHierarchy has no window scene in this hostless bundle and failed draws are dropped, so render
             // through the presentation tree and hand the frame to the emission step the bridge would reach.
-            let wireframe = RRWireframe()
+            let wireframe = RRScreenshotFrame()
             wireframe.type = "screenshot"
             wireframe.image = try #require(window.toImage(renderer: .presentationTree))
             integration.captureSnapshot(
@@ -337,6 +441,37 @@
             #expect(!(screenshot["base64"] as? String ?? "").isEmpty)
             #expect(snapshots.touches.isEmpty)
             #expect(sut.isSessionReplayActive())
+        }
+
+        @Test("A touch that starts a new session survives that session's buffer clear")
+        func touchSurvivesBufferClear() async throws {
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            config.sessionReplayConfig.captureNetworkTelemetry = false
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            config.disableFlushOnBackgroundForTesting = true
+            // The first remote config never arrives, so every snapshot stays in the buffer.
+            config.disableRemoteConfigForTesting = true
+            config.preloadFeatureFlags = false
+            config.captureApplicationLifecycleEvents = false
+            config.captureScreenViews = false
+            PostHogStorage(config).setDictionary(forKey: .remoteConfig, contents: ["sessionRecording": ["endpoint": "/s/"]])
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            let integration = try #require(sut.getReplayIntegration())
+            let replayQueue = try #require(sut.replayQueue)
+            #expect(integration.isBuffering)
+
+            // The clear and the touch run on different queues, so one rotation could pass by luck.
+            var date = Date()
+            for _ in 0 ..< 20 {
+                date = date.addingTimeInterval(60 * 60)
+                integration.handleApplicationEvent(event: TouchEvent(), date: date, window: UIWindow())
+                await drainReplayQueue()
+                #expect(replayQueue.bufferDepth == 1)
+            }
         }
     }
 #endif

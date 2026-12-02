@@ -9,6 +9,7 @@ class MockReplayBufferDelegate: PostHogReplayBufferDelegate {
     var isBuffering: Bool = false
     var didBufferSnapshotCallCount: Int = 0
     var lastReplayQueue: PostHogReplayQueue?
+    var currentMaskingGeneration: Int = 0
 
     func replayQueueDidBufferSnapshot(_ replayQueue: PostHogReplayQueue) {
         didBufferSnapshotCallCount += 1
@@ -214,6 +215,91 @@ class PostHogReplayQueueTests {
         // Buffer should be empty, inner queue should have events
         #expect(queue.bufferDepth == 0)
         #expect(queue.depth == 3)
+    }
+
+    @Test("a new delegate does not inherit the previous delegate's mask generation")
+    func newDelegateResetsBufferedGeneration() async {
+        let queue = createReplayQueue()
+        mockDelegate.isBuffering = true
+        mockDelegate.currentMaskingGeneration = 2
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+
+        let reinstalled = MockReplayBufferDelegate()
+        reinstalled.isBuffering = true
+        queue.bufferDelegate = reinstalled
+
+        queue.migrateBufferToQueue()
+        await waitUntil { queue.depth == 2 }
+
+        #expect(queue.bufferDepth == 0)
+        #expect(queue.depth == 2)
+    }
+
+    @Test("a frame buffered while a mask turns on keeps its own generation and is not migrated")
+    func bufferedFrameKeepsItsOwnGeneration() async {
+        final class RacingDelegate: PostHogReplayBufferDelegate {
+            var isBuffering = true
+            var currentCaptureMaskingGeneration: Int? = 0
+            private var reads = 0
+            // The first read is the queue's stale check; a mask turns on right after it.
+            var currentMaskingGeneration: Int {
+                reads += 1
+                return reads == 1 ? 0 : 1
+            }
+
+            func replayQueueDidBufferSnapshot(_: PostHogReplayQueue) {}
+        }
+
+        let queue = createReplayQueue()
+        let delegate = RacingDelegate()
+        queue.bufferDelegate = delegate
+
+        queue.add(createTestEvent("snapshot_1"))
+        #expect(queue.bufferDepth == 1)
+
+        queue.migrateBufferToQueue()
+        await waitUntil(timeoutNanoseconds: 200_000_000) { queue.depth > 0 }
+
+        #expect(queue.depth == 0)
+        #expect(queue.bufferDepth == 1)
+    }
+
+    @Test("a clear right after a migration keeps the migrated events and a later one stays buffered")
+    @MainActor
+    func clearAfterMigrationKeepsMigratedEvents() async {
+        let queue = createReplayQueue()
+        mockDelegate.isBuffering = true
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+
+        queue.migrateBufferToQueue()
+        queue.clearBuffer()
+        queue.add(createTestEvent("snapshot_3"))
+        await waitUntil {
+            queue.depth == 2
+        }
+
+        #expect(queue.depth == 2)
+        #expect(queue.bufferDepth == 1)
+    }
+
+    @Test("a frame buffered after a mask turn-on clears the buffer is migrated")
+    func frameBufferedAfterMaskClearIsMigrated() async {
+        let queue = createReplayQueue()
+        mockDelegate.isBuffering = true
+        mockDelegate.currentMaskingGeneration = 0
+        queue.add(createTestEvent("old_mask"))
+
+        mockDelegate.currentMaskingGeneration = 1
+        queue.clearBuffer()
+        queue.add(createTestEvent("new_mask"))
+        #expect(queue.bufferDepth == 1)
+
+        #expect(queue.migrateBufferToQueue() == true)
+        #expect(queue.bufferDepth == 0)
+        await waitUntil { queue.depth == 1 }
+        #expect(queue.depth == 1)
     }
 
     @Test("migrateBufferToQueue does nothing when buffer is empty")

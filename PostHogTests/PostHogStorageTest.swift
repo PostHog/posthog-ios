@@ -23,11 +23,14 @@ class PostHogStorageTest {
         #expect(actualSuffix == expectedSuffix)
     }
 
-    @Test("returns the app group container dir URL")
-    func returnsTheAppGroupContainerDirURL() {
+    @Test(
+        "returns the app group container dir URL",
+        .enabled(if: appGroupContainerAvailable, "needs an app group container; this process isn't entitled to create one")
+    )
+    func returnsTheAppGroupContainerDirURL() throws {
         let config = PostHogConfig(projectToken: "test_project_token")
         config.appGroupIdentifier = testAppGroupIdentifier
-        let url = appGroupContainerUrl(config: config)!
+        let url = try #require(appGroupContainerUrl(config: config))
 
         let expectedSuffix = ["Library", "Application Support", testAppGroupIdentifier]
         let actualSuffix = Array(url.pathComponents.suffix(expectedSuffix.count))
@@ -124,6 +127,28 @@ class PostHogStorageTest {
         sut.reset()
     }
 
+    @Test("deletes a v2 queue file left in the legacy base folder without importing it")
+    func deletesLegacyV2QueueFileFromBaseFolder() throws {
+        let fileManager = FileManager.default
+        let baseUrl = applicationSupportDirectoryURL()
+        try fileManager.createDirectory(at: baseUrl, withIntermediateDirectories: true)
+        let legacyPlist = baseUrl.appendingPathComponent(PostHogStorage.StorageKey.oldQueuePlist.rawValue)
+        try Data(#"[{"event":"v2 event","distinct_id":"user","timestamp":"2023-10-25T14:14:04.407Z"}]"#.utf8)
+            .write(to: legacyPlist)
+
+        let storage = PostHogStorage(PostHogConfig(projectToken: "v2_queue_\(UUID().uuidString)"))
+        defer { try? fileManager.removeItem(at: storage.appFolderUrl) }
+        // Same keys as the `/batch` endpoint.
+        let queue = PostHogFileBackedQueue(
+            queue: storage.url(forKey: .queue),
+            oldQueues: [.oldQueueFolder, .oldQueuePlist].map { storage.url(forKey: $0) }
+        )
+
+        #expect(!fileManager.fileExists(atPath: legacyPlist.path))
+        #expect(!fileManager.fileExists(atPath: storage.url(forKey: .oldQueuePlist).path))
+        #expect(queue.depth == 0)
+    }
+
     @Test("writes to disk in a project token folder under application support directory")
     func writesToDiskInAProjectTokenFolderUnderApplicationSupportDirectory() {
         let config = PostHogConfig(projectToken: "test_project_token")
@@ -146,7 +171,10 @@ class PostHogStorageTest {
         sut.reset()
     }
 
-    @Test("writes to disk in a project token folder under a group container directory")
+    @Test(
+        "writes to disk in a project token folder under a group container directory",
+        .enabled(if: appGroupContainerAvailable, "needs an app group container; this process isn't entitled to create one")
+    )
     func writesToDiskInAProjectTokenFolderUnderGroupContainerDirectory() {
         let config = PostHogConfig(projectToken: "test_project_token")
         config.appGroupIdentifier = testAppGroupIdentifier
@@ -192,7 +220,11 @@ class PostHogStorageTest {
 
 @Suite("PostHogStorage backup exclusion", .serialized)
 struct PostHogStorageBackupTest {
-    @Test("excludes new and existing project folders from backup", arguments: [false, true], [false, true])
+    // The app group cases need a container this process may create (see appGroupContainerAvailable).
+    @Test(
+        "excludes new and existing project folders from backup",
+        arguments: [false, true], appGroupContainerAvailable ? [false, true] : [false]
+    )
     func excludesProjectFolderFromBackup(existingFolder: Bool, appGroup: Bool) throws {
         let config = PostHogConfig(projectToken: "backup-test-\(UUID().uuidString)")
         if appGroup {

@@ -1,6 +1,6 @@
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
-    @testable import PostHog
+    @_spi(PostHogInternal) @testable import PostHog
     import Testing
     import UIKit
 
@@ -30,7 +30,7 @@
                 imageHash: 42, lastImageHash: 42, hasPendingSnapshotData: true, expectedSkip: false
             ),
             DedupCase(
-                name: "never skips when there is no image hash (wireframe mode)",
+                name: "never skips when there is no image hash",
                 imageHash: nil, lastImageHash: 42, hasPendingSnapshotData: false, expectedSkip: false
             ),
             DedupCase(
@@ -47,46 +47,25 @@
             #expect(skip == testCase.expectedSkip)
         }
     }
-    /// Wireframe mode is the default (`screenshotMode == false`) and never populates `base64`, so the
-    /// change verdict has to come from the serialised tree or the idle backoff can never engage.
-    @Suite("Wireframe mode unchanged-frame dedup")
-    class PostHogReplayWireframeDedupTests {
-        /// A small two-node tree. `id` mimics `UIView.hash`, which is what the production walk assigns.
-        private func tree(id: Int = 111, childId: Int = 222, text: String = "Balance", posX: Int = 0) -> RRWireframe {
-            let child = RRWireframe()
-            child.id = childId
-            child.type = "text"
-            child.text = text
-            child.posX = posX
-            child.width = 120
-            child.height = 20
 
-            let style = RRStyle()
-            style.backgroundColor = "#ffffff"
-            child.style = style
-
-            let root = RRWireframe()
-            root.id = id
-            root.type = "div"
-            root.width = 320
-            root.height = 480
-            root.childWireframes = [child]
-            return root
-        }
-
-        private func hash(_ wireframe: RRWireframe) -> Int? {
-            PostHogReplayIntegration.frameHash(for: wireframe.toDict())
+    @Suite("Unchanged-frame backoff")
+    class PostHogReplayFrameBackoffTests {
+        private func frame(_ base64: String = "encoded-image") -> RRScreenshotFrame {
+            let frame = RRScreenshotFrame()
+            frame.type = "screenshot"
+            frame.base64 = base64
+            return frame
         }
 
         /// The capture path's sequence: verdict, then the backoff note, then the remembered hash.
         /// Returns whether the frame would have been sent.
         private func render(
-            _ wireframe: RRWireframe,
+            _ frame: RRScreenshotFrame,
             lastHash: inout Int?,
             backoff: PostHogReplayCaptureBackoff
         ) -> Bool {
             let verdict = PostHogReplayIntegration.frameVerdict(
-                wireframeDict: wireframe.toDict(),
+                wireframeDict: frame.toDict(),
                 lastImageHash: lastHash,
                 hasPendingSnapshotData: false
             )
@@ -99,78 +78,43 @@
             return true
         }
 
-        @Test("an unchanged wireframe tree engages the backoff after three unchanged frames")
-        func unchangedTreeEngagesBackoff() {
+        @Test("an unchanged screenshot engages the backoff after three unchanged frames")
+        func unchangedFrameEngagesBackoff() {
             let backoff = PostHogReplayCaptureBackoff()
             backoff.setBaseInterval(10)
             var lastHash: Int?
 
-            // No previous hash, so the opening frame is always sent.
-            #expect(render(tree(), lastHash: &lastHash, backoff: backoff))
+            #expect(render(frame(), lastHash: &lastHash, backoff: backoff))
 
             for _ in 0 ..< 2 {
-                #expect(render(tree(), lastHash: &lastHash, backoff: backoff) == false)
+                #expect(render(frame(), lastHash: &lastHash, backoff: backoff) == false)
             }
             #expect(backoff.isInBackoffForTesting == false)
 
-            #expect(render(tree(), lastHash: &lastHash, backoff: backoff) == false)
+            #expect(render(frame(), lastHash: &lastHash, backoff: backoff) == false)
             #expect(backoff.isInBackoffForTesting)
             #expect(backoff.shouldCapture() == false)
         }
 
-        @Test("a changed wireframe tree restores the full rate")
-        func changedTreeResetsBackoff() {
+        @Test("a changed screenshot restores the full rate")
+        func changedFrameResetsBackoff() {
             let backoff = PostHogReplayCaptureBackoff()
             backoff.setBaseInterval(10)
             var lastHash: Int?
             for _ in 0 ..< 4 {
-                _ = render(tree(), lastHash: &lastHash, backoff: backoff)
+                _ = render(frame(), lastHash: &lastHash, backoff: backoff)
             }
             #expect(backoff.isInBackoffForTesting)
 
-            #expect(render(tree(text: "Balance: 12"), lastHash: &lastHash, backoff: backoff))
+            #expect(render(frame("changed-image"), lastHash: &lastHash, backoff: backoff))
             #expect(backoff.isInBackoffForTesting == false)
             #expect(backoff.shouldCapture())
         }
 
-        @Test("the hash ignores view identity, which changes without the screen changing")
-        func hashIgnoresViewIdentity() {
-            // Both ids differ: a recreated view or a rebuilt subtree draws the same pixels.
-            #expect(hash(tree(id: 111, childId: 222)) == hash(tree(id: 999, childId: 888)))
-        }
-
-        @Test("the hash still sees content, geometry, style and child order")
-        func hashSeesVisibleChanges() {
-            let base = hash(tree())
-            #expect(base != hash(tree(text: "Balance: 12")))
-            #expect(base != hash(tree(posX: 40)))
-
-            let restyled = tree()
-            restyled.childWireframes?.first?.style?.backgroundColor = "#000000"
-            #expect(base != hash(restyled))
-
-            let reordered = tree()
-            let second = RRWireframe()
-            second.id = 333
-            second.type = "text"
-            second.text = "Total"
-            reordered.childWireframes?.append(second)
-            let forward = hash(reordered)
-            reordered.childWireframes?.reverse()
-            #expect(forward != hash(reordered))
-        }
-
-        @Test("the same tree hashes the same every time it is serialised")
-        func hashIsStableAcrossCaptures() {
-            let hashes = Set((0 ..< 20).map { _ in hash(tree()) })
-            #expect(hashes.count == 1)
-        }
-
-        @Test("screenshot mode keeps hashing the encoded image")
-        func screenshotModeHashesBase64() {
-            let wireframe = tree()
-            wireframe.base64 = "encoded-image"
-            #expect(hash(wireframe) == "encoded-image".hashValue)
+        @Test("the frame hash is the encoded image's hash, and nil without an image")
+        func frameHashUsesBase64() {
+            #expect(PostHogReplayIntegration.frameHash(for: frame().toDict()) == "encoded-image".hashValue)
+            #expect(PostHogReplayIntegration.frameHash(for: RRScreenshotFrame().toDict()) == nil)
         }
     }
 
@@ -492,7 +436,7 @@
                 sdk.sessionManager.touchSession()
                 clock.date.addTimeInterval(60 * 31)
 
-                let wireframe = RRWireframe()
+                let wireframe = RRScreenshotFrame()
                 wireframe.type = "screenshot"
                 let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
                 integration.captureSnapshot(
@@ -510,37 +454,160 @@
         }
     }
 
+    @Suite("Replay frames and the session they were captured in", .serialized)
+    @MainActor
+    struct PostHogReplayFrameSessionTests {
+        private let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+
+        private func capture(
+            _ text: String,
+            with integration: PostHogReplayIntegration,
+            sut: PostHogSDK,
+            capturedIn sessionId: String? = nil
+        ) {
+            let wireframe = RRScreenshotFrame()
+            wireframe.type = "screenshot"
+            wireframe.base64 = text
+            integration.captureSnapshot(
+                wireframe,
+                window: window,
+                windowSize: window.bounds.size,
+                screenName: nil,
+                postHog: sut,
+                timestampDate: Date(),
+                sessionId: sessionId
+            )
+        }
+
+        /// Captures a frame whose queued block only runs after `change`.
+        private func captureLate(
+            _ text: String,
+            with integration: PostHogReplayIntegration,
+            sut: PostHogSDK,
+            then change: () -> Void
+        ) {
+            withReplayQueueHeld {
+                capture(text, with: integration, sut: sut)
+                change()
+            }
+        }
+
+        /// The session and snapshot types of each event that carries the frame `text`.
+        private func posts(of text: String, in snapshots: ReplaySnapshots) -> [(sessionId: String?, types: [Int])] {
+            snapshots.posts
+                .filter { post in
+                    post.data
+                        .compactMap { ($0["data"] as? [String: Any])?["wireframes"] as? [[String: Any]] }
+                        .joined()
+                        .contains { $0["base64"] as? String == text }
+                }
+                .map { ($0.sessionId, $0.data.compactMap { $0["type"] as? Int }) }
+        }
+
+        @Test("a frame whose block runs in the session it was captured in is sent")
+        func sameSessionFrameIsSent() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            captureLate("same session", with: integration, sut: sut) {}
+
+            let sent = posts(of: "same session", in: snapshots)
+            #expect(sent.map(\.sessionId) == [session])
+            #expect(sent.map(\.types) == [[4, 2]])
+        }
+
+        @Test("a frame whose block runs in a later session is dropped")
+        func laterSessionFrameIsDropped() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let captured = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            captureLate("previous session", with: integration, sut: sut) {
+                sut.startSession()
+            }
+
+            #expect(sut.sessionManager.getSessionId(readOnly: true) != captured)
+            #expect(posts(of: "previous session", in: snapshots).isEmpty)
+        }
+
+        @Test("a frame handed over after its session changed is dropped")
+        func frameHandedOverInLaterSessionIsDropped() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let captured = try #require(sut.sessionManager.getSessionId(readOnly: true))
+            sut.startSession()
+
+            withReplayQueueHeld {
+                capture("handed over late", with: integration, sut: sut, capturedIn: captured)
+            }
+
+            #expect(posts(of: "handed over late", in: snapshots).isEmpty)
+        }
+
+        @Test("a frame whose block runs after the session ended is dropped and creates no session")
+        func endedSessionFrameIsDropped() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+
+            captureLate("ended session", with: integration, sut: sut) {
+                sut.endSession()
+            }
+
+            #expect(sut.sessionManager.getSessionId(readOnly: true) == nil)
+            #expect(posts(of: "ended session", in: snapshots).isEmpty)
+        }
+
+        @Test("a frame whose block runs after replay stopped is dropped")
+        func stoppedReplayFrameIsDropped() throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let captured = try #require(sut.sessionManager.getSessionId(readOnly: true))
+
+            captureLate("stopped replay", with: integration, sut: sut) {
+                sut.stopSessionRecording()
+            }
+
+            #expect(sut.sessionManager.getSessionId(readOnly: true) == captured)
+            #expect(posts(of: "stopped replay", in: snapshots).isEmpty)
+        }
+
+        @Test("the first frame of a new session carries the meta event and a full snapshot")
+        func newSessionOpensWithMetaAndFullSnapshot() throws {
+            let (sut, _, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            // Not subscribed to session changes, so the window keeps its status across the rotation.
+            let integration = PostHogReplayIntegration()
+
+            captureLate("first session", with: integration, sut: sut) {}
+            captureLate("first session, second frame", with: integration, sut: sut) {}
+            #expect(posts(of: "first session, second frame", in: snapshots).map(\.types) == [[2]])
+
+            sut.startSession()
+            let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+            captureLate("second session", with: integration, sut: sut) {}
+
+            let sent = posts(of: "second session", in: snapshots)
+            #expect(sent.map(\.sessionId) == [session])
+            #expect(sent.map(\.types) == [[4, 2]])
+        }
+    }
+
     @Suite("Unchanged frames across windows", .serialized)
     @MainActor
     struct PostHogReplayWindowSwitchDedupTests {
         @Test("returning to an unchanged window after another window sends its frame again")
-        func returningWindowResendsFrame() {
-            let server = MockPostHogServer()
-            server.start()
-            defer { server.stop() }
-
-            let lock = NSLock()
-            var snapshots = 0
-            let config = PostHogConfig(projectToken: "phc_replayWindowSwitch", host: "http://localhost:9001")
-            config.disableReachabilityForTesting = true
-            config.disableQueueTimerForTesting = true
-            config.captureApplicationLifecycleEvents = false
-            config.setBeforeSend { event in
-                if event.event == "$snapshot" {
-                    lock.withLock { snapshots += 1 }
-                }
-                return nil
-            }
-            let sdk = PostHogSDK.with(config)
+        func returningWindowResendsFrame() throws {
+            let (sdk, _, snapshots) = try makeScreenshotReplaySut()
             defer { sdk.close() }
             let integration = PostHogReplayIntegration()
             let screen = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
             let overlay = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
 
             func sendFrame(_ window: UIWindow, text: String) {
-                let wireframe = RRWireframe()
-                wireframe.type = "text"
-                wireframe.text = text
+                let wireframe = RRScreenshotFrame()
+                wireframe.type = "screenshot"
+                wireframe.base64 = text
                 integration.captureSnapshot(
                     wireframe,
                     window: window,
@@ -554,10 +621,95 @@
 
             sendFrame(screen, text: "Screen")
             sendFrame(screen, text: "Screen")
-            #expect(lock.withLock { snapshots } == 1)
+            #expect(snapshots.posts.count == 1)
             sendFrame(overlay, text: "Overlay")
             sendFrame(screen, text: "Screen")
-            #expect(lock.withLock { snapshots } == 3)
+            #expect(snapshots.posts.count == 3)
+        }
+    }
+    @Suite("Replay meta screen name", .serialized)
+    @MainActor
+    struct PostHogReplayMetaScreenNameTests {
+        @Test("a new screen name re-sends the meta event even when the window size is unchanged")
+        func screenNameChangeResendsMeta() async throws {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+
+            for (screenName, image) in [("Home", "a"), ("Checkout", "b"), ("Checkout", "c")] {
+                let wireframe = RRScreenshotFrame()
+                wireframe.type = "screenshot"
+                wireframe.base64 = image
+                integration.captureSnapshot(
+                    wireframe,
+                    window: window,
+                    windowSize: window.bounds.size,
+                    screenName: screenName,
+                    postHog: sut,
+                    timestampDate: Date()
+                )
+                await drainReplayQueue()
+            }
+
+            #expect(snapshots.screenshots.count == 3)
+            #expect(snapshots.metaHrefs == ["Home", "Checkout"])
+        }
+
+        @Test("a nil screen name keeps the last one, returning re-sends meta, and an identical frame still sends on a screen change")
+        func nilKeepsLastAndIdenticalFrameSendsOnChange() async throws {
+            let snapshots = try await sendFrames([(nil, "Home", "a"), (nil, nil, "b"), (nil, "Home", "c"), (nil, "Checkout", "c"), (nil, "Home", "d")])
+
+            #expect(snapshots.screenshots.count == 5)
+            #expect(snapshots.metaHrefs == ["Home", "Checkout", "Home"])
+        }
+
+        @Test("a resize frame without a screen name keeps the last sent screen name")
+        func resizeWithNilScreenNameKeepsLastScreenName() async throws {
+            let landscape = CGSize(width: 640, height: 320)
+            let snapshots = try await sendFrames([(nil, "Home", "a"), (landscape, nil, "b"), (landscape, "Home", "b")])
+
+            #expect(snapshots.metaHrefs == ["Home", nil])
+            #expect(snapshots.screenshots.count == 2)
+        }
+
+        @Test("an empty screen name is treated as no screen name")
+        func emptyScreenNameTreatedAsNil() async throws {
+            let snapshots = try await sendFrames([(nil, "Home", "a"), (nil, "", "b"), (nil, "Home", "c")])
+
+            #expect(snapshots.metaHrefs == ["Home"])
+        }
+
+        @Test("a new episode clears the stored screen name, so returning to it after a nil opening frame re-sends meta")
+        func episodeFirstFrameClearsStoredScreenName() async throws {
+            let snapshots = try await sendFrames([(nil, "Home", "a"), (nil, nil, "b"), (nil, "Home", "c")], episodeStarts: [1])
+
+            #expect(snapshots.screenshots.count == 3)
+            #expect(snapshots.metaHrefs == ["Home", nil, "Home"])
+        }
+
+        /// Sends screenshot frames of (window size, defaulting to the window's; screen name; image) and returns what was captured.
+        /// Frames whose index is in `episodeStarts` open a new bridge episode.
+        private func sendFrames(_ frames: [(CGSize?, String?, String)], episodeStarts: Set<Int> = []) async throws -> ReplaySnapshots {
+            let (sut, integration, snapshots) = try makeScreenshotReplaySut()
+            defer { sut.close() }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+
+            for (index, (size, screenName, image)) in frames.enumerated() {
+                let wireframe = RRScreenshotFrame()
+                wireframe.type = "screenshot"
+                wireframe.base64 = image
+                integration.captureSnapshot(
+                    wireframe,
+                    window: window,
+                    windowSize: size ?? window.bounds.size,
+                    screenName: screenName,
+                    postHog: sut,
+                    timestampDate: Date(),
+                    episodeFirstFrame: episodeStarts.contains(index)
+                )
+                await drainReplayQueue()
+            }
+            return snapshots
         }
     }
 #endif

@@ -5,10 +5,9 @@
 //  Created by Ioannis Josephides on 13/03/2025.
 //
 
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || Surveys)
     import SwiftUI
 
-    @available(iOS 15.0, *)
     struct ConfirmationMessage: View {
         @Environment(\.surveyAppearance) private var appearance
 
@@ -17,11 +16,11 @@
         var body: some View {
             VStack(spacing: 16) {
                 Text(appearance.thankYouMessageHeader)
-                    .font(.body.bold())
+                    .surveyFont(.body, bold: true)
                     .foregroundStyle(foregroundTextColor)
                 if let description = appearance.thankYouMessageDescription, appearance.thankYouMessageDescriptionContentType == .text {
                     Text(description)
-                        .font(.body)
+                        .surveyFont(.body)
                         .foregroundStyle(foregroundTextColor)
                 }
 
@@ -35,7 +34,6 @@
         }
     }
 
-    @available(iOS 15.0, *)
     #Preview {
         ConfirmationMessage {}
     }

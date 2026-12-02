@@ -5,11 +5,10 @@
 //  Created by Ioannis Josephides on 12/03/2025.
 //
 
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || Surveys)
 
     import SwiftUI
 
-    @available(iOS 15, *)
     struct SurveySheet: View {
         // Observed so the sheet re-renders when the displayed survey is updated in place
         // (e.g. re-translated after a language change), not just when questions advance.
@@ -46,6 +45,8 @@
                     cardContent
                 }
             }
+            // Default for text without an explicit survey font, such as inputs, placeholders and rating labels.
+            .font(appearance.font(.body))
             .environment(\.surveyAppearance, appearance)
         }
 
@@ -124,7 +125,6 @@
         }
     }
 
-    @available(iOS 15, *)
     private struct SurveyDismissButton: View {
         @Environment(\.surveyAppearance) private var appearance
         let action: () -> Void
@@ -141,7 +141,6 @@
     }
 
     extension View {
-        @available(iOS 15, *)
         func surveyBottomSheet(height: CGFloat) -> some View {
             modifier(
                 SurveyBottomSheetWithWithDetents(height: height)
@@ -149,7 +148,6 @@
         }
     }
 
-    @available(iOS 15.0, *)
     private struct SurveyBottomSheetWithWithDetents: ViewModifier {
         @Environment(\.surveyAppearance) private var appearance
 
@@ -205,7 +203,8 @@
     }
 
     struct SwiftUISurveyAppearance {
-        var fontFamily: Font
+        /// PostScript name of the survey font's regular face, or nil to use the system font.
+        var fontName: String?
         var backgroundColor: Color
         var submitButtonColor: Color
         var submitButtonText: String
@@ -230,13 +229,11 @@
         var placeholder: String?
     }
 
-    @available(iOS 15.0, *)
     private struct SurveyAppearanceEnvironmentKey: EnvironmentKey {
         static let defaultValue: SwiftUISurveyAppearance = .getAppearanceWithDefaults()
     }
 
     extension EnvironmentValues {
-        @available(iOS 15.0, *)
         var surveyAppearance: SwiftUISurveyAppearance {
             get { self[SurveyAppearanceEnvironmentKey.self] }
             set { self[SurveyAppearanceEnvironmentKey.self] = newValue }
@@ -244,10 +241,9 @@
     }
 
     extension SwiftUISurveyAppearance {
-        @available(iOS 15.0, *)
         static func getAppearanceWithDefaults(_ appearance: PostHogDisplaySurveyAppearance? = nil) -> SwiftUISurveyAppearance {
             SwiftUISurveyAppearance(
-                fontFamily: Font.customFont(family: appearance?.fontFamily ?? "") ?? Font.body,
+                fontName: resolveSurveyFontName(appearance?.fontFamily),
                 backgroundColor: colorFrom(css: appearance?.backgroundColor, defaultColor: .tertiarySystemBackground),
                 submitButtonColor: colorFrom(css: appearance?.submitButtonColor, defaultColor: .black),
                 submitButtonText: appearance?.submitButtonText ?? "Submit",
@@ -272,13 +268,11 @@
             )
         }
 
-        @available(iOS 15.0, *)
         private static func colorFrom(css hex: String?, defaultColor: UIColor) -> Color {
             guard let hex = hex, !hex.isEmpty else { return Color(uiColor: defaultColor) }
             return Color(uiColor: UIColor(hex: hex))
         }
 
-        @available(iOS 15.0, *)
         private static func colorFrom(css hex: String?) -> Color? {
             guard let hex = hex, !hex.isEmpty else { return nil }
             return Color(uiColor: UIColor(hex: hex))
@@ -288,7 +282,6 @@
         /// - Use user-provided inputBackground if set
         /// - Otherwise use #f8f8f8 if survey background is white (for slight contrast)
         /// - Otherwise default to white
-        @available(iOS 15.0, *)
         var effectiveInputBackground: Color {
             if let userInputBg = inputBackground {
                 return userInputBg
@@ -302,7 +295,6 @@
         /// Computed input text color matching JS SDK behavior:
         /// - Use user-provided inputTextColor if set
         /// - Otherwise auto-contrast from effectiveInputBackground
-        @available(iOS 15.0, *)
         var effectiveInputTextColor: Color {
             inputTextColor ?? effectiveInputBackground.getContrastingTextColor()
         }
@@ -321,12 +313,63 @@
         }
     }
 
-    extension Font {
-        static func customFont(family: String) -> Font? {
-            if let uiFont = UIFont(name: family, size: UIFont.systemFontSize) {
-                return Font(uiFont)
+    /// Resolves a CSS `font-family` value to the PostScript name of an installed font, or nil to keep the system font.
+    func resolveSurveyFontName(_ css: String?) -> String? {
+        guard let family = surveyFontFamilyName(css) else { return nil }
+        // CSS names a font family ("Arial"), while `UIFont(name:)` is documented for PostScript or full names ("ArialMT").
+        // A family descriptor matches by family, but an unknown family resolves to a fallback font, so check the result.
+        let font = UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: family]), size: 0)
+        return font.familyName.caseInsensitiveCompare(family) == .orderedSame ? font.fontName : nil
+    }
+
+    enum SurveyTextStyle {
+        case body
+        case callout
+
+        fileprivate var systemFont: Font {
+            switch self {
+            case .body: return .body
+            case .callout: return .callout
             }
-            return nil
+        }
+
+        fileprivate var textStyle: Font.TextStyle {
+            switch self {
+            case .body: return .body
+            case .callout: return .callout
+            }
+        }
+
+        /// Size at the default content size category; `Font.custom(_:size:relativeTo:)` scales it with Dynamic Type.
+        fileprivate var defaultPointSize: CGFloat {
+            let style: UIFont.TextStyle = self == .body ? .body : .callout
+            let traits = UITraitCollection(preferredContentSizeCategory: .large)
+            return UIFont.preferredFont(forTextStyle: style, compatibleWith: traits).pointSize
+        }
+    }
+
+    extension SwiftUISurveyAppearance {
+        func font(_ style: SurveyTextStyle, bold: Bool = false) -> Font {
+            let font = fontName.map { Font.custom($0, size: style.defaultPointSize, relativeTo: style.textStyle) }
+                ?? style.systemFont
+            return bold ? font.bold() : font
+        }
+    }
+
+    private struct SurveyFontModifier: ViewModifier {
+        @Environment(\.surveyAppearance) private var appearance
+        let style: SurveyTextStyle
+        let bold: Bool
+
+        func body(content: Content) -> some View {
+            content.font(appearance.font(style, bold: bold))
+        }
+    }
+
+    extension View {
+        /// Applies the survey's `fontFamily` (or the system font) at the given text style's size and Dynamic Type scaling.
+        func surveyFont(_ style: SurveyTextStyle, bold: Bool = false) -> some View {
+            modifier(SurveyFontModifier(style: style, bold: bold))
         }
     }
 

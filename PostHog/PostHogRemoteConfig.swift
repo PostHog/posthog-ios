@@ -31,6 +31,10 @@ class PostHogRemoteConfig {
     private var sessionReplayLinkedFlagConfigured = false
     private var recordingSampleRate: Double?
     private var recordingMinimumDuration: TimeInterval?
+    #if os(iOS)
+        private var sessionRecordingTriggerGroups: PostHogTriggerGroupsConfig?
+        private let triggerGroupsEvaluator: PostHogTriggerGroupsEvaluator
+    #endif
 
     private let errorTrackingLock = NSLock()
     private let pushLock = NSLock()
@@ -72,7 +76,7 @@ class PostHogRemoteConfig {
     private var flagsLoadedFromRemote = false
     /// Bumped by `clear()` (on `reset()`) under `featureFlagsLock`. A `/flags` load, or a flags-loaded
     /// notification, from an earlier generation carries the discarded identity's flags, so it is
-    /// dropped: it doesn't write the cache, reach `onFeatureFlagsLoaded` or post `didReceiveFeatureFlags`.
+    /// dropped: it doesn't write the cache or reach `onFeatureFlagsLoaded`.
     private var featureFlagsResetGeneration = 0
 
     private let personPropertiesForFlagsLock = NSLock()
@@ -83,6 +87,8 @@ class PostHogRemoteConfig {
 
     /// Internal, only used for testing
     var canReloadFlagsForTesting = true
+    /// Test-only: replaces the flags each trigger group decision reads.
+    var triggerGroupFlagsForTesting: (([String: Any]?) -> [String: Any]?)?
 
     let onRemoteConfigLoaded = PostHogMulticastCallback<[String: Any]?>()
     let onFeatureFlagsLoaded = PostHogMulticastCallback<[String: Any]?>()
@@ -124,8 +130,12 @@ class PostHogRemoteConfig {
          _ storage: PostHogStorage,
          _ api: PostHogApi,
          _ getDefaultPersonProperties: @escaping () -> [String: Any],
-         _ featureFlagCalledCallback: ((_ flagKey: String, _ flagValue: Any?) -> Void)? = nil)
+         _ featureFlagCalledCallback: ((_ flagKey: String, _ flagValue: Any?) -> Void)? = nil,
+         currentSessionId: @escaping () -> String? = { nil })
     {
+        #if os(iOS)
+            triggerGroupsEvaluator = PostHogTriggerGroupsEvaluator(currentSessionId: currentSessionId)
+        #endif
         self.config = config
         self.storage = storage
         self.api = api
@@ -166,7 +176,7 @@ class PostHogRemoteConfig {
         preloadErrorTrackingConfig()
         preloadPushConfig()
 
-        // Remote config is always loaded (config.remoteConfig is now a no-op)
+        // Remote config is always loaded
         preloadRemoteConfig()
     }
 
@@ -234,7 +244,7 @@ class PostHogRemoteConfig {
     func reloadRemoteConfig(
         callback: (([String: Any]?) -> Void)? = nil
     ) {
-        // Remote config is always loaded (config.remoteConfig is now a no-op)
+        // Remote config is always loaded
         // Note: this guard has the same withLock closure-return bug as loadFeatureFlags
         // had, but for remote config duplicate concurrent requests are harmless (no
         // identity-sensitive params). Fixing it properly requires a pending callback
@@ -290,7 +300,7 @@ class PostHogRemoteConfig {
     }
 
     func reloadFeatureFlags(
-        callback: (([String: Any]?) -> Void)? = nil
+        callback: ((FeatureFlagsLoadResult) -> Void)? = nil
     ) {
         reloadFeatureFlags(callback: callback, surveyCompletion: nil)
     }
@@ -300,7 +310,7 @@ class PostHogRemoteConfig {
     }
 
     private func reloadFeatureFlags(
-        callback: (([String: Any]?) -> Void)?,
+        callback: ((FeatureFlagsLoadResult) -> Void)?,
         surveyCompletion: (([String: Any]?) -> Void)?
     ) {
         guard canReloadFlagsForTesting else {
@@ -310,7 +320,7 @@ class PostHogRemoteConfig {
 
         guard let storageManager = config.storageManager else {
             hedgeLog("No PostHogStorageManager found in config, skipping loading feature flags")
-            callback?(nil)
+            callback?(failedLoadResult())
             surveyCompletion?(nil)
             return
         }
@@ -348,13 +358,15 @@ class PostHogRemoteConfig {
             // Snapshots queued before the limit still flush to the cached endpoint.
             guard !Self.isMobileRecordingsQuotaLimited(cachedRemoteConfig) else { return }
 
+            let gateConfig = Self.linkedFlagFreeConfig(sessionReplay)
             let exposure = sessionReplayLock.withLock { () -> (String?, Any?) in
-                let decision = isRecordingActive(featureFlags ?? [:], sessionReplay)
+                let decision = isRecordingActive(featureFlags ?? [:], gateConfig)
                 sessionReplayFlagActive = decision.active
-                sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(sessionReplay)
+                sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
                 #if os(iOS)
                     recordingSampleRate = parseSampleRate(sessionReplay["sampleRate"])
                     recordingMinimumDuration = parseMinimumDuration(sessionReplay["minimumDurationMilliseconds"])
+                    applyTriggerGroupsConfigLocked(sessionReplay)
                 #endif
                 return (decision.flagKey, decision.flagValue)
             }
@@ -367,6 +379,19 @@ class PostHogRemoteConfig {
     /// (so a plain `!= nil` check is wrong). Mirrors the shapes `isRecordingActive` evaluates.
     private static func hasLinkedFlag(_ sessionRecording: [String: Any]) -> Bool {
         sessionRecording["linkedFlag"] is String || sessionRecording["linkedFlag"] is [String: Any]
+    }
+
+    /// The server keeps sending the v1 `linkedFlag` next to v2 trigger groups for older SDKs.
+    /// posthog-js ignores it under v2, so it must not gate recording here either.
+    private static func linkedFlagFreeConfig(_ sessionRecording: [String: Any]) -> [String: Any] {
+        #if os(iOS)
+            if parseTriggerGroupsConfig(sessionRecording) != nil {
+                var config = sessionRecording
+                config.removeValue(forKey: "linkedFlag")
+                return config
+            }
+        #endif
+        return sessionRecording
     }
 
     /// `sessionRecording` is shared with web, so the server reports the mobile replay quota only here.
@@ -436,7 +461,7 @@ class PostHogRemoteConfig {
         deviceId: String? = nil,
         groups: [String: String],
         generation: Int? = nil,
-        callback: (([String: Any]?) -> Void)? = nil,
+        callback: ((FeatureFlagsLoadResult) -> Void)? = nil,
         surveyCompletion: (([String: Any]?) -> Void)? = nil,
         coalesceWithCurrentRequest: Bool = false
     ) {
@@ -520,15 +545,16 @@ class PostHogRemoteConfig {
                     self.processErrorTrackingConfig(nil)
 
                     self.notifyFeatureFlagsAndRelease(cachedFeatureFlags, generation: generation)
-                    callback?(cachedFeatureFlags)
+                    callback?(FeatureFlagsLoadResult(featureFlags: cachedFeatureFlags, lastKnownFeatureFlags: cachedFeatureFlags))
                     return
                 }
 
                 // Safely handle optional data
                 guard var data = data else {
                     hedgeLog("Error: Flags response data is nil")
+                    let result = self.failedLoadResult()
                     self.notifyFeatureFlagsAndRelease(nil, generation: generation)
-                    callback?(nil)
+                    callback?(result)
                     return
                 }
 
@@ -540,15 +566,12 @@ class PostHogRemoteConfig {
                       let featureFlagPayloads = data["featureFlagPayloads"] as? [String: Any]
                 else {
                     hedgeLog("Error: Flags response missing correct featureFlags format")
+                    let result = self.failedLoadResult()
                     self.notifyFeatureFlagsAndRelease(nil, generation: generation)
-                    callback?(nil)
+                    callback?(result)
                     return
                 }
 
-                // /flags carries no config; re-arm from the cached remote config
-                #if os(iOS)
-                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
-                #endif
                 self.processErrorTrackingConfig(nil)
 
                 // Grab the request ID and evaluated timestamp from the response
@@ -619,8 +642,19 @@ class PostHogRemoteConfig {
                     return
                 }
 
+                // /flags carries no config; re-arm from the cached remote config. After the commit above,
+                // so the linked flag report reads this response's flags, metadata, and loaded state.
+                #if os(iOS)
+                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
+                    // The report runs beforeSend, which can call reset().
+                    if self.isStaleFeatureFlagsLoad(generation) {
+                        self.releaseStaleFeatureFlagsLoad(callback: callback)
+                        return
+                    }
+                #endif
+
                 self.notifyFeatureFlagsAndRelease(loadedFeatureFlags, generation: generation)
-                callback?(loadedFeatureFlags)
+                callback?(FeatureFlagsLoadResult(featureFlags: loadedFeatureFlags, lastKnownFeatureFlags: loadedFeatureFlags ?? [:]))
             }
         }
     }
@@ -646,6 +680,8 @@ class PostHogRemoteConfig {
                     if let generation, isStaleFeatureFlagsLoad(generation) { return }
                     sessionReplayFlagActive = sessionRecording
                     sessionReplayLinkedFlagConfigured = false
+                    sessionRecordingTriggerGroups = nil
+                    triggerGroupsEvaluator.onConfig([])
                 }
             } else if let sessionRecording = sessionRecording as? [String: Any] {
                 // enabled in project settings, but only active locally when the replay integration is
@@ -667,12 +703,22 @@ class PostHogRemoteConfig {
         /// sample rate, minimum duration). The caller must already hold `sessionReplayLock`.
         /// The linked-flag exposure is returned so the caller can report it after releasing the lock.
         private func applySessionRecordingConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) -> (flagKey: String?, flagValue: Any?) {
-            let decision = isRecordingActive(featureFlags, recordingConfig)
+            let gateConfig = Self.linkedFlagFreeConfig(recordingConfig)
+            let decision = isRecordingActive(featureFlags, gateConfig)
             sessionReplayFlagActive = decision.active
-            sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(recordingConfig)
+            sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
             recordingSampleRate = parseSampleRate(recordingConfig["sampleRate"])
             recordingMinimumDuration = parseMinimumDuration(recordingConfig["minimumDurationMilliseconds"])
+            applyTriggerGroupsConfigLocked(recordingConfig)
             return (decision.flagKey, decision.flagValue)
+        }
+
+        private func applyTriggerGroupsConfigLocked(_ recordingConfig: [String: Any]) {
+            let parsed = parseTriggerGroupsConfig(recordingConfig)
+            // Push the groups before publishing them, so a reader that sees v2 in effect never
+            // evaluates an evaluator still holding no or stale groups.
+            triggerGroupsEvaluator.onConfig(parsed?.groups ?? [])
+            sessionRecordingTriggerGroups = parsed
         }
 
         /// Parses and validates a sample rate value which may come as a String (from the API JSON)
@@ -699,8 +745,9 @@ class PostHogRemoteConfig {
             return value
         }
 
+        /// Nil while v2 trigger groups are in effect: per-group sampling replaces the v1 rate.
         func getRecordingSampleRate() -> Double? {
-            sessionReplayLock.withLock { recordingSampleRate }
+            sessionReplayLock.withLock { sessionRecordingTriggerGroups == nil ? recordingSampleRate : nil }
         }
 
         /// Parses and validates a minimum duration value which may come as a Number (from the API JSON)
@@ -729,6 +776,97 @@ class PostHogRemoteConfig {
 
         func getRecordingMinimumDuration() -> TimeInterval? {
             sessionReplayLock.withLock { recordingMinimumDuration }
+        }
+
+        /// While true, the v2 trigger groups replace the v1 recording gates.
+        /// Always false under React Native: the JS layer evaluates the groups and starts replay itself.
+        func hasSessionRecordingTriggerGroups() -> Bool {
+            guard postHogSdkName != "posthog-react-native" else { return false }
+            return sessionReplayLock.withLock { sessionRecordingTriggerGroups != nil }
+        }
+
+        func onSessionRecordingTriggerEvent(sessionId: String, eventName: String, properties: [String: Any]?) -> Bool {
+            triggerGroupsEvaluator.onEvent(
+                sessionId: sessionId,
+                eventName: eventName,
+                eventProperties: properties,
+                personProperties: getPersonPropertiesForFlags()
+            )
+        }
+
+        func rememberSessionRecordingScreen(_ screenName: String) {
+            triggerGroupsEvaluator.rememberScreen(screenName)
+        }
+
+        func onSessionRecordingSessionChanged(sessionId: String) -> Bool {
+            triggerGroupsEvaluator.onSessionChanged(
+                sessionId: sessionId,
+                personProperties: getPersonPropertiesForFlags()
+            )
+        }
+
+        func recheckSessionRecordingScreen(sessionId: String) -> Bool {
+            triggerGroupsEvaluator.recheckScreen(sessionId: sessionId, personProperties: getPersonPropertiesForFlags())
+        }
+
+        func forgetSessionRecordingScreen() {
+            triggerGroupsEvaluator.forgetScreen()
+        }
+
+        func markSessionRecordingScreenUnchecked() {
+            triggerGroupsEvaluator.markScreenUnchecked()
+        }
+
+        func isSessionRecordingPermittedByTriggerGroups(sessionId: String) -> Bool {
+            decideTriggerGroups(sessionId: sessionId)?.shouldRecord ?? false
+        }
+
+        func hasPendingSessionRecordingTriggerGroups(sessionId: String) -> Bool {
+            guard let decision = decideTriggerGroups(sessionId: sessionId) else { return false }
+            return !decision.shouldRecord && decision.hasPendingGroups
+        }
+
+        func getSessionRecordingTriggerGroupsMinimumDuration(sessionId: String) -> TimeInterval? {
+            guard let minDurationMs = decideTriggerGroups(sessionId: sessionId)?.minDurationMs else { return nil }
+            return TimeInterval(minDurationMs) / 1_000.0
+        }
+
+        /// Both from one decision, so a flag change between two reads can't make them disagree. The pending
+        /// conditions are empty unless the groups hold the session back, as `hasPendingSessionRecordingTriggerGroups`.
+        func sessionRecordingTriggerGroupsDebug(sessionId: String) -> (properties: [String: Any], pendingConditions: [String]) {
+            let decision = decideTriggerGroups(sessionId: sessionId) ??
+                PostHogTriggerGroupsDecision(
+                    shouldRecord: false,
+                    hasPendingGroups: false,
+                    minDurationMs: nil,
+                    groupsCount: 0,
+                    matchedGroups: [],
+                    pendingConditions: []
+                )
+            let properties: [String: Any] = [
+                "$sdk_debug_replay_remote_trigger_matching_config": "v2_trigger_groups",
+                "$sdk_debug_replay_trigger_groups_count": decision.groupsCount,
+                "$sdk_debug_replay_matched_recording_trigger_groups": decision.matchedGroups.map { group in
+                    [
+                        "id": group.id,
+                        "name": group.name,
+                        "matched": true,
+                        "sampled": group.sampled,
+                    ]
+                },
+            ]
+            let holdsSession = !decision.shouldRecord && decision.hasPendingGroups
+            return (properties, holdsSession ? decision.pendingConditions : [])
+        }
+
+        private func decideTriggerGroups(sessionId: String) -> PostHogTriggerGroupsDecision? {
+            guard hasSessionRecordingTriggerGroups() else { return nil }
+            // Read flags before the evaluator lock: config is pushed under sessionReplayLock, so the reverse order deadlocks.
+            var flags = getFeatureFlags()
+            if let triggerGroupFlagsForTesting {
+                flags = triggerGroupFlagsForTesting(flags)
+            }
+            return triggerGroupsEvaluator.evaluate(sessionId: sessionId, flags: flags)
         }
     #endif
 
@@ -842,8 +980,13 @@ class PostHogRemoteConfig {
                 self.latestFeatureFlagsLoadFailed = featureFlags == nil
             }
             self.onFeatureFlagsLoaded.invoke(featureFlags)
-            NotificationCenter.default.post(name: PostHogSDK.didReceiveFeatureFlags, object: nil)
         }
+    }
+
+    /// Snapshots the cached flags for a failed load. Taken before listeners and callbacks run.
+    private func failedLoadResult() -> FeatureFlagsLoadResult {
+        let cached = featureFlagsLock.withLock { getCachedFeatureFlags() ?? [:] }
+        return FeatureFlagsLoadResult(featureFlags: nil, lastKnownFeatureFlags: cached)
     }
 
     private func isStaleFeatureFlagsLoad(_ generation: Int) -> Bool {
@@ -851,9 +994,8 @@ class PostHogRemoteConfig {
     }
 
     /// Ends a load that reset() discarded without writing the cache or notifying listeners. Its callback
-    /// is moved onto the queued post-reset load, so the caller gets that load's flags instead, or `nil`
-    /// when no load is queued.
-    private func releaseStaleFeatureFlagsLoad(callback: (([String: Any]?) -> Void)?) {
+    /// is moved onto the queued post-reset load, so the caller gets that load's result instead.
+    private func releaseStaleFeatureFlagsLoad(callback: ((FeatureFlagsLoadResult) -> Void)?) {
         hedgeLog("Dropping a feature flags response requested before reset()")
         let (pending, surveyWaiters) = takeNextFeatureFlagsLoad(staleCallback: callback)
         if let pending {
@@ -862,14 +1004,14 @@ class PostHogRemoteConfig {
             for waiter in surveyWaiters {
                 waiter(nil)
             }
-            callback?(nil)
+            callback?(failedLoadResult())
         }
     }
 
     /// Marks the current load finished and takes the queued one, if any. Without a queued load it
     /// takes the survey waiters instead. A `staleCallback` is appended to the queued load's callbacks.
     private func takeNextFeatureFlagsLoad(
-        staleCallback: (([String: Any]?) -> Void)? = nil
+        staleCallback: ((FeatureFlagsLoadResult) -> Void)? = nil
     ) -> (PendingFeatureFlagsRequest?, [([String: Any]?) -> Void]) {
         loadingFeatureFlagsLock.withLock {
             self.loadingFeatureFlags = false
@@ -893,7 +1035,7 @@ class PostHogRemoteConfig {
             deviceId: pending.deviceId,
             groups: pending.groups,
             generation: pending.generation,
-            callback: { flags in pending.callbacks.forEach { $0(flags) } }
+            callback: { result in pending.callbacks.forEach { $0(result) } }
         )
     }
 
@@ -983,7 +1125,12 @@ class PostHogRemoteConfig {
             setCachedFlags([:])
             setCachedErrorsWhileComputingFlags(nil)
             setCachedFeatureFlags(bootstrappedFlags)
-            setCachedFeatureFlagPayload(bootstrappedPayloads)
+            // Bootstrap payloads are already decoded; serialize them like /flags payloads so reads
+            // decode every cached payload exactly once (a bootstrapped "123" stays a String).
+            setCachedFeatureFlagPayload(bootstrappedPayloads.compactMapValues { payload in
+                (try? JSONSerialization.data(withJSONObject: payload, options: .fragmentsAllowed))
+                    .flatMap { String(data: $0, encoding: .utf8) }
+            })
             return true
         }
     }
@@ -1182,22 +1329,19 @@ class PostHogRemoteConfig {
             flags = getCachedFeatureFlagPayload()
         }
 
-        let value = flags?[key]
+        return Self.decodePayload(flags?[key], key: key)
+    }
 
-        guard let stringValue = value as? String else {
-            return value
-        }
-
+    /// Decodes a cached payload, which is stored as serialized JSON (mimicking posthog-js's `JSON.parse`).
+    /// Malformed, empty, or whitespace-only input returns `nil`, never the raw string.
+    private static func decodePayload(_ value: Any?, key: String) -> Any? {
+        guard let serialized = value as? String else { return value }
         do {
-            // The payload value is stored as a string and is not pre-parsed...
-            // We need to mimic the JSON.parse of JS which is what posthog-js uses
-            return try JSONSerialization.jsonObject(with: stringValue.data(using: .utf8)!, options: .fragmentsAllowed)
+            return try JSONSerialization.jsonObject(with: Data(serialized.utf8), options: .fragmentsAllowed)
         } catch {
-            hedgeLog("Error parsing the object \(String(describing: value)): \(error)")
+            hedgeLog("Ignoring malformed payload for feature flag \(key): \(error)")
+            return nil
         }
-
-        // fallback to original value if not possible to serialize
-        return value
     }
 
     func getFeatureFlagResult(_ key: String) -> PostHogFeatureFlagResult? {
@@ -1231,23 +1375,13 @@ class PostHogRemoteConfig {
     }
 
     private func makeFeatureFlagResult(key: String, flagValue: Any?, payloadValue: Any?) -> PostHogFeatureFlagResult {
-        let payload: Any?
-        if let stringValue = payloadValue as? String {
-            do {
-                payload = try JSONSerialization.jsonObject(with: stringValue.data(using: .utf8)!, options: .fragmentsAllowed)
-            } catch {
-                hedgeLog("Error parsing the object \(String(describing: payloadValue)): \(error)")
-                payload = payloadValue
-            }
-        } else {
-            payload = payloadValue
-        }
+        let payload = Self.decodePayload(payloadValue, key: key)
 
         let isEnabled: Bool
         let variant: String?
 
         if let stringValue = flagValue as? String {
-            isEnabled = true
+            isEnabled = !stringValue.isEmpty
             variant = stringValue
         } else if let boolValue = flagValue as? Bool {
             isEnabled = boolValue
@@ -1390,6 +1524,12 @@ class PostHogRemoteConfig {
             sessionReplayFlagActive = false
             sessionReplayLinkedFlagConfigured = false
             recordingSampleRate = nil
+            #if os(iOS)
+                // Trigger groups are project config, not per-user state: keep them across reset()
+                // (Android does too) so a trigger event captured before the next /flags response is
+                // not lost. Only the evaluator's per-session activation state resets.
+                triggerGroupsEvaluator.reset()
+            #endif
         }
 
         errorTrackingLock.withLock {
@@ -1421,14 +1561,32 @@ class PostHogRemoteConfig {
             sessionReplayLock.withLock { sessionReplayFlagActive }
         }
 
-        /// Whether recording is gated on a linked feature flag (vs a plain boolean). The flag's value
-        /// is only fresh after `/flags`, which lands just after `/config`, so callers may want to defer
-        /// flag-dependent decisions to the flags reload rather than evaluate against the cached flag.
+        /// Whether recording is gated on a feature flag (vs a plain boolean): the v1 linked flag, or under v2 a
+        /// trigger group with a flag condition. The flag's value is only fresh after `/flags`, which lands just
+        /// after `/config`, so callers may want to defer flag-dependent decisions to the flags reload rather
+        /// than evaluate against the cached flag.
         func isRecordingGatedOnLinkedFlag() -> Bool {
             let sessionRecording = remoteConfigLock.withLock {
                 getCachedRemoteConfig()?["sessionRecording"] as? [String: Any]
             }
-            return sessionRecording.map(Self.hasLinkedFlag) ?? false
+            guard let sessionRecording else { return false }
+            // v2 ignores the v1 `linkedFlag`; the groups' flag conditions take its place. Under React Native
+            // the JS layer evaluates the groups, so native has nothing to wait for.
+            if let triggerGroups = parseTriggerGroupsConfig(sessionRecording) {
+                return postHogSdkName != "posthog-react-native"
+                    && triggerGroups.groups.contains { $0.conditions.hasFlagLeg }
+            }
+            return Self.hasLinkedFlag(sessionRecording)
+        }
+
+        /// Whether the cached remote config turns replay off: `sessionRecording` is `false` or the mobile
+        /// recordings quota is reached. Reads the cached config, not the derived flag state that `reset()` clears.
+        /// Missing config or a failed first fetch is not off.
+        func isSessionRecordingRemotelyDisabled() -> Bool {
+            remoteConfigLock.withLock {
+                guard remoteConfigDidFetch, let cached = getCachedRemoteConfig() else { return false }
+                return cached["sessionRecording"] as? Bool == false || Self.isMobileRecordingsQuotaLimited(cached)
+            }
         }
 
         /// Reads `configured` and `activated` under one lock acquisition so both describe the same config generation.
@@ -1464,9 +1622,9 @@ private struct PendingFeatureFlagsRequest {
     let groups: [String: String]
     /// The reset generation read with this identity, so a reset() before the load starts drops it.
     let generation: Int
-    let callbacks: [([String: Any]?) -> Void]
+    let callbacks: [(FeatureFlagsLoadResult) -> Void]
 
-    func appending(_ callback: @escaping ([String: Any]?) -> Void) -> PendingFeatureFlagsRequest {
+    func appending(_ callback: @escaping (FeatureFlagsLoadResult) -> Void) -> PendingFeatureFlagsRequest {
         PendingFeatureFlagsRequest(
             distinctId: distinctId,
             anonymousId: anonymousId,
@@ -1476,6 +1634,15 @@ private struct PendingFeatureFlagsRequest {
             callbacks: callbacks + [callback]
         )
     }
+}
+
+/// The outcome of one feature flags load, captured once when it completes so every coalesced
+/// callback sees the same values even if the cache changes while they run (for example a `reset()`).
+struct FeatureFlagsLoadResult {
+    /// The loaded flags, or `nil` if the load failed.
+    let featureFlags: [String: Any]?
+    /// The loaded flags, or the cached flags when the load failed.
+    let lastKnownFeatureFlags: [String: Any]
 }
 
 #if TESTING
@@ -1494,6 +1661,14 @@ private struct PendingFeatureFlagsRequest {
         func setRecordingSampleRateForTesting(_ sampleRate: Double?) {
             sessionReplayLock.withLock {
                 recordingSampleRate = sampleRate
+            }
+        }
+
+        /// Force-set the in-memory v1 minimum duration, so tests can sequence `applyRemoteConfig`
+        /// deliveries that lower it while a window is held without a live /config.
+        func setRecordingMinimumDurationForTesting(_ minimumDuration: TimeInterval?) {
+            sessionReplayLock.withLock {
+                recordingMinimumDuration = minimumDuration
             }
         }
 

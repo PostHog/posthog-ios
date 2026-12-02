@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
     @_spi(PostHogInternal) @testable import PostHog
     import Testing
@@ -25,18 +25,23 @@
         ///     its cached value to `cachedLinkedFlagValue`.
         ///   - cachedLinkedFlagValue: the cached value seeded for `linkedFlag` (drives the cold-start flag).
         ///   - preloadFeatureFlags: the `config.preloadFeatureFlags` value (gates the linkedFlag deferral).
+        ///   - triggerGroups: if set, seed a v2 config with these groups next to the v1 fields, the way the server sends it.
+        ///   - sessionReplay: the `config.sessionReplay` value (false leaves the integration uninstalled until a manual start).
         private func getSut(
             flagActive: Bool,
             minimumDurationMilliseconds: Int? = nil,
             sampleRate: Double? = nil,
             linkedFlag: String? = nil,
             cachedLinkedFlagValue: Bool = true,
-            preloadFeatureFlags: Bool = false
+            preloadFeatureFlags: Bool = false,
+            triggerGroups: [[String: Any]]? = nil,
+            sessionReplay: Bool = true,
+            cachedSessionRecording: Any? = nil
         ) -> PostHogSDK {
             // Unique token per SUT so the disk-backed replay queue is isolated and this suite never
             // pollutes (or inherits) snapshots from the shared "test_project_token" used elsewhere.
             let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
-            config.sessionReplay = true
+            config.sessionReplay = sessionReplay
             config.disableReachabilityForTesting = true
             config.disableQueueTimerForTesting = true
             config.preloadFeatureFlags = preloadFeatureFlags
@@ -62,7 +67,11 @@
             if let sampleRate {
                 sessionRecording["sampleRate"] = sampleRate
             }
-            storage.setDictionary(forKey: .remoteConfig, contents: ["sessionRecording": sessionRecording])
+            if let triggerGroups {
+                sessionRecording["version"] = 2
+                sessionRecording["triggerGroups"] = triggerGroups
+            }
+            storage.setDictionary(forKey: .remoteConfig, contents: ["sessionRecording": cachedSessionRecording ?? sessionRecording])
 
             // Reset the static install flag a prior replay suite may have left set, so this SUT installs
             // a fresh integration rather than no-opping onto a stale one.
@@ -77,7 +86,8 @@
             sampleRate: Double? = nil,
             linkedFlag: String? = nil,
             cachedLinkedFlagValue: Bool = true,
-            preloadFeatureFlags: Bool = false
+            preloadFeatureFlags: Bool = false,
+            triggerGroups: [[String: Any]]? = nil
         ) throws -> (sut: PostHogSDK, integration: PostHogReplayIntegration, replayQueue: PostHogReplayQueue) {
             let sut = getSut(
                 flagActive: flagActive,
@@ -85,7 +95,8 @@
                 sampleRate: sampleRate,
                 linkedFlag: linkedFlag,
                 cachedLinkedFlagValue: cachedLinkedFlagValue,
-                preloadFeatureFlags: preloadFeatureFlags
+                preloadFeatureFlags: preloadFeatureFlags,
+                triggerGroups: triggerGroups
             )
             return (sut, try #require(sut.getReplayIntegration()), try #require(sut.replayQueue))
         }
@@ -191,6 +202,64 @@
             #expect(integration.isBuffering == false)
             // Flag is still on — this is a trigger-gated drop, not a flag-off drop.
             #expect(sut.remoteConfig?.isSessionReplayFlagActive() == true)
+        }
+
+        // MARK: - explicit stop while awaiting the first remote config
+
+        @Test("an explicit stop before the first remote config drops the buffered window (React Native v2 trigger groups)")
+        func explicitStopBeforeFirstConfigDropsBufferReactNative() async throws {
+            // JS stops native recording (the stop latch is set, blocking any automatic restart) while
+            // the first /config is still pending. That config must drop the pre-stop opening window,
+            // not migrate it — recording was asked to stop and nothing would gate the upload.
+            let original = postHogSdkName
+            postHogSdkName = "posthog-react-native"
+            defer { postHogSdkName = original }
+
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true,
+                triggerGroups: [["id": "rn", "sampleRate": 1, "conditions": ["matchType": "any"]]]
+            )
+            defer { sut.close() }
+
+            // Without a session id the sampling gate already drops the buffer, which would mask the bug.
+            sut.sessionManager.setSessionId(UUID().uuidString)
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
+
+            sut.stopSessionRecording()
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            await waitUntil { replayQueue.bufferDepth == 0 }
+
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 0)
+            #expect(integration.isBuffering == false)
+            // The stop latch blocks the automatic restart the config would otherwise trigger.
+            #expect(integration.isActive() == false)
+        }
+
+        @Test("an explicit stop before the first remote config drops the buffered window (native v1 config)")
+        func explicitStopBeforeFirstConfigDropsBufferNative() async throws {
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            // Without a session id the sampling gate already drops the buffer, which would mask the bug.
+            sut.sessionManager.setSessionId(UUID().uuidString)
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+            #expect(replayQueue.bufferDepth == 2)
+
+            sut.stopSessionRecording()
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            await waitUntil { replayQueue.bufferDepth == 0 }
+
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 0)
         }
 
         @Test("minimum-duration elapsed does not migrate while awaiting the first remote config")
@@ -394,6 +463,123 @@
             #expect(replayQueue.depth == 2)
         }
 
+        // MARK: - v2 flag groups defer like the linkedFlag (the server still sends the v1 linkedFlag next to them)
+
+        private static let flagGroup: [String: Any] = [
+            "id": "flag-group",
+            "sampleRate": 1,
+            "conditions": ["matchType": "all", "flag": "replay_linked_flag"],
+        ]
+
+        @Test("a v2 flag group defers the first-config resolve to /flags and drops when the flag is now off")
+        func flagGroupDefersToFlagsAndDropsWhenOff() async throws {
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: true,
+                preloadFeatureFlags: true, triggerGroups: [Self.flagGroup]
+            )
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+            #expect(replayQueue.bufferDepth == 2)
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.depth == 0)
+            #expect(replayQueue.bufferDepth == 2)
+
+            // /flags lands without the flag → the group no longer allows this session → buffer dropped.
+            sut.reloadFeatureFlags()
+            await waitUntil { replayQueue.bufferDepth == 0 }
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 0)
+            #expect(integration.isBuffering == false)
+        }
+
+        @Test("a v2 flag group defers the first-config resolve to /flags and migrates when the flag is still on")
+        func flagGroupDefersToFlagsAndMigratesWhenOn() async throws {
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: true,
+                preloadFeatureFlags: true, triggerGroups: [Self.flagGroup]
+            )
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.depth == 0)
+            #expect(replayQueue.bufferDepth == 2)
+
+            // /flags confirms the flag → the group allows this session → the held window is kept.
+            server.featureFlags = ["replay_linked_flag": true]
+            sut.reloadFeatureFlags()
+            await waitUntil { replayQueue.bufferDepth == 0 && replayQueue.depth == 2 }
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 2)
+            #expect(integration.isBuffering == false)
+        }
+
+        @Test("a v2 flag group resolves at first /config when preloadFeatureFlags is off")
+        func flagGroupResolvesAtConfigWhenPreloadDisabled() async throws {
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: true,
+                preloadFeatureFlags: false, triggerGroups: [Self.flagGroup]
+            )
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { replayQueue.bufferDepth == 0 }
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.depth == 2)
+        }
+
+        @Test("v2 groups without a flag condition resolve at first /config even with a v1 linkedFlag present")
+        func flaglessGroupsDoNotDefer() async throws {
+            let unconditional: [String: Any] = ["id": "all", "sampleRate": 1, "conditions": ["matchType": "all"]]
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: true,
+                preloadFeatureFlags: true, triggerGroups: [unconditional]
+            )
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { replayQueue.bufferDepth == 0 }
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.depth == 2)
+        }
+
+        @Test("under React Native a v2 flag group resolves at first /config: JS evaluates the flags")
+        func flagGroupDoesNotDeferUnderReactNative() async throws {
+            let original = postHogSdkName
+            postHogSdkName = "posthog-react-native"
+            defer { postHogSdkName = original }
+
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: true,
+                preloadFeatureFlags: true, triggerGroups: [Self.flagGroup]
+            )
+            defer { sut.close() }
+            // Without a session id the sampling gate drops the buffer, which would hide a wrong deferral.
+            sut.sessionManager.setSessionId(UUID().uuidString)
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            // Native never evaluates the groups under React Native, so there's no /flags to wait for.
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { replayQueue.bufferDepth == 0 }
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.depth == 2)
+        }
+
         // MARK: - Mid-session re-evaluation (spec Req 4)
 
         @Test("subsequent remote config that turns the flag off stops the capturer mid-session")
@@ -410,6 +596,178 @@
 
             sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
             integration.applyRemoteConfig(remoteConfig: nil)
+
+            #expect(integration.isActive() == false)
+        }
+
+        // MARK: - Lowered minimum duration releases the held window
+
+        private static let holdGroups: [[String: Any]] = [
+            ["id": "hold", "sampleRate": 1, "minDurationMs": 60000, "conditions": ["matchType": "any"]],
+            [
+                "id": "purchase", "sampleRate": 1, "minDurationMs": 0,
+                "conditions": ["matchType": "any", "events": [["name": "purchase"]]],
+            ],
+        ]
+
+        /// Resolves the first config and holds two opening snapshots under the 60s group minimum.
+        private func holdingSut() async throws -> (sut: PostHogSDK, integration: PostHogReplayIntegration, replayQueue: PostHogReplayQueue) {
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true, triggerGroups: Self.holdGroups)
+            // As in a running app: /config has been fetched, so a restart doesn't re-arm the first-config hold.
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.startSessionRecording(resumeCurrent: true)
+            #expect(integration.isActive())
+
+            replayQueue.add(snapshotEvent("opening_meta"))
+            replayQueue.add(snapshotEvent("opening_full"))
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
+            return (sut, integration, replayQueue)
+        }
+
+        @Test("under trigger groups the group minimum applies, not the v1 minimum")
+        func groupMinimumReplacesV1Minimum() async throws {
+            let (sut, integration, replayQueue) = try makeSut(
+                flagActive: true,
+                minimumDurationMilliseconds: 300,
+                triggerGroups: [["id": "hold", "sampleRate": 1, "minDurationMs": 600_000, "conditions": ["matchType": "any"]]]
+            )
+            defer { sut.close() }
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.startSessionRecording(resumeCurrent: true)
+            #expect(integration.isActive())
+
+            replayQueue.add(snapshotEvent("1"))
+            try await Task.sleep(nanoseconds: 500_000_000)
+            replayQueue.add(snapshotEvent("2"))
+
+            // The window already spans the v1 300 ms, so only the group minimum holds it.
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("an event activating a group with no minimum releases the held opening window")
+        func eventLoweringMinimumReleasesHeldWindow() async throws {
+            let (sut, integration, replayQueue) = try await holdingSut()
+            defer { sut.close() }
+
+            sut.capture("purchase")
+            await waitUntil { integration.isBuffering == false }
+            replayQueue.add(snapshotEvent("later_incremental"))
+
+            await waitUntil { replayQueue.bufferDepth == 0 && replayQueue.depth == 3 }
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 3)
+        }
+
+        /// Unlike Android, a restart on iOS clears the pre-stop buffer (`claimRecording`), so nothing
+        /// from before the stop may be left stranded once the resumed recording stops holding.
+        @Test("an event that lowers the minimum and resumes a stopped recorder strands nothing")
+        func eventLoweringMinimumAfterStopStrandsNothing() async throws {
+            let (sut, integration, replayQueue) = try await holdingSut()
+            defer { sut.close() }
+
+            // An explicit stop holds against automatic restarts, so pause through the config instead.
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(!integration.isActive())
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(true)
+
+            sut.capture("purchase")
+            await waitUntil { integration.isActive() }
+            #expect(integration.isActive())
+            replayQueue.add(snapshotEvent("later_incremental"))
+
+            await waitUntil { replayQueue.bufferDepth == 0 }
+            #expect(replayQueue.bufferDepth == 0)
+        }
+
+        @Test("a flags reload activating a flag group with no minimum releases the held window")
+        func flagsReloadLoweringMinimumReleasesHeldWindow() async throws {
+            let groups: [[String: Any]] = [
+                ["id": "hold", "sampleRate": 1, "minDurationMs": 60000, "conditions": ["matchType": "any"]],
+                [
+                    "id": "late-flag", "sampleRate": 1, "minDurationMs": 0,
+                    "conditions": ["matchType": "all", "flag": "replay_late_flag"],
+                ],
+            ]
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true, triggerGroups: groups)
+            defer { sut.close() }
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.startSessionRecording(resumeCurrent: true)
+            #expect(integration.isActive())
+
+            replayQueue.add(snapshotEvent("opening_meta"))
+            replayQueue.add(snapshotEvent("opening_full"))
+            #expect(replayQueue.bufferDepth == 2)
+
+            server.featureFlags = ["replay_late_flag": true]
+            sut.reloadFeatureFlags()
+            await waitUntil { integration.isBuffering == false }
+            replayQueue.add(snapshotEvent("later_incremental"))
+
+            await waitUntil { replayQueue.bufferDepth == 0 && replayQueue.depth == 3 }
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 3)
+        }
+
+        @Test("a config reload lowering the minimum for a permitted session releases the held window")
+        func reloadLoweringMinimumReleasesHeldWindow() async throws {
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true, minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            replayQueue.add(snapshotEvent("opening_meta"))
+            replayQueue.add(snapshotEvent("opening_full"))
+            #expect(replayQueue.bufferDepth == 2)
+
+            sut.remoteConfig?.setRecordingMinimumDurationForTesting(0)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            replayQueue.add(snapshotEvent("later_incremental"))
+
+            await waitUntil { replayQueue.bufferDepth == 0 && replayQueue.depth == 3 }
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 3)
+        }
+
+        @Test("a config reload lowering the minimum and sampling the session out persists nothing")
+        func reloadLoweringMinimumAndSamplingOutPersistsNothing() async throws {
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true, minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            replayQueue.add(snapshotEvent("opening_meta"))
+            replayQueue.add(snapshotEvent("opening_full"))
+
+            sut.remoteConfig?.setRecordingMinimumDurationForTesting(0)
+            sut.remoteConfig?.setRecordingSampleRateForTesting(0)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            try await Task.sleep(nanoseconds: 50_000_000)
+
+            #expect(!integration.isActive())
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("a session change does not restart a capturer the flag turned off")
+        func sessionChangeAfterFlagOffKeepsCapturerStopped() async throws {
+            // Session changes are watched for the whole install, so a stop caused by the flag
+            // turning off must not be undone by the next session's sampling re-evaluation.
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isActive() == false)
+
+            sut.sessionManager.setSessionId(UUID().uuidString)
 
             #expect(integration.isActive() == false)
         }
@@ -515,9 +873,9 @@
             props = integration.debugProperties()
             #expect(props["$recording_status"] as? String == "disabled")
             #expect(props["$sdk_debug_replay_flush_hold_reason"] == nil)
-            // Config-derived keys survive stop — they come from the platform config module, not
-            // integration active state.
-            #expect(props["$sdk_debug_replay_capture_mode"] != nil)
+            // An explicit stop is replay off: only the status survives.
+            #expect(props["$sdk_debug_replay_capture_mode"] == nil)
+            #expect(Set(props.keys) == ["$recording_status"])
         }
 
         @Test("uninstalling the replay integration reports disabled and clears the hold reason")
@@ -537,9 +895,9 @@
             props = integration.debugProperties()
             #expect(props["$recording_status"] as? String == "disabled")
             #expect(props["$sdk_debug_replay_flush_hold_reason"] == nil)
-            // Config-derived keys survive uninstall (falling back to defaults once `postHog` is nilled),
-            // not just stop().
-            #expect(props["$sdk_debug_replay_capture_mode"] != nil)
+            // An uninstalled integration is replay off: only the status survives.
+            #expect(props["$sdk_debug_replay_capture_mode"] == nil)
+            #expect(Set(props.keys) == ["$recording_status"])
         }
 
         @Test("a cleared session reports disabled, matching isSessionReplayActive()")
@@ -608,6 +966,8 @@
             sut.stopSessionRecording()
             await waitUntil { status() == "disabled" }
             #expect(status() == "disabled")
+            let stopped = try #require(lock.withLock { latest })
+            #expect(Set(stopped.keys.filter { $0 == "$recording_status" || $0.hasPrefix("$sdk_debug_") }) == ["$recording_status"])
 
             withExtendedLifetime(token) {}
         }
@@ -636,6 +996,39 @@
             sut.startSessionRecording()
             await waitUntil { lock.withLock { latest?["$recording_status"] as? String } == "buffering" }
             #expect(lock.withLock { latest?["$recording_status"] as? String } == "buffering")
+
+            withExtendedLifetime(token) {}
+        }
+
+        @Test("crash context re-snapshots when an event activates a group that lowers the minimum while recording")
+        func crashContextAfterActivationWhileRecording() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true, triggerGroups: [
+                ["id": "always", "sampleRate": 1, "minDurationMs": 600_000, "conditions": ["matchType": "any"]],
+                ["id": "purchase", "sampleRate": 1, "minDurationMs": 0,
+                 "conditions": ["matchType": "any", "events": [["name": "purchase"]]]],
+            ])
+            defer { sut.close() }
+
+            let lock = NSLock()
+            var latest: [String: Any]?
+            let token = sut.onEventContextChanged.subscribe { context in
+                lock.withLock { latest = context["event_properties"] as? [String: Any] }
+            }
+            func status() -> String? {
+                lock.withLock { latest?["$recording_status"] as? String }
+            }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isActive())
+            #expect(integration.debugProperties()["$recording_status"] as? String != "active")
+            await waitUntil { status() != nil }
+            #expect(status() != "active")
+
+            sut.capture("purchase")
+
+            #expect(integration.debugProperties()["$recording_status"] as? String == "active")
+            await waitUntil(timeout: 1) { status() == "active" }
+            #expect(status() == "active")
 
             withExtendedLifetime(token) {}
         }
@@ -699,7 +1092,7 @@
             #expect(props["$sdk_debug_replay_internal_buffer_length"] as? Int == 1)
             #expect(props["$sdk_debug_replay_event_trigger_status"] as? String != nil)
             #expect(props["$sdk_debug_replay_linked_flag_trigger_status"] as? String != nil)
-            #expect(props["$sdk_debug_pending_queue_size"] != nil)
+            #expect(props["$sdk_debug_pending_queue_size"] == nil)
 
             #expect(props["$sdk_debug_replay_flush_hold_reason"] == nil)
             #expect(props["$sdk_debug_replay_capture_mode"] == nil)
@@ -760,7 +1153,623 @@
 
             #expect(samples.count == iterations)
             #expect(samples.allSatisfy { $0.status == "active" || $0.status == "buffering" || $0.status == "disabled" })
-            #expect(samples.allSatisfy { ($0.bufferLength ?? -1) >= 0 })
+            // The status and buffer length come from one gated read: replay off reports the status alone.
+            #expect(samples.allSatisfy { $0.status == "disabled" || ($0.bufferLength ?? -1) >= 0 })
+        }
+
+        // MARK: - Replay off gating
+
+        private func replayKeys(_ properties: [String: Any]) -> Set<String> {
+            Set(properties.keys.filter { $0 == "$recording_status" || $0.hasPrefix("$sdk_debug_") })
+        }
+
+        private func expectOnlyRecordingStatus(_ properties: [String: Any], sourceLocation: SourceLocation = #_sourceLocation) {
+            #expect(properties["$recording_status"] as? String == "disabled", sourceLocation: sourceLocation)
+            #expect(replayKeys(properties) == ["$recording_status"], sourceLocation: sourceLocation)
+        }
+
+        private func expectFullDebugKeys(_ properties: [String: Any], sourceLocation: SourceLocation = #_sourceLocation) {
+            #expect(properties["$recording_status"] != nil, sourceLocation: sourceLocation)
+            #expect(properties["$sdk_debug_replay_capture_mode"] != nil, sourceLocation: sourceLocation)
+            #expect(properties["$sdk_debug_replay_linked_flag_trigger_status"] != nil, sourceLocation: sourceLocation)
+            #expect(properties["$sdk_debug_replay_event_trigger_status"] != nil, sourceLocation: sourceLocation)
+            #expect(properties["$sdk_debug_replay_internal_buffer_length"] != nil, sourceLocation: sourceLocation)
+        }
+
+        private func fetchRemoteConfig(_ sut: PostHogSDK) async throws {
+            let remoteConfig = try #require(sut.remoteConfig)
+            await withCheckedContinuation { continuation in
+                remoteConfig.reloadRemoteConfig { _ in continuation.resume() }
+            }
+        }
+
+        private func captureProperties(_ sut: PostHogSDK, _ capture: () -> Void) -> [String: Any] {
+            let lock = NSLock()
+            var captured: [String: Any] = [:]
+            sut.config.setBeforeSend { event in
+                lock.withLock { captured = event.properties }
+                return event
+            }
+            capture()
+            return lock.withLock { captured }
+        }
+
+        @Test("an explicit stop reports only the recording status, and starting again restores every key")
+        func explicitStopSendsOnlyStatusThenStartRestoresKeys() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { integration.isBuffering == false }
+            expectFullDebugKeys(integration.debugProperties())
+
+            sut.stopSessionRecording()
+            expectOnlyRecordingStatus(integration.debugProperties())
+
+            sut.startSessionRecording()
+            await waitUntil { integration.isActive() }
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("an explicit stop of a manually started recording reports only the recording status")
+        func explicitStopAfterManualStartSendsOnlyStatus() throws {
+            let sut = getSut(flagActive: true, sessionReplay: false)
+            defer { sut.close() }
+
+            sut.startSessionRecording()
+            let integration = try #require(sut.getReplayIntegration())
+            expectFullDebugKeys(integration.debugProperties())
+
+            sut.stopSessionRecording()
+            expectOnlyRecordingStatus(integration.debugProperties())
+
+            sut.startSessionRecording()
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("an internal stop from re-sampling keeps every key")
+        func internalSamplingStopKeepsKeys() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { integration.isBuffering == false }
+            #expect(integration.isActive() == true)
+
+            sut.remoteConfig?.setRecordingSampleRateForTesting(0)
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            #expect(integration.isActive() == false)
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "disabled")
+            expectFullDebugKeys(props)
+        }
+
+        @Test("an internal stop from a session rotation keeps every key")
+        func internalSessionRotationStopKeepsKeys() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { integration.isBuffering == false }
+            #expect(integration.isActive() == true)
+
+            sut.remoteConfig?.setRecordingSampleRateForTesting(0)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            await waitUntil { !integration.isActive() }
+
+            #expect(integration.isActive() == false)
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "disabled")
+            expectFullDebugKeys(props)
+        }
+
+        @Test("a /config with sessionRecording false reports only the recording status, and true restores every key")
+        func remoteSessionRecordingFalseSendsOnlyStatus() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            server.returnReplay = false
+            try await fetchRemoteConfig(sut)
+            expectOnlyRecordingStatus(integration.debugProperties())
+
+            server.returnReplay = true
+            try await fetchRemoteConfig(sut)
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("the mobile recordings quota limit reports only the recording status, other quota limits do not, lifting restores", arguments: [
+            (["mobile_recordings"], true),
+            (["feature_flags"], false),
+        ] as [([String], Bool)])
+        func quotaLimitedSendsOnlyStatus(quotaLimited: [String], expectedOff: Bool) async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            server.returnReplay = true
+            server.remoteConfigQuotaLimited = quotaLimited
+            try await fetchRemoteConfig(sut)
+
+            if expectedOff {
+                expectOnlyRecordingStatus(integration.debugProperties())
+            } else {
+                expectFullDebugKeys(integration.debugProperties())
+            }
+
+            server.remoteConfigQuotaLimited = nil
+            try await fetchRemoteConfig(sut)
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("a sampled-out session keeps every key even after a /config has been fetched")
+        func sampledOutKeepsTriggerKeys() throws {
+            let (sut, integration, _) = try makeSut(flagActive: true, sampleRate: 0)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "disabled")
+            #expect(integration.isActive() == false)
+            expectFullDebugKeys(props)
+        }
+
+        @Test("a pending linked flag keeps every key")
+        func linkedFlagPendingKeepsKeys() throws {
+            let (sut, integration, _) = try makeSut(
+                flagActive: false, linkedFlag: "replay_linked_flag", cachedLinkedFlagValue: false
+            )
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "disabled")
+            #expect(props["$sdk_debug_replay_linked_flag_trigger_status"] as? String == "trigger_pending")
+            #expect(props["$sdk_debug_replay_pending_trigger_conditions"] as? [String] == ["linked_flag"])
+            expectFullDebugKeys(props)
+        }
+
+        @Test("a pending event trigger keeps every key")
+        func eventTriggerPendingKeepsKeys() throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: ["sessionRecording": ["eventTriggers": ["purchase_completed"]]])
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "disabled")
+            #expect(props["$sdk_debug_replay_event_trigger_status"] as? String == "trigger_pending")
+            #expect(props["$sdk_debug_replay_pending_trigger_conditions"] as? [String] == ["event_trigger"])
+            expectFullDebugKeys(props)
+        }
+
+        @Test("awaiting the first remote config keeps every key")
+        func awaitingFirstRemoteConfigKeepsKeys() throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            let props = integration.debugProperties()
+            #expect(props["$recording_status"] as? String == "buffering")
+            expectFullDebugKeys(props)
+        }
+
+        @Test("a failed first fetch with no cached config keeps every key")
+        func failedFirstFetchWithNoCacheKeepsKeys() throws {
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            config.disableRemoteConfigForTesting = true
+            PostHogStorage(config).reset()
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+
+            let integration = try #require(sut.getReplayIntegration())
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("reset() on a replay-on project does not report replay as remotely off")
+        func resetDoesNotReportRemoteOff() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            server.returnReplay = true
+            try await fetchRemoteConfig(sut)
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            sut.reset()
+
+            expectFullDebugKeys(integration.debugProperties())
+        }
+
+        @Test("the crash-context snapshot is gated while replay is off and restored when it is back on", arguments: [false, true])
+        func crashContextSnapshotIsGatedWhileOff(sampledOut: Bool) async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true, sampleRate: sampledOut ? 0 : nil)
+            defer { sut.close() }
+
+            let lock = NSLock()
+            var latest: [String: Any]?
+            let token = sut.onEventContextChanged.subscribe { context in
+                lock.withLock { latest = context["event_properties"] as? [String: Any] }
+            }
+            func snapshotKeys() -> Set<String>? {
+                lock.withLock { latest }.map { replayKeys($0) }
+            }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.register(["probe": 1])
+            await waitUntil { snapshotKeys()?.contains("$sdk_debug_session_start") == true }
+            let full = try #require(lock.withLock { latest })
+            #expect(full["$sdk_debug_session_start"] != nil)
+            #expect(full["$sdk_debug_replay_capture_mode"] != nil)
+            #expect(full["$recording_status"] as? String == (sampledOut ? "disabled" : "active"))
+
+            sut.stopSessionRecording()
+            await waitUntil { snapshotKeys() == ["$recording_status"] }
+            let stopped = try #require(lock.withLock { latest })
+            #expect(stopped["$recording_status"] as? String == "disabled")
+            #expect(replayKeys(stopped) == ["$recording_status"])
+
+            sut.startSessionRecording()
+            await waitUntil { snapshotKeys()?.contains("$sdk_debug_session_start") == true }
+            let restarted = try #require(lock.withLock { latest })
+            #expect(restarted["$sdk_debug_session_start"] != nil)
+            #expect(restarted["$sdk_debug_replay_capture_mode"] != nil)
+
+            withExtendedLifetime(token) {}
+        }
+
+        @Test("sessionReplayDebugProperties() returns only the recording status while replay is off, the full map when on")
+        func spiDebugPropertiesAreGatedWhileOff() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            await waitUntil { integration.isBuffering == false }
+            let on = sut.sessionReplayDebugProperties()
+            #expect(on["$recording_status"] as? String == "active")
+            #expect(on["$sdk_debug_replay_capture_mode"] != nil)
+            #expect(on["$sdk_debug_replay_internal_buffer_length"] != nil)
+
+            sut.stopSessionRecording()
+            #expect(NSDictionary(dictionary: sut.sessionReplayDebugProperties()) == ["$recording_status": "disabled"])
+
+            sut.startSessionRecording()
+            #expect(sut.sessionReplayDebugProperties()["$sdk_debug_replay_capture_mode"] != nil)
+
+            server.returnReplay = false
+            try await fetchRemoteConfig(sut)
+            #expect(NSDictionary(dictionary: sut.sessionReplayDebugProperties()) == ["$recording_status": "disabled"])
+        }
+
+        @Test("a remote off keeps the replay keys while the recorder is still running, and drops them once it stops")
+        func remoteOffKeepsKeysUntilRecorderStops() throws {
+            let sut = getSut(flagActive: true, cachedSessionRecording: false)
+            defer { sut.close() }
+            let integration = try #require(sut.getReplayIntegration())
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(true)
+            #expect(integration.isActive() == true)
+
+            #expect(sut.isSessionReplayActive() == true)
+            let running = captureProperties(sut) { sut.screen("in the gap") }
+            #expect(running["$recording_status"] as? String != "disabled")
+            #expect(running["$sdk_debug_replay_capture_mode"] != nil)
+
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+            integration.applyRemoteConfig(remoteConfig: ["sessionRecording": false])
+            #expect(integration.isActive() == false)
+
+            #expect(sut.isSessionReplayActive() == false)
+            let stopped = captureProperties(sut) { sut.screen("after stop") }
+            #expect(stopped["$recording_status"] as? String == "disabled")
+            #expect(stopped["$sdk_debug_replay_capture_mode"] == nil)
+        }
+
+        @Test("an event captured while replay is remotely off does not consume the optional bundle window")
+        func remoteOffEventDoesNotConsumeBundleWindow() async throws {
+            let (sut, integration, _) = try makeSut(flagActive: true)
+            defer { sut.close() }
+
+            server.returnReplay = false
+            try await fetchRemoteConfig(sut)
+            let whileOff = captureProperties(sut) { sut.screen("while off") }
+            #expect(whileOff["$recording_status"] as? String == "disabled")
+            #expect(replayKeys(whileOff) == ["$recording_status"])
+
+            server.returnReplay = true
+            try await fetchRemoteConfig(sut)
+            await waitUntil { integration.isActive() }
+
+            let props = captureProperties(sut) { sut.screen("after on") }
+            expectFullDebugKeys(props)
+            #expect(props["$sdk_debug_session_start"] != nil)
+        }
+
+        // MARK: - Minimum duration override (hybrid hosts)
+
+        /// A running recorder past the first `/config`, holding on the remote config minimum.
+        private func overrideSut(minimumDurationMilliseconds: Int) throws -> (sut: PostHogSDK, integration: PostHogReplayIntegration, replayQueue: PostHogReplayQueue) {
+            let (sut, integration, replayQueue) = try makeSut(flagActive: true, minimumDurationMilliseconds: minimumDurationMilliseconds)
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isActive())
+            return (sut, integration, replayQueue)
+        }
+
+        @Test("a minimum duration override above the remote config minimum keeps holding")
+        func minimumDurationOverrideAboveRemoteKeepsHolding() async throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 300)
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(600_000)
+            replayQueue.add(snapshotEvent("1"))
+            try await Task.sleep(nanoseconds: 500_000_000)
+            replayQueue.add(snapshotEvent("2"))
+
+            // The window already spans the remote 300 ms, so only the override holds it.
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("lowering the minimum duration override releases the held window")
+        func loweringMinimumDurationOverrideReleasesHeldWindow() throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+            #expect(replayQueue.bufferDepth == 2)
+
+            sut.setSessionReplayMinimumDuration(0)
+
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 2)
+        }
+
+        @Test("a minimum duration override of 0 holds nothing, across a session change")
+        func zeroMinimumDurationOverrideHoldsNothing() async throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(0)
+            replayQueue.add(snapshotEvent("1"))
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 1)
+
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            #expect(integration.isBuffering == false)
+        }
+
+        @Test("a minimum duration override set while close() runs does not survive into the next setup")
+        func minimumDurationOverrideRacingCloseIsDropped() throws {
+            let (sut, _, _) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+            let config = sut.config
+
+            sut.onMinimumDurationCheckedForTesting = { sut.close() }
+            sut.setSessionReplayMinimumDuration(5_000)
+            sut.onMinimumDurationCheckedForTesting = nil
+            #expect(sut.sessionReplayMinimumDurationOverride == nil)
+
+            PostHogReplayIntegration.clearInstalls()
+            sut.setup(config)
+            #expect(sut.sessionReplayMinimumDurationOverride == nil)
+        }
+
+        @Test("a minimum raised after snapshots persisted directly holds nothing for the rest of the session")
+        func minimumRaisedAfterDirectPersistHoldsNothing() throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(0)
+            replayQueue.add(snapshotEvent("1"))
+            #expect(replayQueue.depth == 1)
+
+            sut.setSessionReplayMinimumDuration(600_000)
+            replayQueue.add(snapshotEvent("2"))
+
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 2)
+
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            #expect(replayQueue.depth == 2)
+            #expect(integration.isBuffering == true)
+        }
+
+        @Test("a snapshot added while a direct write is in flight under a raised minimum is not stranded")
+        func snapshotDuringInFlightDirectWriteIsNotStranded() throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(0)
+            let second = snapshotEvent("2")
+            replayQueue.onDirectRouteForTesting = {
+                replayQueue.onDirectRouteForTesting = nil
+                sut.setSessionReplayMinimumDuration(600_000)
+                replayQueue.add(second)
+            }
+            replayQueue.add(snapshotEvent("1"))
+
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 2)
+
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            #expect(replayQueue.depth == 2)
+        }
+
+        @Test("clearing the minimum duration override goes back to the remote config minimum")
+        func clearingMinimumDurationOverrideRestoresRemote() throws {
+            let (sut, integration, replayQueue) = try overrideSut(minimumDurationMilliseconds: 600_000)
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(0)
+            #expect(integration.isBuffering == false)
+
+            sut.setSessionReplayMinimumDuration(nil)
+            #expect(integration.isBuffering == true)
+            replayQueue.add(snapshotEvent("1"))
+            #expect(replayQueue.bufferDepth == 1)
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("a cleared minimum duration override leaves native trigger groups in charge")
+        func clearedMinimumDurationOverrideKeepsTriggerGroups() async throws {
+            let (sut, integration, replayQueue) = try await holdingSut()
+            defer { sut.close() }
+
+            sut.setSessionReplayMinimumDuration(-1)
+            sut.setSessionReplayMinimumDuration(600_000)
+            sut.setSessionReplayMinimumDuration(nil)
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 2)
+
+            sut.capture("purchase")
+            await waitUntil { integration.isBuffering == false }
+            replayQueue.add(snapshotEvent("later_incremental"))
+
+            await waitUntil { replayQueue.bufferDepth == 0 && replayQueue.depth == 3 }
+            #expect(replayQueue.depth == 3)
+        }
+
+        /// The override is set while replay is not installed yet; the first manual start installs it.
+        private func lateInstallSut(
+            minimumDurationMilliseconds: Int? = nil,
+            setOverride: (PostHogSDK) -> Void
+        ) throws -> (sut: PostHogSDK, integration: PostHogReplayIntegration, replayQueue: PostHogReplayQueue) {
+            let sut = getSut(flagActive: true, minimumDurationMilliseconds: minimumDurationMilliseconds, sessionReplay: false)
+            #expect(sut.getReplayIntegration() == nil)
+            setOverride(sut)
+
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.sessionManager.setSessionId(UUID().uuidString)
+            sut.startSessionRecording()
+            let integration = try #require(sut.getReplayIntegration())
+            integration.applyRemoteConfig(remoteConfig: nil)
+            #expect(integration.isActive())
+            return (sut, integration, try #require(sut.replayQueue))
+        }
+
+        @Test("a minimum duration override set before replay is installed holds the buffer once it starts")
+        func minimumDurationOverrideBeforeInstallHolds() throws {
+            let (sut, integration, replayQueue) = try lateInstallSut { $0.setSessionReplayMinimumDuration(600_000) }
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("a minimum duration override of 0 set before replay is installed beats the remote config minimum")
+        func zeroMinimumDurationOverrideBeforeInstallHoldsNothing() throws {
+            let (sut, integration, replayQueue) = try lateInstallSut(minimumDurationMilliseconds: 600_000) {
+                $0.setSessionReplayMinimumDuration(0)
+            }
+
+            replayQueue.add(snapshotEvent("1"))
+
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 1)
+
+            sut.close()
+            #expect(sut.sessionReplayMinimumDurationOverride == nil)
+        }
+
+        @Test("clearing the minimum duration override before replay is installed keeps the remote config minimum")
+        func clearedMinimumDurationOverrideBeforeInstallRestoresRemote() throws {
+            let (sut, integration, replayQueue) = try lateInstallSut(minimumDurationMilliseconds: 600_000) {
+                $0.setSessionReplayMinimumDuration(0)
+                $0.setSessionReplayMinimumDuration(nil)
+            }
+            defer { sut.close() }
+
+            replayQueue.add(snapshotEvent("1"))
+
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 1)
+            #expect(replayQueue.depth == 0)
+        }
+
+        @Test("a minimum duration override survives a replay uninstall and reinstall")
+        func minimumDurationOverrideSurvivesReinstall() throws {
+            let (sut, _, _) = try lateInstallSut(minimumDurationMilliseconds: 600_000) {
+                $0.setSessionReplayMinimumDuration(0)
+            }
+            defer { sut.close() }
+
+            sut.optOut()
+            #expect(sut.getReplayIntegration() == nil)
+            sut.optIn()
+
+            let integration = try #require(sut.getReplayIntegration())
+            integration.applyRemoteConfig(remoteConfig: nil)
+            let replayQueue = try #require(sut.replayQueue)
+            replayQueue.add(snapshotEvent("1"))
+
+            #expect(integration.isBuffering == false)
+            #expect(replayQueue.bufferDepth == 0)
+            #expect(replayQueue.depth == 1)
+        }
+
+        @Test("a screen seen before replay is installed counts when the first start installs it")
+        func screenSeenBeforeInstallCountsAtFirstStart() throws {
+            let checkoutGroup: [String: Any] = [
+                "id": "checkout", "sampleRate": 1,
+                "conditions": ["matchType": "any", "urls": [["url": "Checkout", "matching": "regex"]]],
+            ]
+            let sut = getSut(flagActive: true, triggerGroups: [checkoutGroup], sessionReplay: false)
+            defer { sut.close() }
+            #expect(sut.getReplayIntegration() == nil)
+
+            sut.screen("Checkout")
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.startSessionRecording(resumeCurrent: true)
+
+            let integration = try #require(sut.getReplayIntegration())
+            #expect(integration.isActive())
+        }
+
+        @Test("a screen seen before replay is installed applies its group's minimum duration at the first start")
+        func screenSeenBeforeInstallAppliesGroupMinimum() throws {
+            let checkoutGroup: [String: Any] = [
+                "id": "checkout", "sampleRate": 1, "minDurationMs": 600_000,
+                "conditions": ["matchType": "any", "urls": [["url": "Checkout", "matching": "regex"]]],
+            ]
+            let sut = getSut(flagActive: true, triggerGroups: [checkoutGroup], sessionReplay: false)
+            defer { sut.close() }
+
+            sut.screen("Checkout")
+            sut.remoteConfig?.setRemoteConfigDidFetchForTesting(true)
+            sut.startSessionRecording(resumeCurrent: true)
+
+            let integration = try #require(sut.getReplayIntegration())
+            let replayQueue = try #require(sut.replayQueue)
+            #expect(integration.isActive())
+
+            replayQueue.add(snapshotEvent("1"))
+            replayQueue.add(snapshotEvent("2"))
+
+            #expect(integration.isBuffering == true)
+            #expect(replayQueue.bufferDepth == 2)
+            #expect(replayQueue.depth == 0)
         }
     }
 #endif

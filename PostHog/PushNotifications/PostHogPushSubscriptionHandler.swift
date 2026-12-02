@@ -509,6 +509,12 @@ final class PostHogPushSubscriptionHandler {
             // returns), so the flag never advances ahead of the recovery.
             defer { onComplete() }
 
+            // While opted out, a delivered record is what retryIfNeeded() unregisters: leave its marker.
+            // Asked before the record lock: during setup() this waits for setup, which takes that lock.
+            if isEnabledProvider(), !isAllowedProvider() {
+                return
+            }
+
             // Read, verify, and clear the delivered marker in a single lock acquisition. A separate
             // read then write would let a newer token stored by send() in between be overwritten with
             // the stale snapshot, losing the latest token.
@@ -697,7 +703,8 @@ final class PostHogPushSubscriptionHandler {
             return completion(cached)
         }
 
-        var completed = false
+        // Guarded by stateLock.
+        nonisolated(unsafe) var completed = false
         // A provider that never calls its completion would hold isSending for the whole process and
         // wedge every later send. Bound the wait: if the mint doesn't land in time, fall back to a
         // token-less send. A late real completion doesn't deliver (via `completed`) but still
@@ -823,15 +830,15 @@ final class PostHogPushSubscriptionHandler {
             return retryCount
         }
 
-        if attempt > config.maxRetries {
+        if attempt > config.pushNotificationSubscriptionMaxRetries {
             stateLock.withLock { halted = true }
-            hedgeLog("Push subscription: max retries (\(config.maxRetries)) exceeded. Keeping record for next launch.")
+            hedgeLog("Push subscription: max retries (\(config.pushNotificationSubscriptionMaxRetries)) exceeded. Keeping record for next launch.")
             return
         }
 
         let delay = info.retryAfter ?? retryDelay(forAttempt: attempt)
         stateLock.withLock { pausedUntil = Date().addingTimeInterval(delay) }
-        hedgeLog("Push subscription failed (attempt \(attempt)/\(config.maxRetries)). Retrying in \(delay)s.")
+        hedgeLog("Push subscription failed (attempt \(attempt)/\(config.pushNotificationSubscriptionMaxRetries)). Retrying in \(delay)s.")
     }
 
     /// Keep the delivered record so the token can be re-sent when the distinct id changes, but only if

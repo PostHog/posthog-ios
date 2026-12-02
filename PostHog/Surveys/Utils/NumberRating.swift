@@ -5,10 +5,9 @@
 //  Created by Ioannis Josephides on 11/03/2025.
 //
 
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || Surveys)
     import SwiftUI
 
-    @available(iOS 15.0, *)
     struct NumberRating: View {
         @Environment(\.surveyAppearance) private var appearance
 
@@ -25,7 +24,7 @@
                     selectedValue: $selectedValue
                 ) { value, selected in
                     Text("\(value)")
-                        .font(.body.bold())
+                        .surveyFont(.body, bold: true)
                         .foregroundColor(
                             foregroundTextColor(selected: selected)
                         )
@@ -49,12 +48,12 @@
                 if !lowerBoundLabel.isEmpty || !upperBoundLabel.isEmpty {
                     HStack {
                         Text(lowerBoundLabel)
-                            .font(.callout)
+                            .surveyFont(.callout)
                             .foregroundColor(appearance.descriptionTextColor)
                             .frame(alignment: .leading)
                         Spacer()
                         Text(upperBoundLabel)
-                            .font(.callout)
+                            .surveyFont(.callout)
                             .foregroundColor(appearance.descriptionTextColor)
                             .frame(alignment: .trailing)
                     }

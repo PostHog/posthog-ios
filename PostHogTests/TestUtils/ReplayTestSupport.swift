@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
     @testable import PostHog
     import Testing
@@ -8,12 +8,21 @@
     final class ReplaySnapshots {
         private let lock = NSLock()
         private var values: [[String: Any]] = []
+        private var recordedPosts: [(sessionId: String?, data: [[String: Any]])] = []
 
         func record(_ event: PostHogEvent) {
             guard event.event == "$snapshot",
                   let data = event.properties["$snapshot_data"] as? [[String: Any]]
             else { return }
-            lock.withLock { values.append(contentsOf: data) }
+            lock.withLock {
+                values.append(contentsOf: data)
+                recordedPosts.append((event.properties["$session_id"] as? String, data))
+            }
+        }
+
+        /// Each `$snapshot` event with the session it was sent under, in the order they were sent.
+        var posts: [(sessionId: String?, data: [[String: Any]])] {
+            lock.withLock { recordedPosts }
         }
 
         var touches: [[String: Any]] {
@@ -33,6 +42,27 @@
             }
         }
 
+        var fullSnapshots: [[[String: Any]]] {
+            lock.withLock {
+                values.filter { $0["type"] as? Int == 2 }
+                    .compactMap { ($0["data"] as? [String: Any])?["wireframes"] as? [[String: Any]] }
+            }
+        }
+
+        var metas: [[String: Any]] {
+            lock.withLock {
+                values.filter { $0["type"] as? Int == 4 }.compactMap { $0["data"] as? [String: Any] }
+            }
+        }
+
+        /// The `href` of each meta event, in the order they were sent.
+        var metaHrefs: [String?] {
+            lock.withLock {
+                values.filter { $0["type"] as? Int == 4 }
+                    .map { ($0["data"] as? [String: Any])?["href"] as? String }
+            }
+        }
+
         /// The first uploaded screenshot, decoded.
         func firstScreenshotImage() throws -> CGImage {
             let screenshot = try #require(screenshots.first)
@@ -49,7 +79,6 @@
     ) throws -> (PostHogSDK, PostHogReplayIntegration, ReplaySnapshots) {
         let config = PostHogConfig(projectToken: UUID().uuidString)
         config.sessionReplay = true
-        config.sessionReplayConfig.screenshotMode = true
         config.sessionReplayConfig.captureNetworkTelemetry = false
         configure(config.sessionReplayConfig)
         config.disableReachabilityForTesting = true
@@ -78,6 +107,16 @@
         await waitUntil(timeout: 5) { !integration.isScreenshotRenderInFlightForTesting }
         #expect(!integration.isScreenshotRenderInFlightForTesting)
         await drainReplayQueue()
+    }
+
+    /// Runs `body` while the replay queue is held, then waits for the work it queued.
+    @MainActor
+    func withReplayQueueHeld(_ body: () -> Void) {
+        let queue = PostHogReplayIntegration.dispatchQueue
+        queue.suspend()
+        body()
+        queue.resume()
+        queue.sync {}
     }
 
     /// Waits for work already queued on the replay queue, such as snapshot serialization.

@@ -1286,6 +1286,89 @@ enum PostHogFeatureFlagsTest {
             sut.close()
         }
 
+        @Test("reports a flag read while opted out once the user opts in and reads it again")
+        func reportsFlagReadAfterOptIn() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 1
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            config.flushAt = 10
+            server.reset(batchCount: 1)
+            sut.optIn()
+
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            let calls = events.filter { $0.event == "$feature_flag_called" }
+            #expect(calls.count == 1)
+            #expect(calls.first?.properties["$feature_flag"] as? String == "bool-value")
+
+            sut.close()
+        }
+
+        @Test("reports a flag read while opted out on opt in without another read")
+        func reportsPendingFlagReadOnOptIn() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 10
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("string-value") != nil)
+            server.reset(batchCount: 1)
+            sut.optIn()
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            let calls = events.filter { $0.event == "$feature_flag_called" }
+            #expect(calls.count == 1)
+            #expect(calls.first?.properties["$feature_flag"] as? String == "string-value")
+            #expect(calls.first?.properties["$feature_flag_response"] as? String == "test")
+
+            sut.close()
+        }
+
+        @Test("drops a flag read while opted out when the distinct id changes before opt in")
+        func dropsPendingFlagReadAfterIdentityChange() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 10
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            sut.identify("another-user")
+            server.reset(batchCount: 1)
+            sut.optIn()
+            sut.capture("marker")
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            #expect(events.contains { $0.event == "marker" })
+            #expect(!events.contains { $0.event == "$feature_flag_called" })
+
+            sut.close()
+        }
+
         @Test("getFeatureFlag returns consistent values with getFeatureFlagResult")
         func getFeatureFlagReturnsSameValue() async throws {
             let sut = track(PostHogSDK.with(config))

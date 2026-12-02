@@ -196,6 +196,159 @@
         }
     }
 
+    @Suite("The per-walk chain memo answers what the per-region walk does", .serialized)
+    @MainActor
+    struct PostHogChainMemoTest {
+        private static let depth = 30
+        private static let leafFields = 10
+
+        private typealias Sut = (sdk: PostHogSDK, integration: PostHogReplayIntegration)
+
+        private func makeSut() -> Sut {
+            let config = PostHogConfig(projectToken: "phc_chainMemoTest")
+            config.disableReachabilityForTesting = true
+            config.sessionReplayConfig.maskAllTextInputs = true
+            PostHogReplayIntegration.clearInstalls()
+            let sdk = PostHogSDK.with(config)
+            let integration = PostHogReplayIntegration()
+            _ = integration.install(sdk)
+            return (sdk, integration)
+        }
+
+        private func teardown(_ sut: Sut) {
+            sut.integration.uninstall(sut.sdk)
+            sut.sdk.close()
+        }
+
+        private func commit() async throws {
+            CATransaction.flush()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        /// `depth` nested containers, the one at `appDefinedAt` app-defined, with a masked field at every level and
+        /// `leafFields` more in the deepest. Returns the containers, outermost first.
+        private func nestedFields(appDefinedAt: Int?, in window: UIWindow) -> [UIView] {
+            var containers: [UIView] = []
+            var parent: UIView = window
+            for level in 0 ..< Self.depth {
+                let frame = level == 0 ? parent.bounds : parent.bounds.insetBy(dx: 2, dy: 2)
+                let container = level == appDefinedAt ? AppLayerView(frame: frame) : UIView(frame: frame)
+                parent.addSubview(container)
+                let field = UITextField(frame: CGRect(x: 1, y: 1, width: 20, height: 8))
+                field.text = "secret"
+                container.addSubview(field)
+                containers.append(container)
+                parent = container
+            }
+            for index in 0 ..< Self.leafFields {
+                let field = UITextField(frame: CGRect(x: 0, y: 12 + CGFloat(index) * 16, width: 60, height: 14))
+                field.text = "secret"
+                parent.addSubview(field)
+            }
+            return containers
+        }
+
+        private func allLayers(_ layer: CALayer) -> [CALayer] {
+            [layer] + (layer.sublayers ?? []).flatMap(allLayers) + (layer.mask.map(allLayers) ?? [])
+        }
+
+        @Test("Each layer gets the same chain answers with the memo, and a walk classifies each layer at most once",
+              arguments: [Int?.none, 0, 10, 29], [false, true])
+        func memoMatchesWalk(appDefinedAt: Int?, animating: Bool) async throws {
+            let sut = makeSut()
+            defer { teardown(sut) }
+            let window = makeReplayTestWindow()
+            defer { window.isHidden = true }
+            let containers = nestedFields(appDefinedAt: appDefinedAt, in: window)
+            window.layoutIfNeeded()
+            try await commit()
+            if animating {
+                try await hold(containers[Self.depth / 2].layer, keyPath: "opacity", at: 1)
+            }
+            let layers = allLayers(window.layer)
+
+            let walked = layers.map { ($0.hasAppDefinedLayerInChain, $0.hasAnimationInChain) }
+            let memoized = CALayer.memoizingChains { layers.map { ($0.hasAppDefinedLayerInChain, $0.hasAnimationInChain) } }
+            #expect(memoized.elementsEqual(walked) { $0 == $1 })
+
+            CALayer.chainStepsForTesting = 0
+            let rects = try #require(sut.integration.collectMaskableRects(in: window))
+            #expect(rects.count == Self.depth + Self.leafFields)
+            if appDefinedAt != nil, animating {
+                #expect(rects.contains { $0.contains(window.bounds) }, "\(rects)")
+            }
+            #expect(CALayer.chainStepsForTesting <= layers.count, "steps: \(CALayer.chainStepsForTesting), layers: \(layers.count)")
+        }
+
+        enum Change: CaseIterable {
+            /// The field's container moves under an app-defined layer that animates.
+            case becomesAppDefined
+            /// An app-defined ancestor starts to animate.
+            case startsAnimating
+        }
+
+        @Test("A walk sees a chain that became app-defined or animated after the walk before it", arguments: Change.allCases)
+        func nextWalkSeesChangedChain(change: Change) async throws {
+            let sut = makeSut()
+            defer { teardown(sut) }
+            let window = makeReplayTestWindow()
+            defer { window.isHidden = true }
+            let container = change == .startsAnimating
+                ? AppLayerView(frame: CGRect(x: 20, y: 20, width: 160, height: 160))
+                : UIView(frame: CGRect(x: 20, y: 20, width: 160, height: 160))
+            let field = UITextField(frame: CGRect(x: 10, y: 10, width: 120, height: 60))
+            field.text = "secret"
+            container.addSubview(field)
+            window.addSubview(container)
+            window.layoutIfNeeded()
+            try await commit()
+
+            let first = try #require(sut.integration.collectMaskableRects(in: window))
+            #expect(first == [field.convert(field.bounds, to: window)])
+
+            let animated: UIView
+            switch change {
+            case .becomesAppDefined:
+                let wrapper = AppLayerView(frame: window.bounds)
+                window.addSubview(wrapper)
+                wrapper.addSubview(container)
+                window.layoutIfNeeded()
+                try await commit()
+                animated = wrapper
+            case .startsAnimating:
+                animated = container
+            }
+            try await hold(animated.layer, keyPath: "opacity", at: 1)
+
+            let second = try #require(sut.integration.collectMaskableRects(in: window))
+            #expect(second.contains { $0.contains(window.bounds) }, "\(second)")
+        }
+
+        @Test("Off the main thread the chain checks bypass a walk's memo")
+        func offMainSkipsMemo() {
+            let parent = CALayer()
+            let child = CALayer()
+            parent.addSublayer(child)
+
+            let (onMain, offMain) = CALayer.memoizingChains { () -> (Bool, Bool) in
+                _ = child.hasAnimationInChain
+                parent.add(CABasicAnimation(keyPath: "opacity"), forKey: "test")
+                nonisolated(unsafe) let child = child
+                nonisolated(unsafe) var offMain = false
+                let done = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
+                    offMain = child.hasAnimationInChain
+                    done.signal()
+                }
+                done.wait()
+                return (child.hasAnimationInChain, offMain)
+            }
+            #expect(!onMain, "the walk's memo answers on main")
+            #expect(offMain)
+            #expect(child.hasAnimationInChain, "the memo ends with the walk")
+        }
+    }
+
     /// An app-defined layer that counts the copies `presentation()` makes of it. A Swift layer without its own
     /// `init(layer:)` traps on the first one.
     private final class AppLayer: CALayer {

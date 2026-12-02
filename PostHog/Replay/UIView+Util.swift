@@ -440,7 +440,13 @@
 
         /// Whether this layer or an ancestor is app-defined. Converting a presentation copies every ancestor's.
         var hasAppDefinedLayerInChain: Bool {
-            isAppDefined || superlayer?.hasAppDefinedLayerInChain == true
+            if let memo = ChainMemo.current {
+                return memo.appDefinedInChain(self)
+            }
+            #if TESTING
+                Self.chainStepsForTesting += 1
+            #endif
+            return isAppDefined || superlayer?.hasAppDefinedLayerInChain == true
         }
 
         /// Whether this layer or a sublayer, at any depth, is app-defined. Rendering a presentation copies them all.
@@ -496,11 +502,85 @@
 
         /// Whether this layer or an ancestor has an animation, so the model may not match the screen.
         var hasAnimationInChain: Bool {
-            animationKeys() != nil || superlayer?.hasAnimationInChain == true
+            if let memo = ChainMemo.current {
+                return memo.animationInChain(self)
+            }
+            return animationKeys() != nil || superlayer?.hasAnimationInChain == true
+        }
+
+        /// Answers the chain questions once per layer for the duration of `body`, so a walk that measures many regions
+        /// under the same ancestors pays for each ancestor once rather than once per region. The tree must not change
+        /// inside `body`: the memo ends with it, so the next walk reads layers and animations afresh. Off the main
+        /// thread, or nested, `body` runs unmemoized.
+        static func memoizingChains<T>(_ body: () -> T) -> T {
+            guard Thread.isMainThread, ChainMemo.active == nil else {
+                return body()
+            }
+            ChainMemo.active = ChainMemo()
+            defer { ChainMemo.active = nil }
+            return body()
+        }
+
+        #if TESTING
+            /// Layers `hasAppDefinedLayerInChain` has classified, memoized or not.
+            static var chainStepsForTesting = 0
+        #endif
+
+        private final class ChainMemo {
+            /// Main thread only; read through `current`.
+            static var active: ChainMemo?
+
+            static var current: ChainMemo? {
+                Thread.isMainThread ? active : nil
+            }
+
+            // Values retain their layer so an identifier can't be reused by a new layer inside the scope.
+            private var appDefined: [ObjectIdentifier: (layer: CALayer, inChain: Bool)] = [:]
+            private var animating: [ObjectIdentifier: (layer: CALayer, inChain: Bool)] = [:]
+
+            func appDefinedInChain(_ layer: CALayer) -> Bool {
+                Self.inChain(layer, &appDefined) {
+                    #if TESTING
+                        CALayer.chainStepsForTesting += 1
+                    #endif
+                    return $0.isAppDefined
+                }
+            }
+
+            func animationInChain(_ layer: CALayer) -> Bool {
+                Self.inChain(layer, &animating) { $0.animationKeys() != nil }
+            }
+
+            private static func inChain(_ layer: CALayer, _ cache: inout [ObjectIdentifier: (layer: CALayer, inChain: Bool)],
+                                        _ holds: (CALayer) -> Bool) -> Bool
+            {
+                let key = ObjectIdentifier(layer)
+                if let cached = cache[key] {
+                    return cached.inChain
+                }
+                let inChain = holds(layer) || layer.superlayer.map { inChain($0, &cache, holds) } == true
+                cache[key] = (layer, inChain)
+                return inChain
+            }
         }
 
         static func isAppDefined(_ cls: AnyClass) -> Bool {
             let key = ObjectIdentifier(cls)
+            guard Thread.isMainThread else {
+                return lockedIsAppDefined(cls, key)
+            }
+            if let cached = mainAppDefinedClasses[key] {
+                return cached
+            }
+            let appDefined = lockedIsAppDefined(cls, key)
+            mainAppDefinedClasses[key] = appDefined
+            return appDefined
+        }
+
+        /// Main-thread copy of `appDefinedClasses`, read without the lock.
+        private static var mainAppDefinedClasses: [ObjectIdentifier: Bool] = [:]
+
+        private static func lockedIsAppDefined(_ cls: AnyClass, _ key: ObjectIdentifier) -> Bool {
             appDefinedLock.lock()
             defer { appDefinedLock.unlock() }
             if let cached = appDefinedClasses[key] {

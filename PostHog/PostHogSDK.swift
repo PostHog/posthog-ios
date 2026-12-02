@@ -3612,8 +3612,8 @@ let maxRetryDelay = 30.0
         "$feature_flag_error",
         "$groups",
         "$process_person_profile",
-        // Ingestion inputs, kept whether or not the event is cookieless. Ingestion skips GeoIP enrichment
-        // for an event that carries $geoip_disable. It takes $ip from the request only when the event has none.
+        // The allowlist keeps these ingestion inputs whether or not the event is cookieless. Ingestion skips GeoIP
+        // enrichment for an event that carries $geoip_disable. It takes $ip from the request only when the event has none.
         // A cookieless event needs the others to get the same distinct id and session as the user's other events.
         "$geoip_disable",
         "$ip",
@@ -3628,12 +3628,12 @@ let maxRetryDelay = 30.0
         "$session_id",
         "$lib",
         "$lib_version",
-        // Mobile's analog to python's $os/$os_version/$python_runtime. They keep OS- and app-version breakdowns working.
+        // These are mobile's analog to python's $os, $os_version and $python_runtime. They keep OS- and app-version breakdowns working.
         "$os_name",
         "$os_version",
         "$app_version",
-        // Sessions v2 stores a session's initial device properties and its entry URL from its first event,
-        // which can be a minimal flag call. iOS sets only $device_type itself, but apps can register the others.
+        // Sessions v2 stores a session's initial device properties and entry URL from the session's first event.
+        // That event can be a minimal flag call. iOS sets only $device_type itself. Apps can register the others.
         "$device_type",
         "$browser",
         "$browser_version",

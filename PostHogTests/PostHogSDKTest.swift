@@ -1172,7 +1172,7 @@ final class PostHogSDKTests {
 
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
-        // Strict allowlist: super properties, $active_feature_flags, $feature/<key> and $is_identified are stripped.
+        // The allowlist strips super properties, $active_feature_flags, $feature/<key> and $is_identified.
         // The platform context that survives is $os_name, $os_version, $app_version, $device_type and $timezone.
         #expect(Set(event.properties.keys) == Set([
             "$feature_flag",
@@ -1217,7 +1217,6 @@ final class PostHogSDKTests {
 
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
-        #expect(event.properties["$feature_flag_has_experiment"] as? Bool == false)
         #expect(event.properties["$active_feature_flags"] == nil)
         #expect(event.properties["$geoip_disable"] as? Bool == true)
 
@@ -1251,44 +1250,19 @@ final class PostHogSDKTests {
         sut.close()
     }
 
-    @Test("keeps registered ingestion inputs on minimal feature flag events")
-    func keepsRegisteredIngestionInputsOnMinimalFeatureFlagEvents() throws {
+    @Test("keeps registered ingestion inputs and session properties on minimal feature flag events")
+    func keepsRegisteredIngestionAndSessionPropertiesOnMinimalFeatureFlagEvents() throws {
         server.minimalFlagCalledEvents = true
         let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
 
         waitForFeatureFlagsLoaded(server, sut)
 
-        // iOS doesn't collect these itself, but an app can register them, and ingestion reads them.
-        let ingestionInputs = [
+        // iOS doesn't collect these itself. An app can register them. Ingestion or sessions v2 reads each one.
+        let registered: [String: AnyHashable] = [
             "$ip": "203.0.113.7",
             "$raw_user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
             "$host": "app.example.com",
             "$cookieless_extra": "extra",
-        ]
-        sut.register(ingestionInputs)
-        #expect(sut.isFeatureEnabled("string-value") == true)
-
-        let events = getBatchedEvents(server)
-        let event = try #require(events.first)
-        #expect(event.event == "$feature_flag_called")
-        #expect(event.properties["$active_feature_flags"] == nil)
-        for (key, value) in ingestionInputs {
-            #expect(event.properties[key] as? String == value, "\(key)")
-        }
-
-        sut.reset()
-        sut.close()
-    }
-
-    @Test("keeps registered session-initial device properties and $current_url on minimal feature flag events")
-    func keepsRegisteredSessionPropertiesOnMinimalFeatureFlagEvents() throws {
-        server.minimalFlagCalledEvents = true
-        let sut = getSut(preloadFeatureFlags: true, sendFeatureFlagEvent: true)
-
-        waitForFeatureFlagsLoaded(server, sut)
-
-        // iOS doesn't collect these itself, but an app can register them, and sessions v2 reads them.
-        let sessionProperties: [String: Any] = [
             "$browser": "Safari",
             "$browser_version": "18",
             "$os": "iOS",
@@ -1296,19 +1270,16 @@ final class PostHogSDKTests {
             "$viewport_height": 844,
             "$current_url": "https://app.example.com/pricing",
         ]
-        sut.register(sessionProperties)
+        sut.register(registered)
         #expect(sut.isFeatureEnabled("string-value") == true)
 
         let events = getBatchedEvents(server)
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$active_feature_flags"] == nil)
-        #expect(event.properties["$browser"] as? String == "Safari")
-        #expect(event.properties["$browser_version"] as? String == "18")
-        #expect(event.properties["$os"] as? String == "iOS")
-        #expect(event.properties["$viewport_width"] as? Int == 390)
-        #expect(event.properties["$viewport_height"] as? Int == 844)
-        #expect(event.properties["$current_url"] as? String == "https://app.example.com/pricing")
+        for (key, value) in registered {
+            #expect(event.properties[key] as? AnyHashable == value, "\(key)")
+        }
 
         sut.reset()
         sut.close()

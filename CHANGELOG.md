@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.5
+
+### Patch Changes
+
+- 8d0d379: Serialize `Set` and `NSSet` event property values as JSON arrays instead of dropping the property, including when a set is nested inside a dictionary or array
+
 ## 4.2.4
 
 ### Patch Changes

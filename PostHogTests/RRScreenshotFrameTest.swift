@@ -133,8 +133,9 @@ struct RRScreenshotFrameTest {
         ]
         /// Native scales, one non-integer.
         private static let scales: [CGFloat] = [2, 2.5, 3]
-        /// Upload scales: integer and non-integer downsampling ratios, and at or above native scale.
-        private static let pixelScales: [CGFloat] = [0.5, 1, 1.5, 2, 3]
+        /// Upload scales: integer and non-integer downsampling ratios down to the `screenshotScale` floor (0.1 of
+        /// native), and at or above native scale.
+        private static let pixelScales: [CGFloat] = [0.2, 0.3, 0.5, 1, 1.5, 2, 3]
 
         struct Bitmap: Equatable {
             let width: Int

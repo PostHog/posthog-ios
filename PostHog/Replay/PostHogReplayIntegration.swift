@@ -1173,6 +1173,8 @@
             if let textField = view as? UITextField {
                 if isTextFieldSensitive(textField) {
                     maskableWidgets.append(.init(view, in: window))
+                    // an unclipped subview can draw outside the text field's mask
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
                     return
                 }
             }

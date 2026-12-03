@@ -384,6 +384,24 @@
             #expect(rects == [field.frame])
         }
 
+        @Test("a masked empty text field still masks a subview drawn outside its bounds", arguments: [false, true])
+        func emptyTextFieldOverflowingSubviewIsMasked(noCapture: Bool) {
+            let sut = makeSut(maskAllTextInputs: !noCapture)
+            defer { teardown(sut) }
+
+            let field = UITextField(frame: CGRect(x: 24, y: 120, width: 200, height: 40))
+            field.clipsToBounds = false
+            if noCapture {
+                field.accessibilityIdentifier = "ph-no-capture"
+            }
+            let overflow = noCapture ? CustomDrawnSecretView(frame: CGRect(x: 0, y: 60, width: 80, height: 32))
+                : makeSecretLabel(frame: CGRect(x: 0, y: 60, width: 200, height: 32))
+            field.addSubview(overflow)
+            let window = makeWindow(containing: field)
+
+            #expect(isCovered(overflow.toAbsoluteRect(window), by: sut.integration.collectMaskableRects(in: window)))
+        }
+
         @Test("an empty non-sensitive text field stays unmasked when text inputs aren't masked")
         func emptyPlainTextFieldIsNotMasked() {
             let sut = makeSut(maskAllTextInputs: false)

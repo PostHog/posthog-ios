@@ -2978,7 +2978,7 @@
 
             /// One capture instead of settle-then-shoot: the settle check exists because drawHierarchy shows the render
             /// server's last frame rather than the current tree. The mirror copies the presentation tree the mask rects
-            /// are measured from, in the same turn, so pixels and masks agree without waiting. The render runs a turn later.
+            /// are measured from, in the same turn, so pixels and masks agree without waiting. The render starts a turn later, off main.
             private func captureMirrored(window: UIWindow, screenName: String?, postHog: PostHogSDK, mirror: PostHogGPUMirrorCapture, scale: CGFloat) {
                 let timestampDate = Date()
                 let frame: PostHogGPUMirrorCapture.Frame, wireframe: RRScreenshotFrame
@@ -3003,7 +3003,8 @@
                 let capture = MirroredCapture(frame: frame, wireframe: wireframe, windowSize: window.bounds.size,
                                               screenName: screenName, timestampDate: timestampDate,
                                               sessionId: postHog.sessionManager.getSessionId(readOnly: true))
-                // Build and render each cost up to a frame on older devices; keep them in separate turns.
+                // Kept a turn after the build, as when the render ran on main; turn 2 re-checks replay, the window and the
+                // foreground before handing the frame to the encode queue.
                 PostHogGPUMirrorCapture.onNextRunLoopTurn { [weak self, weak window] in
                     guard let self else {
                         frame.release()

@@ -3249,15 +3249,23 @@
             /// the next render back. User-initiated: a lower QoS slows the render, and the render slot stays held until it ends.
             private static let gpuEncodeQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration.gpuEncode", qos: .userInitiated)
 
-            /// Main thread, after `freeze`, with the render slot claimed. Renders on the encode queue, then calls `completion`
-            /// on the replay queue; `.failed` when nothing could be encoded or the app is in the background. Keep the frame
-            /// unreleased until `completion`.
-            static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback) -> Void) {
+            /// Bumped by each `drainGPUEncodes`. Not `isInBackground`: off main that reads a flag only `didBecomeActive` clears.
+            private static var backgroundGeneration = 0
+            private static let backgroundGenerationLock = NSLock()
+
+            /// Main thread, after `freeze` and the foreground check, with the render slot claimed. Renders on the encode queue,
+            /// then calls `completion` on the replay queue; nil when the app went to the background before the render started.
+            /// Keep the frame unreleased until `completion`.
+            static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback?) -> Void) {
+                let generation = backgroundGenerationLock.withLock { backgroundGeneration }
                 gpuEncodeQueue.async {
                     let signpost = signposter.beginInterval("GPU capture encode")
                     defer { signposter.endInterval("GPU capture encode", signpost) }
-                    // `didEnterBackground` sets this flag before `drainGPUEncodes` waits for this block.
-                    guard !DI.main.appLifecyclePublisher.isInBackground, frame.encode() else {
+                    guard backgroundGenerationLock.withLock({ backgroundGeneration }) == generation else {
+                        dispatchQueue.async { completion(nil) }
+                        return
+                    }
+                    guard frame.encode() else {
                         dispatchQueue.async { completion(.failed) }
                         return
                     }
@@ -3265,10 +3273,16 @@
                 }
             }
 
-            /// Main thread, on `didEnterBackground`. Waits for an encode in flight so no GPU work is submitted in the background.
+            /// Main thread, on `didEnterBackground`. Skips the encodes still queued and waits for one in flight, so no GPU work
+            /// is submitted in the background.
             static func drainGPUEncodes() {
+                backgroundGenerationLock.withLock { backgroundGeneration += 1 }
                 gpuEncodeQueue.sync {}
             }
+
+            #if TESTING
+                static var gpuEncodeQueueForTesting: DispatchQueue { gpuEncodeQueue }
+            #endif
 
             /// The read-back pixels as the screenshot the rect pass and encode take.
             static func screenshot(_ pixels: CGImage, of frame: PostHogGPUMirrorCapture.Frame) -> UIImage {
@@ -3328,7 +3342,7 @@
 
                 let wireframe = capture.wireframe
                 Self.encodeAndReadBack(frame) { [weak self, weak window] readback in
-                    let image = readback.image
+                    let image = readback?.image
                     if let self, let image, let window, let sessionId = capture.sessionId, postHog.isSessionReplayActive() {
                         self.renderAndEnqueueScreenshot(wireframe, window: window, windowSize: capture.windowSize, screenName: capture.screenName,
                                                         postHog: postHog, timestampDate: capture.timestampDate,
@@ -3339,7 +3353,9 @@
                             frame.release()
                             return
                         }
-                        if image == nil, let window, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground {
+                        if readback != nil, image == nil, let window, postHog.isSessionReplayActive(),
+                           !DI.main.appLifecyclePublisher.isInBackground
+                        {
                             self.endGPUCapture(frame, fallback: SettledCaptureRequest(layers: [window], screenName: capture.screenName, postHog: postHog))
                         } else {
                             self.endGPUCapture(frame)
@@ -3477,6 +3493,10 @@
                     DispatchQueue.main.async {
                         guard let self else {
                             frame.release()
+                            return
+                        }
+                        guard let readback else {
+                            self.endGPUCapture(frame)
                             return
                         }
                         switch readback {
@@ -3618,7 +3638,7 @@
                 PostHogGPUMirrorCapture.onNextRunLoopTurn {
                     Self.encodeAndReadBack(frame) { readback in
                         var result: MaskCaptureForTesting?
-                        if let image = readback.image {
+                        if let image = readback?.image {
                             wireframe.image = Self.screenshot(image, of: frame)
                             result = Self.result(encoding: wireframe, inlineRegionCount: inlineCount, deferredMeasurements: deferredMeasurements,
                                                  turn1Milliseconds: milliseconds)

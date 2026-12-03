@@ -2158,6 +2158,38 @@
             #expect(try Pixels(image)[100, 150] == .blue)
         }
 
+        @Test("didEnterBackground returns only once a queued encode has run, skipping its render")
+        func backgroundDrainsQueuedEncode() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, _, _) = try makeSut()
+            defer { sut.close() }
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var skipped: Bool?
+            holdEncodeQueue()
+            PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            mockLifecycle.simulateAppDidEnterBackground()
+            // The encode already ran, so its completion is already queued here.
+            PostHogReplayIntegration.dispatchQueue.sync {}
+            frame.release()
+
+            #expect(skipped == true)
+            #expect(!rendered)
+        }
+
         @Test("Captures render off main while main keeps scrolling and redrawing the layers their copies share contents with")
         func encodeOffMainWhileMainCommits() async throws {
             let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))

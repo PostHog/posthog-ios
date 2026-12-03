@@ -3043,14 +3043,15 @@
             }
 
             /// Any thread. GPU capture's cached renderers are freed on memory warnings, not when recording stops: a new
-            /// session would only build them again. Encodes are drained on every `didEnterBackground` while installed, since
-            /// one queued before recording stopped can still run. Coming back to the foreground redraws the host layers whose
-            /// backing stores a capture shared, which Core Animation may have discarded while the app was suspended.
+            /// session would only build them again. Encodes are drained on every `didEnterBackground` while installed,
+            /// whatever the capture method at install (it is read live per capture), since one queued before recording
+            /// stopped can still run. Coming back to the foreground redraws the host layers whose backing stores a capture
+            /// shared, which Core Animation may have discarded while the app was suspended.
             func observeGPUCaptureLifecycle(_ postHog: PostHogSDK) {
-                guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
                 gpuEncodeDrainToken = DI.main.appLifecyclePublisher.onDidEnterBackground.subscribe {
                     Self.drainGPUEncodes()
                 }
+                guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
                 memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                                object: nil, queue: .main)
                 { [weak self] _ in

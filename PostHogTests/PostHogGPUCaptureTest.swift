@@ -2656,6 +2656,34 @@
             #expect(snapshots.screenshots.isEmpty)
         }
 
+        @Test("A capture whose render fails falls back to the default path, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // drawHierarchy draws nothing in this hostless bundle; the fallback still has to upload a frame.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                mockLifecycle.isInBackground = backgrounded
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
+
+            await waitForCaptureToFinish(integration)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.count == (backgrounded ? 0 : 1))
+        }
+
         @Test("With the flag off, a capture takes the default path and never touches the GPU capture")
         func flagOffTakesDefaultPath() async throws {
             let mirror = try makeMirror()

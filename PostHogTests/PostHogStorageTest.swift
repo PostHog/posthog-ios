@@ -232,8 +232,7 @@ struct PostHogStorageBackupTest {
         for key in [PostHogStorage.StorageKey.registerProperties, .distinctId] {
             let fileURL = storage.url(forKey: key)
             #expect(FileManager.default.fileExists(atPath: fileURL.path))
-            // The resource value is inherited from the excluded folder, so check the file's own attribute.
-            #expect(try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+            // Children may report the folder's exclusion, so check the file's own attribute.
             #expect(getxattr(fileURL.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0) == -1)
         }
         #expect(try storage.appFolderUrl.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)

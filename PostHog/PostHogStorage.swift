@@ -349,9 +349,12 @@ class PostHogStorage {
 
     // The location for storing data that we always want to keep
     let appFolderUrl: URL
+    // Files inherit the folder's backup exclusion. Only fall back to per-file exclusion if the folder could not be excluded.
+    private let excludeFilesFromBackup: Bool
 
     init(_ config: PostHogConfig) {
         appFolderUrl = Self.getAppFolderUrl(from: config)
+        excludeFilesFromBackup = !Self.excludeFromBackup(appFolderUrl)
 
         // migrate legacy storage if needed
         Self.migrateLegacyStorage(from: config, to: appFolderUrl)
@@ -377,7 +380,7 @@ class PostHogStorage {
     }
 
     private func setData(forKey: StorageKey, contents: Data?) {
-        let url = url(forKey: forKey)
+        var url = url(forKey: forKey)
 
         do {
             if contents == nil {
@@ -385,9 +388,14 @@ class PostHogStorage {
                 return
             }
 
-            // Backup exclusion is inherited from appFolderUrl. Setting it per file makes a synchronous
-            // Spotlight (mds) call on macOS that can block the calling thread for seconds.
             try contents?.write(to: url)
+
+            // Setting the flag makes a synchronous Spotlight (mds) call on macOS that can block for seconds.
+            if excludeFilesFromBackup {
+                var resourceValues = URLResourceValues()
+                resourceValues.isExcludedFromBackup = true
+                try url.setResourceValues(resourceValues)
+            }
         } catch {
             hedgeLog("Failed to write data for key '\(forKey)' error: \(error)")
         }
@@ -472,26 +480,31 @@ class PostHogStorage {
     }
 
     private static func getAppFolderUrl(from configuration: PostHogConfig) -> URL {
-        var apiDir = getBaseAppFolderUrl(from: configuration)
+        let apiDir = getBaseAppFolderUrl(from: configuration)
             .appendingPathComponent(configuration.projectToken)
 
         createDirectoryAtURLIfNeeded(url: apiDir)
 
-        // Exclude the entire SDK subtree, including queues and existing installations.
-        // The parent bundle/app-group folder may also contain unrelated application data.
-        // Only write when needed: setting the flag on macOS blocks on Spotlight (mds), while reading it is cheap.
+        return apiDir
+    }
+
+    /// Excludes the entire SDK subtree, including queues and existing installations.
+    /// The parent bundle/app-group folder may also contain unrelated application data.
+    /// Only writes when needed: setting the flag on macOS blocks on Spotlight (mds), while reading it is cheap.
+    private static func excludeFromBackup(_ url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true {
+            return true
+        }
         do {
-            let isExcluded = try apiDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
-            if isExcluded != true {
-                var resourceValues = URLResourceValues()
-                resourceValues.isExcludedFromBackup = true
-                try apiDir.setResourceValues(resourceValues)
-            }
+            var url = url
+            var resourceValues = URLResourceValues()
+            resourceValues.isExcludedFromBackup = true
+            try url.setResourceValues(resourceValues)
+            return true
         } catch {
             hedgeLog("Failed to exclude storage directory from backup: \(error)")
+            return false
         }
-
-        return apiDir
     }
 
     func reset(keepAnonymousId: Bool = false) {

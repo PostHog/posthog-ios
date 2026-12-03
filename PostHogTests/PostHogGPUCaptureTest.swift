@@ -23,6 +23,18 @@
         override class var layerClass: AnyClass { CAMetalLayer.self }
     }
 
+    /// Fills itself with `color`, redrawing its own contents on each change.
+    private final class SwatchView: UIView {
+        var color = UIColor.red {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_: CGRect) {
+            color.setFill()
+            UIRectFill(bounds)
+        }
+    }
+
     private final class TransformLayerView: UIView {
         override class var layerClass: AnyClass { CATransformLayer.self }
     }
@@ -2144,6 +2156,8 @@
             let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
             let scroll = UIScrollView(frame: window.bounds)
             window.addSubview(scroll)
+            let swatch = SwatchView(frame: CGRect(x: 0, y: 600, width: 320, height: 40))
+            window.addSubview(swatch)
             var labels: [UILabel] = []
             for row in 0 ..< 120 {
                 let cell = UIView(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: 320, height: 44))
@@ -2166,12 +2180,20 @@
                 tick += 1
                 scroll.contentOffset.y = CGFloat(tick * 7 % 4000)
                 labels[tick % labels.count].text = "tick \(tick)"
+                swatch.color = tick.isMultiple(of: 2) ? .red : .green
             }
             RunLoop.main.add(timer, forMode: .common)
             defer { timer.invalidate() }
 
+            // Inset from the swatch's edges, which blend with the window's background.
+            let swatchPixels = CGRect(x: 2, y: 602, width: 316, height: 36)
+            let area = Int(swatchPixels.width * swatchPixels.height)
             for _ in 0 ..< 12 {
-                _ = try await capture(fixture)
+                let pixels = try await Pixels(capture(fixture).image)
+                let red = pixels.count(in: swatchPixels) { $0.red > 200 && $0.green < 60 }
+                let green = pixels.count(in: swatchPixels) { $0.green > 200 && $0.red < 60 }
+                // A redraw racing the off-main render may show, but whole: never part old and part new.
+                #expect(red == area || green == area, "\(red) red and \(green) green of \(area) swatch pixels")
             }
             #expect(tick > 0, "main never scrolled during the captures")
         }

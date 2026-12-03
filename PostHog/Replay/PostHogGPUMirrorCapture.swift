@@ -46,9 +46,10 @@
                 copies = walk.copies
             }
 
-            /// Main thread. Commits the mirror so CARenderer sees it; host redraws after this, even in place into shared
-            /// contents, don't reach the frame. Call after the mask walk (the commit can move host layers) and in the
-            /// same turn as `build`.
+            /// Main thread. Commits the mirror so CARenderer sees it: host changes to layers after this don't reach the frame,
+            /// so its geometry and masks stay as walked. Contents the copies share are read when the render runs on the encode
+            /// queue, so a host redraw into them before then can show. Call after the mask walk (the commit can move host
+            /// layers) and in the same turn as `build`.
             func freeze() {
                 guard stage == .built else { return }
                 CATransaction.flush()

@@ -11,9 +11,9 @@
     /// this window either in place or on themselves, image-queue contents such as video, and `CAMetalLayer` pixels,
     /// which are drawn as a labelled placeholder.
     final class PostHogGPUMirrorCapture {
-        /// One mirrored tree, taken through `freeze`, `encode` and `readback` in that order on main. Each step is
-        /// a no-op (or reports failure) out of order or after `release`, and `release` is safe to call more than once,
-        /// so every exit of a capture can simply release.
+        /// One mirrored tree, taken through `freeze` on main, then `encode` and `readbackResult` on one serial queue, then
+        /// `release` on main, in that order. Each step is a no-op (or reports failure) out of order or after `release`,
+        /// and `release` is safe to call more than once, so every exit of a capture can simply release.
         final class Frame {
             private let target: Target
             var scale: CGFloat { target.scale }
@@ -58,7 +58,7 @@
                 stage = .frozen
             }
 
-            /// Main thread, any run-loop turn after `freeze`. Encodes the GPU render without waiting for it; false
+            /// Any thread, after `freeze`. Encodes the GPU render without waiting for it; false
             /// when nothing could be encoded.
             func encode() -> Bool {
                 guard stage == .frozen, target.render() else { return false }
@@ -66,13 +66,8 @@
                 return true
             }
 
-            /// Main thread, after `encode`. Calls `completion` on `queue` with the frame's pixels (nil on failure, or when
-            /// every pixel is transparent) once the GPU has finished. Keep the frame unreleased until then.
-            func readback(on queue: DispatchQueue, completion: @escaping (CGImage?) -> Void) {
-                readbackResult(on: queue) { completion($0.image) }
-            }
-
-            /// `readback`, telling a blank frame apart from a failed one.
+            /// The thread that called `encode`, after it. Calls `completion` on `queue` once the GPU has finished, telling a
+            /// blank frame apart from a failed one. Keep the frame unreleased until then.
             func readbackResult(on queue: DispatchQueue, completion: @escaping (Readback) -> Void) {
                 guard stage == .encoded else {
                     queue.async { completion(.failed) }

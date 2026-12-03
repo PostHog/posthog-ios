@@ -8,6 +8,7 @@
 //
 #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
+    import os
     import PhotosUI
     import UIKit
     import WebKit
@@ -416,6 +417,7 @@
             // Start listening to application background events and pause all plugins
             let applicationLifecyclePublisher = DI.main.appLifecyclePublisher
             applicationBackgroundedToken = applicationLifecyclePublisher.onDidEnterBackground.subscribe { [weak self] in
+                Self.drainGPUEncodes()
                 self?.pauseAllPlugins()
             }
 
@@ -2947,6 +2949,8 @@
             func mirrorAndMask(_ window: UIWindow, mirror: PostHogGPUMirrorCapture, scale: CGFloat, collectMaskRects: Bool = false,
                                isKeyLayer: Bool = true) -> MirroredFrame
             {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 1")
+                defer { Self.signposter.endInterval("GPU capture turn 1", signpost) }
                 // Camera first: its layers can trap when presentation() copies them.
                 guard window.isVisible(), !window.hasCameraForReplay(), !isAnimatingTransition(window) else { return .skipped }
                 guard let frame = mirror.build(window: window, scale: scale) else { return .unbuilt }
@@ -3009,6 +3013,34 @@
                 }
             }
 
+            /// Instruments intervals for each GPU capture's two main-thread turns and the off-main render between them.
+            private static let signposter = OSSignposter(subsystem: "com.posthog", category: "SessionReplay")
+
+            /// Serial, so renders never overlap. Not the replay queue: frame teardown and WebP encode run there and would hold
+            /// the next render back. User-initiated: a lower QoS slows the render, and the render slot stays held until it ends.
+            private static let gpuEncodeQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration.gpuEncode", qos: .userInitiated)
+
+            /// Main thread, after `freeze`, with the render slot claimed. Renders on the encode queue, then calls `completion`
+            /// on the replay queue; `.failed` when nothing could be encoded or the app is in the background. Keep the frame
+            /// unreleased until `completion`.
+            static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback) -> Void) {
+                gpuEncodeQueue.async {
+                    let signpost = signposter.beginInterval("GPU capture encode")
+                    defer { signposter.endInterval("GPU capture encode", signpost) }
+                    // `didEnterBackground` sets this flag before `drainGPUEncodes` waits for this block.
+                    guard !DI.main.appLifecyclePublisher.isInBackground, frame.encode() else {
+                        dispatchQueue.async { completion(.failed) }
+                        return
+                    }
+                    frame.readbackResult(on: dispatchQueue, completion: completion)
+                }
+            }
+
+            /// Main thread, on `didEnterBackground`. Waits for an encode in flight so no GPU work is submitted in the background.
+            static func drainGPUEncodes() {
+                gpuEncodeQueue.sync {}
+            }
+
             /// The read-back pixels as the screenshot the rect pass and encode take.
             static func screenshot(_ pixels: CGImage, of frame: PostHogGPUMirrorCapture.Frame) -> UIImage {
                 UIImage(cgImage: pixels, scale: frame.scale, orientation: .up)
@@ -3053,22 +3085,21 @@
                 let sessionId: String?
             }
 
-            /// Main thread, with the render slot still claimed by `captureMirrored`. Renders the frozen mirror, then
-            /// reads it back and uploads it off-main.
+            /// Main thread, with the render slot still claimed by `captureMirrored`. Hands the frozen mirror to the encode
+            /// queue, then uploads its pixels.
             private func encodeMirrored(_ capture: MirroredCapture, window: UIWindow?, postHog: PostHogSDK) {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 2")
+                defer { Self.signposter.endInterval("GPU capture turn 2", signpost) }
                 let frame = capture.frame
                 // The turn in between can stop replay, close the window or background the app (no GPU work allowed there).
-                guard let window, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground else {
+                guard window != nil, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground else {
                     endGPUCapture(frame)
-                    return
-                }
-                guard frame.encode() else {
-                    endGPUCapture(frame, fallback: SettledCaptureRequest(layers: [window], screenName: capture.screenName, postHog: postHog))
                     return
                 }
 
                 let wireframe = capture.wireframe
-                frame.readback(on: Self.dispatchQueue) { [weak self, weak window] image in
+                Self.encodeAndReadBack(frame) { [weak self, weak window] readback in
+                    let image = readback.image
                     if let self, let image, let window, let sessionId = capture.sessionId, postHog.isSessionReplayActive() {
                         self.renderAndEnqueueScreenshot(wireframe, window: window, windowSize: capture.windowSize, screenName: capture.screenName,
                                                         postHog: postHog, timestampDate: capture.timestampDate,
@@ -3079,7 +3110,7 @@
                             frame.release()
                             return
                         }
-                        if image == nil, let window, postHog.isSessionReplayActive() {
+                        if image == nil, let window, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground {
                             self.endGPUCapture(frame, fallback: SettledCaptureRequest(layers: [window], screenName: capture.screenName, postHog: postHog))
                         } else {
                             self.endGPUCapture(frame)
@@ -3207,15 +3238,13 @@
             private func encodeLayer(_ index: Int, frame: PostHogGPUMirrorCapture.Frame, wireframe: RRScreenshotFrame, of capture: LayeredGPUCapture,
                                      mirror: PostHogGPUMirrorCapture)
             {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 2")
+                defer { Self.signposter.endInterval("GPU capture turn 2", signpost) }
                 guard capture.windows != nil, capture.postHog.isRecordingReplay(in: capture.sessionId), !DI.main.appLifecyclePublisher.isInBackground else {
                     endGPUCapture(frame)
                     return
                 }
-                guard frame.encode() else {
-                    endGPUCapture(frame, fallback: capture.fallback)
-                    return
-                }
-                frame.readbackResult(on: Self.dispatchQueue) { [weak self] readback in
+                Self.encodeAndReadBack(frame) { [weak self] readback in
                     DispatchQueue.main.async {
                         guard let self else {
                             frame.release()
@@ -3273,6 +3302,8 @@
             func observeMemoryWarnings(_: PostHogSDK) {}
 
             func releaseGPUCapture() {}
+
+            static func drainGPUEncodes() {}
         }
     #endif
 
@@ -3356,14 +3387,9 @@
                 }
                 let inlineCount = mirror.inlineMask.lastInlineRegionCountForTesting
                 PostHogGPUMirrorCapture.onNextRunLoopTurn {
-                    guard frame.encode() else {
-                        frame.release()
-                        completion(nil)
-                        return
-                    }
-                    frame.readback(on: Self.dispatchQueue) { image in
+                    Self.encodeAndReadBack(frame) { readback in
                         var result: MaskCaptureForTesting?
-                        if let image {
+                        if let image = readback.image {
                             wireframe.image = Self.screenshot(image, of: frame)
                             result = Self.result(encoding: wireframe, inlineRegionCount: inlineCount, deferredMeasurements: deferredMeasurements,
                                                  turn1Milliseconds: milliseconds)

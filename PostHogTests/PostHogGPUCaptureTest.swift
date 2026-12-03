@@ -82,7 +82,7 @@
             frame.freeze()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             return try (#require(image), rects)
@@ -116,7 +116,7 @@
             frame.freeze()
             #expect(frame.encode(), sourceLocation: sourceLocation)
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             let cgImage = try #require(image, sourceLocation: sourceLocation)
@@ -2058,10 +2058,94 @@
             frame.freeze()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(image == nil)
+        }
+
+        @Test("A capture renders off main: the encode finishes while main waits in the background drain, with the frozen mirror's pixels")
+        func encodeRunsOffMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var encodedAgain = true
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                PostHogReplayIntegration.drainGPUEncodes()
+                // Already encoded by the drained block, so a second encode is refused.
+                encodedAgain = frame.encode()
+            }
+            frame.release()
+            #expect(!encodedAgain)
+            let image = try #require(readback.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
+        }
+
+        @Test("A capture whose app went to the background before its render submits no GPU work and reads back as a failure")
+        func encodeSkipsInBackground() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let lifecycle = MockApplicationLifecyclePublisher()
+            lifecycle.isInBackground = true
+            DI.main.appLifecyclePublisher = lifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+            }
+            guard case .failed = readback else {
+                Issue.record("read back \(readback), expected a failure")
+                return
+            }
+            // Still frozen: the skipped capture never encoded.
+            #expect(frame.encode())
+            frame.release()
+        }
+
+        @Test("Captures render off main while main keeps scrolling and redrawing the layers their copies share contents with")
+        func encodeOffMainWhileMainCommits() async throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+            let scroll = UIScrollView(frame: window.bounds)
+            window.addSubview(scroll)
+            var labels: [UILabel] = []
+            for row in 0 ..< 120 {
+                let cell = UIView(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: 320, height: 44))
+                let shape = CAShapeLayer()
+                shape.path = CGPath(ellipseIn: CGRect(x: 4, y: 4, width: 36, height: 36), transform: nil)
+                shape.fillColor = UIColor.systemTeal.cgColor
+                cell.layer.addSublayer(shape)
+                let label = UILabel(frame: CGRect(x: 48, y: 0, width: 260, height: 44))
+                label.text = "row \(row)"
+                cell.addSubview(label)
+                labels.append(label)
+                scroll.addSubview(cell)
+            }
+            scroll.contentSize = CGSize(width: 320, height: 120 * 44)
+            let fixture = try await makeFixture(window: window)
+            defer { fixture.close() }
+
+            var tick = 0
+            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
+                tick += 1
+                scroll.contentOffset.y = CGFloat(tick * 7 % 4000)
+                labels[tick % labels.count].text = "tick \(tick)"
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            defer { timer.invalidate() }
+
+            for _ in 0 ..< 12 {
+                _ = try await capture(fixture)
+            }
+            #expect(tick > 0, "main never scrolled during the captures")
         }
 
         @Test("A lens portal or its source mid-animation has its masks where the pixels are drawn", arguments: [true, false])
@@ -2679,7 +2763,7 @@
             mirror.purge()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(try Pixels(#require(image))[100, 150] == .blue)

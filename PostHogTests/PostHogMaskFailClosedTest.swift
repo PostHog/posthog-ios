@@ -357,6 +357,43 @@
             #expect(sut.integration.collectMaskableRects(in: window) == (presentationIsVisible ? [label.frame] : []))
         }
 
+        // MARK: - Empty text fields
+
+        enum EmptyField: String, CaseIterable {
+            case plainWithMaskAllTextInputs, secure, emailContentType, passwordContentType
+        }
+
+        @Test("an empty sensitive text field is masked before autofill fills it", arguments: EmptyField.allCases)
+        func emptySensitiveTextFieldIsMasked(kind: EmptyField) {
+            let sut = makeSut(maskAllTextInputs: kind == .plainWithMaskAllTextInputs)
+            defer { teardown(sut) }
+
+            let field = UITextField(frame: CGRect(x: 24, y: 120, width: 200, height: 40))
+            switch kind {
+            case .plainWithMaskAllTextInputs: break
+            case .secure: field.isSecureTextEntry = true
+            case .emailContentType: field.textContentType = .emailAddress
+            case .passwordContentType: field.textContentType = .password
+            }
+            let window = makeWindow(containing: field)
+
+            // The rects are measured while the field is empty, and autofill fills it before the frame renders.
+            let rects = sut.integration.collectMaskableRects(in: window)
+            field.text = "user@example.com"
+
+            #expect(rects == [field.frame])
+        }
+
+        @Test("an empty non-sensitive text field stays unmasked when text inputs aren't masked")
+        func emptyPlainTextFieldIsNotMasked() {
+            let sut = makeSut(maskAllTextInputs: false)
+            defer { teardown(sut) }
+
+            let window = makeWindow(containing: UITextField(frame: CGRect(x: 24, y: 120, width: 200, height: 40)))
+
+            #expect(sut.integration.collectMaskableRects(in: window) == [])
+        }
+
         // MARK: - Fading views
 
         @Test("text inside a view that is fading out is masked")

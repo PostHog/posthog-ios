@@ -1678,7 +1678,8 @@
         }
 
         private func isTextFieldSensitive(_ view: UITextField) -> Bool {
-            (isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || hasText(view.placeholder))
+            // Masked even when empty: autofill can fill the field after the mask rects are measured but before the frame renders.
+            isTextInputSensitive(view) || view.isSensitiveText()
         }
 
         /// Image attachments in text are drawn by the label or text view itself, with no image view to

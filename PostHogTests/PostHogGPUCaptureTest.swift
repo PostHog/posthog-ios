@@ -2100,6 +2100,12 @@
             window.layoutIfNeeded()
             let frame = try #require(mirror.build(window: window, scale: 1))
             frame.freeze()
+            var encodedOnMain: Bool?
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                encodedOnMain = Thread.isMainThread
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
             var encodedAgain = true
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
@@ -2108,6 +2114,7 @@
                 encodedAgain = frame.encode()
             }
             frame.release()
+            #expect(encodedOnMain == false)
             #expect(!encodedAgain)
             let image = try #require(readback?.image)
             #expect(try Pixels(image)[100, 150] == .blue)

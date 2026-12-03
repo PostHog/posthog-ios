@@ -3266,7 +3266,12 @@
                         dispatchQueue.async { completion(nil) }
                         return
                     }
-                    guard frame.encode() else {
+                    #if TESTING
+                        let encodeAllowed = beforeEncodeForTesting?() ?? true
+                    #else
+                        let encodeAllowed = true
+                    #endif
+                    guard encodeAllowed, frame.encode() else {
                         dispatchQueue.async { completion(.failed) }
                         return
                     }
@@ -3283,6 +3288,8 @@
 
             #if TESTING
                 static var gpuEncodeQueueForTesting: DispatchQueue { gpuEncodeQueue }
+                /// Called on the encode queue before each encode; false fails it as a render failure would.
+                static var beforeEncodeForTesting: (() -> Bool)?
             #endif
 
             /// The read-back pixels as the screenshot the rect pass and encode take.

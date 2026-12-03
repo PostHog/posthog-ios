@@ -92,6 +92,7 @@
             private var memoryWarningObserver: NSObjectProtocol?
             /// Set while installed with GPU capture configured.
             private var willEnterForegroundObserver: NSObjectProtocol?
+            private var gpuEncodeDrainToken: RegistrationToken?
         #endif
 
         private let eventTriggersLock = NSLock()
@@ -270,7 +271,7 @@
                 sessionIdChangedToken = postHog.sessionManager.onSessionIdChanged.subscribe { [weak self] in
                     self?.handleSessionChanged()
                 }
-                observeGPUCaptureNotifications(postHog)
+                observeGPUCaptureLifecycle(postHog)
 
                 start()
             }
@@ -439,7 +440,6 @@
             // Start listening to application background events and pause all plugins
             let applicationLifecyclePublisher = DI.main.appLifecyclePublisher
             applicationBackgroundedToken = applicationLifecyclePublisher.onDidEnterBackground.subscribe { [weak self] in
-                Self.drainGPUEncodes()
                 self?.pauseAllPlugins()
                 self?.sendPendingEvents(flush: true)
             }
@@ -3043,10 +3043,14 @@
             }
 
             /// Any thread. GPU capture's cached renderers are freed on memory warnings, not when recording stops: a new
-            /// session would only build them again. Coming back to the foreground redraws the host layers whose
+            /// session would only build them again. Encodes are drained on every `didEnterBackground` while installed, since
+            /// one queued before recording stopped can still run. Coming back to the foreground redraws the host layers whose
             /// backing stores a capture shared, which Core Animation may have discarded while the app was suspended.
-            func observeGPUCaptureNotifications(_ postHog: PostHogSDK) {
+            func observeGPUCaptureLifecycle(_ postHog: PostHogSDK) {
                 guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
+                gpuEncodeDrainToken = DI.main.appLifecyclePublisher.onDidEnterBackground.subscribe {
+                    Self.drainGPUEncodes()
+                }
                 memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                                object: nil, queue: .main)
                 { [weak self] _ in
@@ -3059,8 +3063,9 @@
                 }
             }
 
-            /// Any thread. Stops observing memory warnings and foregrounding, and frees GPU capture's cached renderers, on main.
+            /// Any thread. Stops observing memory warnings, backgrounding and foregrounding, and frees GPU capture's cached renderers, on main.
             func releaseGPUCapture() {
+                gpuEncodeDrainToken = nil
                 if let observer = willEnterForegroundObserver {
                     NotificationCenter.default.removeObserver(observer)
                     willEnterForegroundObserver = nil
@@ -3556,11 +3561,9 @@
 
             func prewarmGPUCapture(_: PostHogSDK) {}
 
-            func observeGPUCaptureNotifications(_: PostHogSDK) {}
+            func observeGPUCaptureLifecycle(_: PostHogSDK) {}
 
             func releaseGPUCapture() {}
-
-            static func drainGPUEncodes() {}
         }
     #endif
 

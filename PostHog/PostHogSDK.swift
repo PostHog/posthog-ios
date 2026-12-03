@@ -3688,6 +3688,10 @@ let maxRetryDelay = 30.0
         if remoteConfig == nil {
             return
         }
+        // Capture drops the event while opted out, so marking the flag as reported would suppress it after opt in.
+        if isOptOutState() {
+            return
+        }
         var shouldCapture = true
 
         flagCallReportedLock.withLock {
@@ -3779,6 +3783,9 @@ let maxRetryDelay = 30.0
     /// wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called,
     /// and `stopSessionRecording()` wasn't called after. Sampling, linked flags and event triggers apply
     /// again to the new session.
+    ///
+    /// A feature flag read while opted out doesn't send `$feature_flag_called`, and opting in doesn't send it later.
+    /// Read the flag again after `optIn()` to record the exposure.
     @objc public func optIn() {
         if !isEnabled() {
             return

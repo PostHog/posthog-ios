@@ -130,7 +130,11 @@ let package = Package(
         ),
         .testTarget(
             name: "PostHogAITests",
-            dependencies: ["PostHogAI"],
+            dependencies: [
+                "PostHogAI",
+                "OHHTTPStubs",
+                .product(name: "OHHTTPStubsSwift", package: "OHHTTPStubs"),
+            ],
             path: "PostHogAITests"
         ),
         // Compiles in Swift 6 language mode to check the public API the way a Swift 6 app sees it.

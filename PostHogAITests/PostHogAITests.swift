@@ -6,6 +6,8 @@
 #if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
     import Foundation
     import FoundationModels
+    import OHHTTPStubs
+    import OHHTTPStubsSwift
     import PostHog
     @testable import PostHogAI
     import Testing
@@ -139,9 +141,58 @@
             }
             let event = try await waitForEvent(events)
             #expect(event.properties["$ai_is_error"] as? Bool == true)
-            #expect((event.properties["$ai_error"] as? String)?.contains("ToolCallError") == true)
+            // Privacy mode is on by default, so only the error's type is sent.
+            #expect(event.properties["$ai_error"] as? String == "ToolCallError")
             // The model call that asked for the tool still used tokens.
             #expect(event.properties["$ai_input_tokens"] as? Int == 40)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("With privacy mode off, $ai_error is the full error description")
+        func errorDescriptionWithoutPrivacyMode() async throws {
+            let session = LanguageModelSession(model: FakeModel())
+            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: false, extra: nil)
+            let props = turn.properties(session: session, error: Leaky.rejected(prompt: "my secret"))
+
+            #expect(props["$ai_is_error"] as? Bool == true)
+            #expect((props["$ai_error"] as? String)?.contains("my secret") == true)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("In privacy mode, $ai_error names the error's type and case but not its values or description",
+              arguments: [
+                  (Leaky.rejected(prompt: "my secret") as Error, "Leaky.rejected"),
+                  (Leaky.timedOut as Error, "Leaky"),
+                  (LeakyStruct(prompt: "my secret") as Error, "LeakyStruct"),
+              ])
+        func privateErrorSummary(error: Error, expected: String) {
+            #expect(AIGenerationTurn.privateErrorSummary(error) == expected)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("capture sends the event to the AI endpoint")
+        func captureUsesAiLane() async throws {
+            let paths = Captured<String>()
+            let stubs = stub(condition: isHost("localhost")) { request in
+                paths.add(request.url?.path ?? "")
+                return HTTPStubsResponse(jsonObject: [:], statusCode: 200, headers: nil)
+            }
+            defer { HTTPStubs.removeStub(stubs) }
+            let config = PostHogConfig(projectToken: "test-token", host: "http://localhost:9001")
+            config.flushAt = 1
+            config.preloadFeatureFlags = false
+            let sdk = PostHogSDK.with(config)
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel())
+
+            _ = try await PostHogAI.capture(session, model: "fake", provider: "test", postHog: sdk) {
+                try await session.respond(to: "Hi")
+            }
+
+            for _ in 0 ..< 100 where !paths.all.contains("/i/v1/ai/events") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(paths.all.contains("/i/v1/ai/events"))
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
@@ -158,19 +209,20 @@
 
         // MARK: - Helpers
 
-        private final class Captured: @unchecked Sendable {
+        private final class Captured<Value>: @unchecked Sendable {
             private let lock = NSLock()
-            private var events: [PostHogEvent] = []
-            func add(_ event: PostHogEvent) {
-                lock.withLock { events.append(event) }
+            private var values: [Value] = []
+            func add(_ value: Value) {
+                lock.withLock { values.append(value) }
             }
-            var first: PostHogEvent? { lock.withLock { events.first } }
+            var first: Value? { lock.withLock { values.first } }
+            var all: [Value] { lock.withLock { values } }
         }
 
         /// An SDK whose beforeSend records `$ai_generation` events and drops everything, so nothing
         /// leaves the device.
-        private func makeSDK() -> (PostHogSDK, Captured) {
-            let captured = Captured()
+        private func makeSDK() -> (PostHogSDK, Captured<PostHogEvent>) {
+            let captured = Captured<PostHogEvent>()
             let config = PostHogConfig(projectToken: "test-token", host: "http://localhost:9001")
             config.setBeforeSend { event in
                 if event.event == "$ai_generation" { captured.add(event) }
@@ -179,7 +231,7 @@
             return (PostHogSDK.with(config), captured)
         }
 
-        private func waitForEvent(_ captured: Captured) async throws -> PostHogEvent {
+        private func waitForEvent(_ captured: Captured<PostHogEvent>) async throws -> PostHogEvent {
             for _ in 0 ..< 100 {
                 if let event = captured.first { return event }
                 try await Task.sleep(for: .milliseconds(20))
@@ -234,6 +286,16 @@
         func call(arguments _: Arguments) async throws -> String {
             "21"
         }
+    }
+
+    /// Errors whose description carries the prompt, as provider errors often do.
+    enum Leaky: Error {
+        case rejected(prompt: String)
+        case timedOut
+    }
+
+    struct LeakyStruct: Error {
+        let prompt: String
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

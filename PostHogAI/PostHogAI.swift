@@ -29,6 +29,7 @@
         ///
         /// The event carries the token counts the model reported for the whole turn, including any
         /// tool calls, plus latency, tools, model parameters and, when the turn fails, the error.
+        /// It's sent with `PostHogSDK.captureAi`, so it goes through your `beforeSend` hooks.
         /// `body`'s result and errors pass through unchanged.
         ///
         /// - Parameters:
@@ -37,7 +38,9 @@
         ///     look up pricing.
         ///   - provider: The provider to report, for example `"apple"` or `"anthropic"`.
         ///   - privacyMode: When `true` (the default), prompts and responses are left out of the
-        ///     event. Set to `false` to send them as `$ai_input` and `$ai_output_choices`.
+        ///     event, and a failed turn's `$ai_error` names only the error's type and case, because
+        ///     an error's description can contain the prompt. Set to `false` to send the prompts and
+        ///     responses as `$ai_input` and `$ai_output_choices`, and the full error description.
         ///   - properties: Extra properties to add to the event. They override the built-in ones, so
         ///     pass the same `$ai_trace_id` on every turn to group a conversation into one trace.
         ///   - postHog: The SDK instance that captures the event.
@@ -56,10 +59,10 @@
                                         privacyMode: privacyMode, extra: properties)
             do {
                 let result = try await body()
-                postHog.capture("$ai_generation", properties: turn.properties(session: session, error: nil))
+                postHog.captureAi("$ai_generation", properties: turn.properties(session: session, error: nil))
                 return result
             } catch {
-                postHog.capture("$ai_generation", properties: turn.properties(session: session, error: error))
+                postHog.captureAi("$ai_generation", properties: turn.properties(session: session, error: error))
                 throw error
             }
         }
@@ -130,10 +133,22 @@
 
             if let error {
                 props["$ai_is_error"] = true
-                props["$ai_error"] = String(describing: error)
+                props["$ai_error"] = privacyMode ? Self.privateErrorSummary(error) : String(describing: error)
             }
 
             return props.merging(extra ?? [:]) { _, theirs in theirs }
+        }
+
+        /// Names an error without its description or associated values, which can echo the prompt:
+        /// the type, plus the enum case when it has a payload, such as
+        /// `GenerationError.exceededContextWindowSize`.
+        static func privateErrorSummary(_ error: Error) -> String {
+            let type = String(describing: Swift.type(of: error))
+            let mirror = Mirror(reflecting: error)
+            if mirror.displayStyle == .enum, let caseName = mirror.children.first?.label {
+                return "\(type).\(caseName)"
+            }
+            return type
         }
 
         private static func toolDefinitions(in entries: [Transcript.Entry]) -> [Transcript.ToolDefinition]? {

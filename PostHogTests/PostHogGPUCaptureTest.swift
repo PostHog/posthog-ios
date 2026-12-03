@@ -2706,7 +2706,7 @@
             DI.main.appLifecyclePublisher = mockLifecycle
             defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
             PostHogReplayIntegration.beforeEncodeForTesting = {
-                mockLifecycle.isInBackground = backgrounded
+                DispatchQueue.main.sync { mockLifecycle.isInBackground = backgrounded }
                 return false
             }
             defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }

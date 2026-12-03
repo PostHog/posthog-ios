@@ -562,7 +562,7 @@
             defer { close(sut) }
             let lifecycle = try #require(DI.main.appLifecyclePublisher as? MockApplicationLifecyclePublisher)
             PostHogReplayIntegration.beforeEncodeForTesting = {
-                lifecycle.isInBackground = backgrounded
+                DispatchQueue.main.sync { lifecycle.isInBackground = backgrounded }
                 return false
             }
             defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }

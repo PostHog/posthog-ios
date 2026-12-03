@@ -83,12 +83,12 @@
     @Suite("Replay GPU capture", .serialized)
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
-        /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
         /// Keeps the GPU encode queue busy for a moment, so an encode queued now waits behind it.
         private func holdEncodeQueue() {
             PostHogReplayIntegration.gpuEncodeQueueForTesting.async { Thread.sleep(forTimeInterval: 0.2) }
         }
 
+        /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
         private func render(_ window: UIWindow, with mirror: PostHogGPUMirrorCapture, scale: CGFloat = 1,
                             integration: PostHogReplayIntegration = PostHogReplayIntegration()) async throws -> (CGImage, [CGRect])
         {

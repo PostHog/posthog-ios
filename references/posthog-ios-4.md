@@ -1063,6 +1063,8 @@ Opts the current user back into data capture.
 
 This persists the opt-in state, unless opt-out persistence is disabled, and installs integrations that were disabled while opted out. Session replay restarts in a new session if the app wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called, and `stopSessionRecording()` wasn’t called after. Sampling, linked flags and event triggers apply again to the new session.
 
+A feature flag read while opted out doesn’t send `$feature_flag_called`, and opting in doesn’t send it later. Read the flag again after `optIn()` to record the exposure.
+
 ### `PostHogSDK.optOut()`
 
 ```swift

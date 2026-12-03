@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.7
+
+### Patch Changes
+
+- 3d452dc: Fix `$feature_flag_called` never being sent for a flag that was read while opted out: the read no longer marks the flag as reported, so the first read after `optIn()` sends the event.
+
 ## 4.2.6
 
 ### Patch Changes

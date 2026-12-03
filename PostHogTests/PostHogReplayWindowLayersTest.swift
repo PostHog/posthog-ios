@@ -554,6 +554,30 @@
             #expect(!mirror.hasAttachedFrameForTesting)
         }
 
+        @Test("a layer whose render fails falls back to the default path for the whole frame, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror)
+            defer { close(sut) }
+            let lifecycle = try #require(DI.main.appLifecyclePublisher as? MockApplicationLifecyclePublisher)
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                lifecycle.isInBackground = backgrounded
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+
+            await capture(scene, integration, sut)
+
+            #expect(snapshots.fullSnapshots.count == (backgrounded ? 0 : 1))
+            #expect(snapshots.fullSnapshots.first?.count ?? 2 == 2)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
         @Test("an upper layer that fails to prepare drops the frame before any layer renders or the motion renderer pauses")
         func failedPrepareSkipsRenderAndPause() async throws {
             let mirror = try makeMirror()

@@ -230,15 +230,16 @@
             return Scene(app: app, alert: alert, marker: marker, card: card)
         }
 
-        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture) throws
+        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture,
+                             lifecycle: MockApplicationLifecyclePublisher = MockApplicationLifecyclePublisher()) throws
             -> (PostHogSDK, PostHogReplayIntegration, ReplaySnapshots)
         {
+            DI.main.appLifecyclePublisher = lifecycle
             let (sut, integration, snapshots) = try makeScreenshotReplaySut {
                 $0.captureMethod = gpu ? .gpu : .standard
                 $0.maskAllTextInputs = mask
             }
             integration.gpuMirror = mirror
-            DI.main.appLifecyclePublisher = MockApplicationLifecyclePublisher()
             // drawHierarchy draws nothing in this hostless bundle.
             PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
             return (sut, integration, snapshots)
@@ -291,6 +292,28 @@
             #expect(wireframes.allSatisfy { ($0["base64"] as? String)?.hasPrefix("data:image/webp") == true })
             #expect(snapshots.metas.last?["width"] as? Int == 200)
             #expect(snapshots.metas.last?["height"] as? Int == 300)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
+        @Test("a layer whose queued encode the background drain skipped uploads no frame, falls back to nothing and frees the slot")
+        func drainedEncodeEndsLayeredCapture() async throws {
+            let mirror = try makeMirror()
+            let lifecycle = MockApplicationLifecyclePublisher()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror, lifecycle: lifecycle)
+            defer { close(sut) }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+            CATransaction.flush()
+
+            await startCaptureThenBackground(lifecycle) {
+                integration.startScreenshotCapture(window: scene.alert, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(snapshots.fullSnapshots.isEmpty)
+            #expect(snapshots.screenshots.isEmpty)
             #expect(!integration.isScreenshotRenderInFlightForTesting)
             #expect(!mirror.hasAttachedFrameForTesting)
         }

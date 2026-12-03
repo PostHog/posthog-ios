@@ -2158,8 +2158,9 @@
             #expect(try Pixels(image)[100, 150] == .blue)
         }
 
-        @Test("didEnterBackground returns only once a queued encode has run, skipping its render")
-        func backgroundDrainsQueuedEncode() async throws {
+        @Test("didEnterBackground returns only once a queued encode has run, skipping its render, even after replay stopped",
+              arguments: [false, true])
+        func backgroundDrainsQueuedEncode(replayStopped: Bool) async throws {
             let mockLifecycle = MockApplicationLifecyclePublisher()
             DI.main.appLifecyclePublisher = mockLifecycle
             defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
@@ -2181,6 +2182,9 @@
             var skipped: Bool?
             holdEncodeQueue()
             PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            if replayStopped {
+                sut.stopSessionRecording()
+            }
             mockLifecycle.simulateAppDidEnterBackground()
             // The encode already ran, so its completion is already queued here.
             PostHogReplayIntegration.dispatchQueue.sync {}

@@ -1340,7 +1340,7 @@ enum PostHogFeatureFlagsTest {
             sut.close()
         }
 
-        #if os(iOS)
+        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
             private func launchOptedOutWithLinkedFlag() -> PostHogSDK {
                 config.sendFeatureFlagEvent = true
                 config.flushAt = 10

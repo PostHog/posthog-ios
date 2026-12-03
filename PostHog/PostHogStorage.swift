@@ -377,7 +377,7 @@ class PostHogStorage {
     }
 
     private func setData(forKey: StorageKey, contents: Data?) {
-        var url = url(forKey: forKey)
+        let url = url(forKey: forKey)
 
         do {
             if contents == nil {
@@ -385,11 +385,9 @@ class PostHogStorage {
                 return
             }
 
+            // Backup exclusion is inherited from appFolderUrl. Setting it per file makes a synchronous
+            // Spotlight (mds) call on macOS that can block the calling thread for seconds.
             try contents?.write(to: url)
-
-            var resourceValues = URLResourceValues()
-            resourceValues.isExcludedFromBackup = true
-            try url.setResourceValues(resourceValues)
         } catch {
             hedgeLog("Failed to write data for key '\(forKey)' error: \(error)")
         }
@@ -481,10 +479,14 @@ class PostHogStorage {
 
         // Exclude the entire SDK subtree, including queues and existing installations.
         // The parent bundle/app-group folder may also contain unrelated application data.
+        // Only write when needed: setting the flag on macOS blocks on Spotlight (mds), while reading it is cheap.
         do {
-            var resourceValues = URLResourceValues()
-            resourceValues.isExcludedFromBackup = true
-            try apiDir.setResourceValues(resourceValues)
+            let isExcluded = try apiDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+            if isExcluded != true {
+                var resourceValues = URLResourceValues()
+                resourceValues.isExcludedFromBackup = true
+                try apiDir.setResourceValues(resourceValues)
+            }
         } catch {
             hedgeLog("Failed to exclude storage directory from backup: \(error)")
         }

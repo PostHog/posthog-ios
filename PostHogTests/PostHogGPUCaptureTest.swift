@@ -72,6 +72,11 @@
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
         /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
+        /// Keeps the GPU encode queue busy for a moment, so an encode queued now waits behind it.
+        private func holdEncodeQueue() {
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { Thread.sleep(forTimeInterval: 0.2) }
+        }
+
         private func render(_ window: UIWindow, with mirror: PostHogGPUMirrorCapture, scale: CGFloat = 1,
                             integration: PostHogReplayIntegration = PostHogReplayIntegration()) async throws -> (CGImage, [CGRect])
         {
@@ -2064,7 +2069,7 @@
             #expect(image == nil)
         }
 
-        @Test("A capture renders off main: the encode finishes while main waits in the background drain, with the frozen mirror's pixels")
+        @Test("A capture renders off main: the encode finishes while main waits on the encode queue, with the frozen mirror's pixels")
         func encodeRunsOffMain() async throws {
             let mirror = try makeMirror()
             let window = makeWindow(background: .blue)
@@ -2076,25 +2081,52 @@
             var encodedAgain = true
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
-                PostHogReplayIntegration.drainGPUEncodes()
-                // Already encoded by the drained block, so a second encode is refused.
+                PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+                // Already encoded by the queued block, so a second encode is refused.
                 encodedAgain = frame.encode()
             }
             frame.release()
             #expect(!encodedAgain)
-            let image = try #require(readback.image)
+            let image = try #require(readback?.image)
             #expect(try Pixels(image)[100, 150] == .blue)
         }
 
-        @Test("A capture whose app went to the background before its render submits no GPU work and reads back as a failure")
+        @Test("A capture whose app went to the background before its render submits no GPU work and reports the skip")
         func encodeSkipsInBackground() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
             await prewarm(mirror, for: window)
-            let lifecycle = MockApplicationLifecyclePublisher()
-            lifecycle.isInBackground = true
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            let readback = await withCheckedContinuation { continuation in
+                holdEncodeQueue()
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                // As on `didEnterBackground`, with the encode still queued.
+                PostHogReplayIntegration.drainGPUEncodes()
+            }
+            if let readback {
+                Issue.record("read back \(readback), expected a skip")
+            }
+            // Still frozen: the skipped capture never encoded.
+            #expect(frame.encode())
+            frame.release()
+        }
+
+        @Test("A capture back from the background renders while the off-main lifecycle flag still reads backgrounded")
+        func encodeRunsWithStaleBackgroundFlag() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+            // Between willEnterForeground and didBecomeActive: main reads `.inactive`, the observed flag still says background.
+            let center = NotificationCenter()
+            let lifecycle = ApplicationLifecyclePublisher(notificationCenter: center, applicationState: { .inactive })
+            center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
             DI.main.appLifecyclePublisher = lifecycle
             defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            try #require(!lifecycle.isInBackground)
+            try #require(await Task.detached { lifecycle.isInBackground }.value)
 
             window.layoutIfNeeded()
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -2102,13 +2134,9 @@
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
             }
-            guard case .failed = readback else {
-                Issue.record("read back \(readback), expected a failure")
-                return
-            }
-            // Still frozen: the skipped capture never encoded.
-            #expect(frame.encode())
             frame.release()
+            let image = try #require(readback?.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
         }
 
         @Test("Captures render off main while main keeps scrolling and redrawing the layers their copies share contents with")

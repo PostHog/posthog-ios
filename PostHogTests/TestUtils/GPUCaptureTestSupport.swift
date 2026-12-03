@@ -50,6 +50,18 @@
             pixel.red < 20 && pixel.green < 20 && pixel.blue < 20 && pixel.alpha > 230
         }
 
+        /// Starts a capture behind a held encode queue, lets its first turn queue the encode, then backgrounds the app, so
+        /// the drain skips the queued encode. `lifecycle` must be the publisher the integration installed with.
+        func startCaptureThenBackground(_ lifecycle: MockApplicationLifecyclePublisher, startCapture: () -> Bool) async {
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { Thread.sleep(forTimeInterval: 0.5) }
+            #expect(startCapture())
+            await withCheckedContinuation { continuation in
+                PostHogGPUMirrorCapture.onNextRunLoopTurn { continuation.resume() }
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            lifecycle.simulateAppDidEnterBackground()
+        }
+
         func makeFixture(window: UIWindow? = nil, gpu: Bool = true) async throws -> GPUCaptureFixture {
             let mirror = try makeMirror()
             let window = window ?? makeWindow()

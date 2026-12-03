@@ -2734,6 +2734,37 @@
             #expect(snapshots.screenshots.isEmpty)
         }
 
+        @Test("A capture whose queued encode the background drain skipped uploads nothing, falls back to nothing and frees the slot")
+        func drainedEncodeEndsCapture() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // A fallback here would upload a frame from the default path.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            await startCaptureThenBackground(mockLifecycle) {
+                integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(!rendered)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.isEmpty)
+        }
+
         @Test("A capture whose render fails falls back to the default path, unless the app went to the background meanwhile",
               arguments: [false, true])
         func failedEncodeFallsBack(backgrounded: Bool) async throws {

@@ -404,6 +404,9 @@
         private static let cullMargin: CGFloat = 1
         private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         private static let defaultAnchor = CGPoint(x: 0.5, y: 0.5)
+        private static let resize = CALayerContentsGravity.resize.rawValue as NSString
+        private static let resizeAspect = CALayerContentsGravity.resizeAspect.rawValue as NSString
+        private static let linear = CALayerContentsFilter.linear.rawValue as NSString
         private static let nextTurnFallbackDelay: TimeInterval = 0.02
         /// iOS 26 rounds UIKit's own views (button backgrounds, `cornerConfiguration`, sheets) per corner through this,
         /// leaving `cornerRadius` at 0.
@@ -895,9 +898,10 @@
             if info.copiesWithInitLayer || info.kind == .shape || layer.filters != nil { return nil }
             if layer.shadowOpacity > 0, layer.shadowColor != nil { return nil }
             let bounds = layer.bounds
-            let gravity = layer.contentsGravity
-            guard !info.metal, let contents = layer.contents, gravity != .resize, gravity != .resizeAspect else { return bounds }
-            return Self.contentsExtent(contents, gravity: gravity, bounds: bounds, contentsScale: layer.contentsScale, contentsRect: layer.contentsRect)
+            guard !info.metal, let contents = layer.contents, let gravity = layer.contentsGravityName,
+                  !gravity.isEqual(Self.resize), !gravity.isEqual(Self.resizeAspect) else { return bounds }
+            return Self.contentsExtent(contents, gravity: CALayerContentsGravity(rawValue: gravity as String), bounds: bounds,
+                                       contentsScale: layer.contentsScale, contentsRect: layer.contentsRect)
         }
 
         /// `ownExtent` for contents drawn with a gravity that doesn't scale them to the bounds.
@@ -989,15 +993,15 @@
             if drawsPixels, source.contentsScale > scale {
                 // Minified from screen scale, the default filter drops thin strokes such as glyph stems; trilinear keeps them.
                 copy.minificationFilter = .trilinear
-            } else if source.minificationFilter != .linear {
-                copy.minificationFilter = source.minificationFilter
+            } else if let filter = source.minificationFilterName, !filter.isEqual(Self.linear) {
+                copy.minificationFilter = CALayerContentsFilter(rawValue: filter as String)
             }
             guard let contents else { return }
             copy.contents = contents
-            if source.contentsGravity != .resize { copy.contentsGravity = source.contentsGravity }
+            if let gravity = source.contentsGravityName, !gravity.isEqual(Self.resize) { copy.contentsGravity = .init(rawValue: gravity as String) }
             if presentation.contentsRect != Self.unitRect { copy.contentsRect = presentation.contentsRect }
             if source.contentsCenter != Self.unitRect { copy.contentsCenter = source.contentsCenter }
-            if source.magnificationFilter != .linear { copy.magnificationFilter = source.magnificationFilter }
+            if let filter = source.magnificationFilterName, !filter.isEqual(Self.linear) { copy.magnificationFilter = .init(rawValue: filter as String) }
             for key in Self.contentsKeys {
                 if let value = key.changedValue(in: presentation) { key.set(value, on: copy) }
             }

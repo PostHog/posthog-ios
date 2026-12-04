@@ -383,6 +383,19 @@
 
     extension CALayer {
         private static let sublayersGetter = #selector(getter: CALayer.sublayers)
+        private static let contentsGravityGetter = #selector(getter: CALayer.contentsGravity)
+        private static let minificationFilterGetter = #selector(getter: CALayer.minificationFilter)
+        private static let magnificationFilterGetter = #selector(getter: CALayer.magnificationFilter)
+
+        // These read the NSString CALayer returns, without bridging it to a Swift String.
+        var contentsGravityName: NSString? { string(Self.contentsGravityGetter) }
+        var minificationFilterName: NSString? { string(Self.minificationFilterGetter) }
+        var magnificationFilterName: NSString? { string(Self.magnificationFilterGetter) }
+
+        private func string(_ getter: Selector) -> NSString? {
+            guard let object = perform(getter)?.takeUnretainedValue() else { return nil }
+            return unsafeDowncast(object, to: NSString.self)
+        }
 
         /// Calls `body` with each sublayer, read through the public getter as the array CALayer returns, without
         /// bridging it to a Swift Array.

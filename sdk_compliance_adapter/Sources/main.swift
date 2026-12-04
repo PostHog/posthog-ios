@@ -181,6 +181,7 @@ app.post("init") { req async throws -> Response in
     // Tear down any previous SDK instance. setup() is a no-op while the singleton
     // is already enabled, so without this the first test's config (token, host)
     // would freeze for every subsequent test. close() is a no-op if not enabled.
+    RequestInterceptor.fenceOffCurrentSDK()
     PostHogSDK.shared.close()
     clearPostHogStorage()
 
@@ -229,6 +230,7 @@ app.post("init") { req async throws -> Response in
     // Configure custom URLSession with our RequestInterceptor
     let sessionConfig = URLSessionConfiguration.default
     sessionConfig.protocolClasses = [RequestInterceptor.self]
+    sessionConfig.httpAdditionalHeaders = [RequestInterceptor.generationHeader: String(RequestInterceptor.generation)]
     config.urlSessionConfiguration = sessionConfig
 
     print("[ADAPTER] Config - flushAt: \(config.flushAt), flushInterval: \(config.flushIntervalSeconds)s")
@@ -560,6 +562,7 @@ app.post("reset") { req async throws -> Response in
     // harness's per-test mock window just doesn't accommodate it: the reload
     // lands as an extra /flags in the next test ("Expected 0, got 1" lifecycle
     // failures). close() does no network I/O, which fits test teardown.
+    RequestInterceptor.fenceOffCurrentSDK()
     state.posthogSDK?.close()
     state.posthogSDK = nil
     clearPostHogStorage()

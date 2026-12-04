@@ -15,7 +15,8 @@
                 id: id,
                 name: surveyTranslation?.name ?? name,
                 questions: translatedQuestions,
-                appearance: appearance?.toDisplayAppearance(translation: surveyTranslation),
+                appearance: appearance?.toDisplayAppearance(translation: surveyTranslation)
+                    ?? surveyTranslation?.skipButtonText.nilIfBlank.map { PostHogDisplaySurveyAppearance(skipButtonText: $0) },
                 startDate: startDate,
                 endDate: endDate,
                 initialQuestionIndex: initialQuestionIndex
@@ -136,7 +137,8 @@
                 introScreenDescription: translation?.introScreenDescription ?? introScreenDescription,
                 introScreenDescriptionContentType: introScreenDescriptionContentType?.toDisplayContentType(),
                 introScreenButtonText: translation?.introScreenButtonText ?? introScreenButtonText,
-                position: position?.wireValue
+                position: position?.wireValue,
+                skipButtonText: translation?.skipButtonText.nilIfBlank ?? skipButtonText.nilIfBlank
             )
         }
     }

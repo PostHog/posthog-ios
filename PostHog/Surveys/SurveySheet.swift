@@ -209,6 +209,7 @@
         var submitButtonColor: Color
         var submitButtonText: String
         var submitButtonTextColor: Color
+        var skipButtonText: String = "Skip"
         var textColor: Color?
         var descriptionTextColor: Color
         var ratingButtonColor: Color?
@@ -248,6 +249,7 @@
                 submitButtonColor: colorFrom(css: appearance?.submitButtonColor, defaultColor: .black),
                 submitButtonText: appearance?.submitButtonText ?? "Submit",
                 submitButtonTextColor: colorFrom(css: appearance?.submitButtonTextColor, defaultColor: .white),
+                skipButtonText: appearance?.skipButtonText.nilIfBlank ?? "Skip",
                 textColor: colorFrom(css: appearance?.textColor),
                 descriptionTextColor: colorFrom(css: appearance?.descriptionTextColor, defaultColor: .secondaryLabel),
                 ratingButtonColor: colorFrom(css: appearance?.ratingButtonColor),

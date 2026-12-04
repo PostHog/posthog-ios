@@ -197,6 +197,50 @@
                 #expect(resolved.questions.allSatisfy { $0 == nil })
             }
 
+            @Test("blank skipButtonText translation is ignored", arguments: ["", "   "])
+            func blankSkipButtonTextTranslationIsIgnored(raw: String) throws {
+                let json: [String: Any] = [
+                    "id": "blank-skip-survey",
+                    "name": "Survey",
+                    "type": "popover",
+                    "questions": [["id": "q1", "type": "open", "question": "Question?"]],
+                    "appearance": ["skipButtonText": "Not now"],
+                    "translations": ["fr": ["skipButtonText": raw]],
+                    "start_date": "2025-01-16T22:23:38.805000Z",
+                ]
+                let data = try JSONSerialization.data(withJSONObject: json)
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+
+                let resolved = resolveSurveyTranslations(survey: survey, targetLanguage: "fr")
+                #expect(resolved.matchedKey == nil)
+
+                let display = survey.toDisplaySurvey(
+                    surveyTranslation: survey.translations?["fr"],
+                    questionTranslations: resolved.questions
+                )
+                #expect(display.appearance?.skipButtonText == "Not now")
+            }
+
+            @Test("skipButtonText translation applies when the survey has no appearance")
+            func skipButtonTextTranslationWithoutAppearance() throws {
+                let json: [String: Any] = [
+                    "id": "no-appearance-survey",
+                    "name": "Survey",
+                    "type": "popover",
+                    "questions": [["id": "q1", "type": "open", "question": "Question?"]],
+                    "translations": ["fr": ["skipButtonText": "Passer"]],
+                    "start_date": "2025-01-16T22:23:38.805000Z",
+                ]
+                let data = try JSONSerialization.data(withJSONObject: json)
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+                #expect(survey.appearance == nil)
+
+                let display = survey.toDisplaySurvey(surveyTranslation: survey.translations?["fr"])
+                #expect(display.appearance?.skipButtonText == "Passer")
+                #expect(display.appearance?.displayThankYouMessage == true)
+                #expect(survey.toDisplaySurvey().appearance == nil)
+            }
+
             private func decodeTranslationsFixture() throws -> PostHogSurvey {
                 let data = try loadFixture("fixture_survey_translations")
                 return try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
@@ -507,7 +551,8 @@
                             thankYouMessageCloseButtonText: nil,
                             introScreenHeader: nil,
                             introScreenDescription: nil,
-                            introScreenButtonText: nil
+                            introScreenButtonText: nil,
+                            skipButtonText: nil
                         )]
                     )
                 }
@@ -965,8 +1010,23 @@
                 #expect(display.appearance?.thankYouMessageHeader == "Merci!")
                 #expect(display.appearance?.introScreenHeader == "Bienvenue!")
                 #expect(display.appearance?.introScreenButtonText == "Commencer")
+                #expect(display.appearance?.skipButtonText == "Passer")
                 // introScreenDescription was not translated — falls back
                 #expect(display.appearance?.introScreenDescription == "Two quick questions.")
+            }
+
+            @Test("skipButtonText decodes from appearance and falls back when a translation omits it")
+            func skipButtonTextDecodesAndFallsBack() throws {
+                let data = try loadFixture("fixture_survey_translations")
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+                #expect(survey.appearance?.skipButtonText == "Skip")
+
+                let resolved = resolveSurveyTranslations(survey: survey, targetLanguage: "pt")
+                let display = survey.toDisplaySurvey(
+                    surveyTranslation: resolved.survey,
+                    questionTranslations: resolved.questions
+                )
+                #expect(display.appearance?.skipButtonText == "Skip")
             }
 
             @Test("display survey without translations renders original")

@@ -32,10 +32,11 @@
         "displayIntroScreen": true,
         "introScreenHeader": "Welcome!",
         "introScreenDescription": "Two quick questions.",
-        "introScreenButtonText": "Get started"
+        "introScreenButtonText": "Get started",
+        "skipButtonText": "Skip"
     },
     "translations": {
-        "fr": { "name": "Bonjour", "thankYouMessageHeader": "Merci!", "introScreenHeader": "Bienvenue!", "introScreenButtonText": "Commencer" },
+        "fr": { "name": "Bonjour", "thankYouMessageHeader": "Merci!", "introScreenHeader": "Bienvenue!", "introScreenButtonText": "Commencer", "skipButtonText": "Passer" },
         "pt": { "thankYouMessageHeader": "Obrigado" }
     },
     "start_date": "2025-01-16T22:23:38.805000Z"

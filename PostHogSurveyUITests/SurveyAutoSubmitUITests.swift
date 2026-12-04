@@ -73,8 +73,10 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Other:")).firstMatch.tap()
         let input = app.textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
         input.typeText("Georgia input")
-        XCTAssertTrue(continueButton.isEnabled)
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: continueButton)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
 
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "survey-font-georgia"

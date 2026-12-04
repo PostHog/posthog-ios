@@ -160,7 +160,8 @@
 
             let result = try await captureStars(fixture)
             let pixels = try expectFullyMasked(result)
-            #expect(result.inlineRegionCount == 2)
+            // The fields, and the empty field's placeholder label, which the walk reaches through the field's subviews.
+            #expect(result.inlineRegionCount == 3)
             #expect(pixels.count(in: secure.frame, where: Self.isStar) > 20)
             #expect(pixels.count(in: empty.frame, where: Self.isStar) > 20)
         }

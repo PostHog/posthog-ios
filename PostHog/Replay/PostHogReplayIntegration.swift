@@ -1173,6 +1173,8 @@
             if let textField = view as? UITextField {
                 if isTextFieldSensitive(textField) {
                     maskableWidgets.append(.init(view, in: window))
+                    // an unclipped subview can draw outside the text field's mask
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
                     return
                 }
             }
@@ -1669,7 +1671,9 @@
         private func isTextViewSensitive(_ view: UITextView) -> Bool {
             // textStorage rather than attributedText, which copies the whole text.
             // A content transition keeps drawing cleared text, as for labels.
-            ((isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
+            // Sensitive types are masked even when empty: autofill can fill them before the frame renders.
+            view.isSensitiveText()
+                || (isTextInputSensitive(view) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.textStorage)
         }
 
@@ -1678,7 +1682,8 @@
         }
 
         private func isTextFieldSensitive(_ view: UITextField) -> Bool {
-            (isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || hasText(view.placeholder))
+            // Masked even when empty: autofill can fill the field after the mask rects are measured but before the frame renders.
+            isTextInputSensitive(view) || view.isSensitiveText()
         }
 
         /// Image attachments in text are drawn by the label or text view itself, with no image view to

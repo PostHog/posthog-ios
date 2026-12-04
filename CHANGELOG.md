@@ -1,5 +1,38 @@
 ## Next
 
+## 4.2.8
+
+### Patch Changes
+
+- 00dee6a: Session replay now masks sensitive text fields even when they are empty. A field is sensitive when `maskAllTextInputs` is on, it uses secure entry, or it has a sensitive content type such as email or password. Before, an empty field with no placeholder was left unmasked, so autofill that filled it after the masks were measured, but before the screenshot was rendered, could show credentials in the recording. Empty text views with secure entry or a sensitive content type are now masked for the same reason.
+- 7675cc6: Avoid main-thread hangs on macOS when storage excludes files from backup. Storage writes no longer set `isExcludedFromBackup` on each file; the already-excluded SDK folder covers them. Setup now sets the folder flag only when it is missing. Setting the flag makes a synchronous Spotlight (`mds`) call that could block `setup()`, `register()` and other storage writes for seconds.
+
+## 4.2.7
+
+### Patch Changes
+
+- 3d452dc: Fix `$feature_flag_called` never being sent for a flag that was read while opted out: the read no longer marks the flag as reported, so the first read after `optIn()` sends the event.
+
+## 4.2.6
+
+### Patch Changes
+
+- 31abf4f: Keep ingestion inputs (`$geoip_disable`, `$ip`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra`) and session-initial properties (`$device_type`, `$browser`, `$browser_version`, `$os`, `$viewport_width`, `$viewport_height`, `$current_url` and `$pathname`) on minimal `$feature_flag_called` events whenever the event carries them. Apps that set `disableGeoIp` no longer get GeoIP enrichment on minimal events, and a minimal event that starts a session no longer blanks the session's initial device properties.
+  
+  Minimal events also keep every campaign and click-id param that posthog-js keeps (`gclsrc`, `dclid`, `gbraid`, `wbraid`, `msclkid`, `twclid`, `li_fat_id`, `igshid`, `ttclid`, `rdt_cid`, `epik`, `qclid`, `sccid`, `oppref`, `bfcid`, `irclid` and `_kx`), plus `locally_evaluated`, `$is_server` and `$release_id`. A session that starts with a flag call keeps its attribution when the app registers those params.
+
+## 4.2.5
+
+### Patch Changes
+
+- 8d0d379: Serialize `Set` and `NSSet` event property values as JSON arrays instead of dropping the property, including when a set is nested inside a dictionary or array
+
+## 4.2.4
+
+### Patch Changes
+
+- d2a635d: `upload-symbols.sh` uploads dSYMs with hog, PostHog's new CLI, and falls back to posthog-cli when hog isn't installed, with a warning that posthog-cli is deprecated. hog reads the `POSTHOG_CLI_*` variables a build phase already sets when the matching `HOG_*` variable is unset, and the script warns to rename them. In CI that supports OIDC, the script suggests uploading with the job's token instead of a personal API key. See [moving from posthog-cli to hog](https://posthog.com/docs/cli/migrating).
+
 ## 4.2.3
 
 ### Patch Changes

@@ -47,6 +47,8 @@
         ) async throws {
             // A turn's first model call ends with its prompt; later calls in a tool loop end with
             // tool output.
+            model.tracker.callStarted()
+            defer { model.tracker.callFinished() }
             if let last = request.transcript.last, case .prompt = last {
                 model.tracker.turnStarted(promptId: last.id)
             }
@@ -75,6 +77,8 @@
         var includesSchemaInInstructions: Bool { base.includesSchemaInInstructions }
 
         @concurrent func call(arguments: Arguments) async throws -> Output {
+            tracker.callStarted()
+            defer { tracker.callFinished() }
             let call = tracker.toolStarted(name: name)
             do {
                 let output = try await base.call(arguments: arguments)

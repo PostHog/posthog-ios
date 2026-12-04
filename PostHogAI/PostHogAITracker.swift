@@ -34,6 +34,15 @@
         private var turnSpans: [String: TurnSpan] = [:]
         private var currentSpan: TurnSpan?
         private var lastError: Error?
+        /// Model and tool calls that haven't returned yet. A turn isn't over while one is running,
+        /// even if the session briefly reports it isn't responding.
+        private var callsInFlight = 0
+        /// Holds the session while a turn runs. An app often lets go of a session as soon as its
+        /// call returns, before the session's last change reaches the tracker; without this, that
+        /// turn would never be captured.
+        private var activeSession: LanguageModelSession?
+
+        private weak var session: LanguageModelSession?
 
         private var observation: ObservationTracking.Token?
 
@@ -42,6 +51,7 @@
         private var scanned = 0
         private var tokenBaseline = TokenCounts()
         private var turn: Turn?
+        private var finishDeferred = false
 
         private struct Turn {
             let promptIndex: Int
@@ -107,21 +117,40 @@
                 self.scanned = entries
                 self.tokenBaseline = tokens
             }
+            self.session = session
             // Called after each change, possibly on several threads at once. Reading the properties
             // here is what keeps them observed; the state itself is read again on the queue, so
             // updates are applied in order and the last change of a turn is never missed.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
                 _ = (session.isResponding, session.transcript.count, session.usage)
-                self.queue.async { [weak self, weak session] in
-                    guard let self, let session else { return }
-                    self.update(responding: session.isResponding, entries: Array(session.transcript),
-                                tokens: TokenCounts(session.usage), now: .now)
-                }
+                self.scheduleUpdate()
             }
         }
 
+        private func scheduleUpdate(after delay: DispatchTimeInterval? = nil, force: Bool = false) {
+            let work = { [weak self] in
+                guard let self, let session = self.session else { return }
+                self.update(responding: session.isResponding, entries: Array(session.transcript),
+                            tokens: TokenCounts(session.usage), now: .now, force: force)
+            }
+            if let delay { queue.asyncAfter(deadline: .now() + delay, execute: work) } else { queue.async(execute: work) }
+        }
+
         // MARK: - Called by the wrapped model and tools
+
+        func callStarted() {
+            lock.withLock {
+                callsInFlight += 1
+                if activeSession == nil { activeSession = session }
+            }
+        }
+
+        func callFinished() {
+            lock.withLock { callsInFlight -= 1 }
+            // The session may report its last change before this call returns.
+            scheduleUpdate()
+        }
 
         func turnStarted(promptId: String) {
             lock.withLock {
@@ -173,7 +202,9 @@
 
         // MARK: - Watching the session
 
-        private func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
+        private func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant,
+                            force: Bool = false)
+        {
             if entries.count < scanned {
                 // The framework removed a failed turn's entries.
                 turn?.failed = true
@@ -195,13 +226,27 @@
             scanned = entries.count
             if turn?.failed == false { turn?.entries = entries }
 
-            guard !responding else { return }
+            guard !responding, lock.withLock({ callsInFlight }) == 0 else { return }
+            if let current = turn, tokens == tokenBaseline, !force,
+               lock.withLock({ lastError == nil && turnSpans[current.promptId] != nil })
+            {
+                // The model ran without error, but its usage hasn't reached the session yet, as when
+                // the session rejects a second prompt mid-turn and reports it isn't responding.
+                // Wait for the next change, or finish without tokens if none comes.
+                if !finishDeferred {
+                    finishDeferred = true
+                    scheduleUpdate(after: .milliseconds(500), force: true)
+                }
+                return
+            }
+            finishDeferred = false
             if let current = turn {
                 finish(current, entries: current.entries, tokens: tokens, now: now)
                 turn = nil
             } else {
                 finishUnseenTurn(tokens: tokens, now: now)
             }
+            lock.withLock { activeSession = nil }
         }
 
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {

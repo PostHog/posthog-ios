@@ -276,6 +276,50 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A turn is captured even when the app lets go of the session as soon as the call returns")
+        func sessionReleasedRightAfterTurn() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            do {
+                let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
+                for try await _ in session.streamResponse(to: "Hi") {}
+            }
+            do {
+                let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: true)
+                _ = try? await session.respond(to: "Hi")
+            }
+            do {
+                let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk,
+                                                   postHogPrivacyMode: true)
+                _ = try? await session.respond(to: "Temperature in Lisbon?")
+            }
+
+            let generations = try await events.wait(for: "$ai_generation", count: 3)
+            #expect(generations.map { $0["$ai_error"] as? String } == [nil, "ProviderRefused", "Down"])
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [5, 0, 40])
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A prompt the session rejects while it's still responding doesn't end the running turn")
+        func rejectedConcurrentPrompt() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
+
+            let first = Task { try await session.respond(to: "Hi") }
+            try await Task.sleep(for: .milliseconds(20))
+            await #expect(throws: (any Error).self) { try await session.respond(to: "Second") }
+            _ = try await first.value
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input_tokens"] as? Int == 5)
+            #expect(generation["$ai_output_tokens"] as? Int == 4)
+            #expect(generation["$ai_is_error"] == nil)
+            try await Task.sleep(for: .milliseconds(700))
+            #expect(events.all(named: "$ai_generation").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()

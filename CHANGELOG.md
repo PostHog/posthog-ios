@@ -1,5 +1,12 @@
 ## Next
 
+## 4.2.8
+
+### Patch Changes
+
+- 00dee6a: Session replay now masks sensitive text fields even when they are empty. A field is sensitive when `maskAllTextInputs` is on, it uses secure entry, or it has a sensitive content type such as email or password. Before, an empty field with no placeholder was left unmasked, so autofill that filled it after the masks were measured, but before the screenshot was rendered, could show credentials in the recording. Empty text views with secure entry or a sensitive content type are now masked for the same reason.
+- 7675cc6: Avoid main-thread hangs on macOS when storage excludes files from backup. Storage writes no longer set `isExcludedFromBackup` on each file; the already-excluded SDK folder covers them. Setup now sets the folder flag only when it is missing. Setting the flag makes a synchronous Spotlight (`mds`) call that could block `setup()`, `register()` and other storage writes for seconds.
+
 ## 4.2.7
 
 ### Patch Changes

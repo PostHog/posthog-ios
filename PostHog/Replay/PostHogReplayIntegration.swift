@@ -1358,26 +1358,28 @@
         }
 
         private func findMaskableWidgets(_ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ maskChildren: Bool, _ culled: Culled) {
+            // One read of the accessibility identifier and label answers both.
+            let marks = view.noMaskAndNoCapture()
             // Checked first so an explicit unmask wins over the sensitive-type early-returns
             // below, matching the modifier's precedence.
-            if view.isNoMask() {
+            if marks.noMask {
                 // Secure-entry fields stay masked even under an explicit unmask.
                 findSecureTextEntries(view, window, &maskableWidgets)
                 return
             }
 
             if let textView = view as? UITextView { // TextEditor, SwiftUI.TextEditorTextView, SwiftUI.UIKitTextView
-                if isTextViewSensitive(textView) {
+                if isTextViewSensitive(textView, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text view's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                     return
                 }
             }
 
             /// SwiftUI: `TextField`, `SecureField` will land here
             if let textField = view as? UITextField {
-                if isTextFieldSensitive(textField) {
+                if isTextFieldSensitive(textField, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text field's mask
                     findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
@@ -1401,10 +1403,10 @@
 
             /// SwiftUI: Some control images like the ones in `Picker` view may land here
             if let image = view as? UIImageView {
-                if isImageViewSensitive(image) || showsReplacedImage(image) {
+                if isImageViewSensitive(image, noCapture: marks.noCapture) || showsReplacedImage(image, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // subviews can draw outside the image view's bounds, so its mask may not cover them
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                     return
                 }
             }
@@ -1435,10 +1437,10 @@
             }
 
             if let label = view as? UILabel { // Text, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
-                if isLabelSensitive(label) {
+                if isLabelSensitive(label, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the label's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                     return
                 }
             }
@@ -1446,7 +1448,7 @@
             if let webView = view as? WKWebView { // Link, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
                 // since we cannot mask the webview content, if masking texts or images are enabled
                 // we mask the whole webview as well
-                if isAnyInputSensitive(webView) {
+                if isAnyInputSensitive(noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1454,26 +1456,26 @@
 
             // Compose Multiplatform draws text fields, text and images into one surface with no UIKit
             // view per element, so like a web view, mask the whole of it
-            if Self.isComposeMultiplatformView(type(of: view)), isAnyInputSensitive(view) {
+            if Self.isComposeMultiplatformView(type(of: view)), isAnyInputSensitive(noCapture: marks.noCapture) {
                 maskableWidgets.append(.init(view, in: window))
                 // an unclipped subview, such as a UIKit interop view, can draw outside the view's mask
-                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                 return
             }
 
             /// SwiftUI: `SwiftUI.UIKitIconPreferringButton` and other subclasses will land here
             if let button = view as? UIButton {
-                if isButtonSensitive(button) {
+                if isButtonSensitive(button, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // title and image insets can lay the button's subviews out past its bounds
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                     return
                 }
             }
 
             /// SwiftUI: `Toggle` (no text, labels are just rendered to Text (swiftUIImageTypes))
             if let theSwitch = view as? UISwitch {
-                if isSwitchSensitive(theSwitch) {
+                if isSwitchSensitive(theSwitch, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1493,7 +1495,7 @@
 
             /// SwiftUI: `Picker` with .pickerStyle(.wheel) will land here
             if let picker = view as? UIPickerView {
-                if isTextInputSensitive(picker), !hasSubViews {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(picker, in: window))
                     return
                 }
@@ -1501,7 +1503,7 @@
 
             /// SwiftUI: Text based views like `Text`, `Button`, `TextEditor`
             if swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) {
-                if isTextInputSensitive(view), !hasSubViews {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1509,14 +1511,14 @@
 
             /// SwiftUI: Image based views like `Image`, `AsyncImage`. (Note: We check the layer type here)
             if swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) {
-                if isSwiftUIImageSensitive(view), !hasSubViews {
+                if isSwiftUIImageSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
             }
 
             /// SwiftUI: `.drawingGroup()` and `Canvas` content (up to iOS 18)
-            if maskFlattenedContent(view, drawnBy: view, window, &maskableWidgets) { return }
+            if maskFlattenedContent(view, noCapture: marks.noCapture, window, &maskableWidgets) { return }
 
             // SwiftUI iOS 26 (new SwiftUI rendering engine in Xcode 26)
             //
@@ -1528,12 +1530,12 @@
             // I could not find a consistent pattern to limit this layer search approach,
             // so for iOS 26 we'll need to iterate over the view's sublayers as well to find maskable elements.
             if #available(iOS 26.0, *) {
-                findMaskableLayers(view.layer, view, window, &maskableWidgets, culled)
+                findMaskableLayers(view.layer, view, noCapture: marks.noCapture, window, &maskableWidgets, culled)
             }
 
             // this can be anything, so better to be conservative
             if swiftUIGenericTypes.contains(where: { view.isKind(of: $0) }), !isSwiftUILayerSafe(view.layer) {
-                if isTextInputSensitive(view), !hasSubViews {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1541,7 +1543,7 @@
 
             // Masked whole, even when it fills the window, and so is every descendant: an
             // unclipped descendant can draw outside the view's rect.
-            let maskDescendants = view.isNoCapture() || maskChildren
+            let maskDescendants = marks.noCapture || maskChildren
             if maskDescendants {
                 maskableWidgets.append(.init(view, in: window))
             }
@@ -1579,7 +1581,9 @@
         /// heuristics below inspect layers as well. (`.postHogMask()` regions are collected
         /// separately via the mask-reporter registry.)
         @available(iOS 26.0, *)
-        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled) {
+        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
+                                        _ culled: Culled)
+        {
             for sublayer in layer.sublayers ?? [] {
                 // Skip layers tagged with .postHogNoMask(), and layers the GPU capture left out of the frame
                 if sublayer.postHogNoMask || isCulled(sublayer, culled) {
@@ -1595,24 +1599,24 @@
 
                 // Text-based layers
                 if swiftUITextBasedViewTypes.contains(where: sublayer.isKind(of:)) {
-                    if isTextInputSensitive(view) {
+                    if isTextInputSensitive(noCapture: noCapture) {
                         maskableWidgets.append(.init(sublayer, in: window))
                     }
                 }
 
                 // Image layers
                 if swiftUIImageLayerTypes.contains(where: sublayer.isKind(of:)) {
-                    if isSwiftUIImageSensitive(view) {
+                    if isSwiftUIImageSensitive(noCapture: noCapture) {
                         maskableWidgets.append(.init(sublayer, in: window))
                     }
                 }
 
                 // `.drawingGroup()` and `Canvas` layers
-                maskFlattenedContent(sublayer, drawnBy: view, window, &maskableWidgets)
+                maskFlattenedContent(sublayer, noCapture: noCapture, window, &maskableWidgets)
 
                 // Recursively check sublayers
                 if let sublayers = sublayer.sublayers, !sublayers.isEmpty {
-                    findMaskableLayers(sublayer, view, window, &maskableWidgets, culled)
+                    findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
                 }
             }
         }
@@ -1863,40 +1867,40 @@
             image.imageAsset?.value(forKey: "_containingBundle") != nil
         }
 
-        private func isAnyInputSensitive(_ view: UIView) -> Bool {
-            isTextInputSensitive(view) || maskAllImages
+        private func isAnyInputSensitive(noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) || maskAllImages
         }
 
-        private func isTextInputSensitive(_ view: UIView) -> Bool {
-            maskAllTextInputs || view.isNoCapture()
+        private func isTextInputSensitive(noCapture: Bool) -> Bool {
+            maskAllTextInputs || noCapture
         }
 
-        private func isLabelSensitive(_ view: UILabel) -> Bool {
+        private func isLabelSensitive(_ view: UILabel, noCapture: Bool) -> Bool {
             // Cleared text stays on screen until the label redraws, and a content transition keeps drawing it after.
-            (isTextInputSensitive(view) && (hasText(view.text) || view.layer.needsDisplay() || view.layer.animatesContents(outside: [])))
+            (isTextInputSensitive(noCapture: noCapture) && (hasText(view.text) || view.layer.needsDisplay() || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.attributedText)
         }
 
-        private func isButtonSensitive(_ view: UIButton) -> Bool {
-            isTextInputSensitive(view) && hasText(view.titleLabel?.text)
+        private func isButtonSensitive(_ view: UIButton, noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) && hasText(view.titleLabel?.text)
         }
 
-        private func isTextViewSensitive(_ view: UITextView) -> Bool {
+        private func isTextViewSensitive(_ view: UITextView, noCapture: Bool) -> Bool {
             // textStorage rather than attributedText, which copies the whole text.
             // A content transition keeps drawing cleared text, as for labels.
             // Sensitive types are masked even when empty: autofill can fill them before the frame renders.
             view.isSensitiveText()
-                || (isTextInputSensitive(view) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
+                || (isTextInputSensitive(noCapture: noCapture) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.textStorage)
         }
 
-        private func isSwitchSensitive(_ view: UISwitch) -> Bool {
-            isTextInputSensitive(view) && hasText(view.title)
+        private func isSwitchSensitive(_ view: UISwitch, noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) && hasText(view.title)
         }
 
-        private func isTextFieldSensitive(_ view: UITextField) -> Bool {
+        private func isTextFieldSensitive(_ view: UITextField, noCapture: Bool) -> Bool {
             // Masked even when empty: autofill can fill the field after the mask rects are measured but before the frame renders.
-            isTextInputSensitive(view) || view.isSensitiveText()
+            isTextInputSensitive(noCapture: noCapture) || view.isSensitiveText()
         }
 
         /// Image attachments in text are drawn by the label or text view itself, with no image view to
@@ -1933,13 +1937,13 @@
             }
         }
 
-        private func isSwiftUIImageSensitive(_ view: UIView) -> Bool {
+        private func isSwiftUIImageSensitive(noCapture: Bool) -> Bool {
             // No way of checking if this is an asset image or not
             // No way of checking if there's actual content in the image or not
-            maskAllImages || view.isNoCapture()
+            maskAllImages || noCapture
         }
 
-        private func isImageViewSensitive(_ view: UIImageView) -> Bool {
+        private func isImageViewSensitive(_ view: UIImageView, noCapture: Bool) -> Bool {
             // UIKit can draw any of these depending on highlight and animation state, and an
             // animating view may have no `image`. Masking fails closed if any of them is private.
             let sources = [view.image, view.highlightedImage].compactMap { $0 }
@@ -1950,7 +1954,7 @@
             }
 
             // sensitive, regardless
-            if view.isNoCapture() {
+            if noCapture {
                 return true
             }
 
@@ -2380,8 +2384,8 @@
         /// Once replaced, the old contents can't be classified, so even a symbol swapped for another symbol is masked
         /// until the commit. An animation drawing an image the view no longer holds, such as a transition from it,
         /// counts too.
-        func showsReplacedImage(_ view: UIImageView) -> Bool {
-            guard view.isNoCapture() || maskAllImages else { return false }
+        func showsReplacedImage(_ view: UIImageView, noCapture: Bool) -> Bool {
+            guard noCapture || maskAllImages else { return false }
             if view.animatesReplacedImage {
                 return true
             }
@@ -2922,10 +2926,10 @@
         /// Main thread only.
         private static var composeViewClasses: [ObjectIdentifier: Bool] = [:]
 
-        /// Masks `content`, a view or a layer drawn by `view`, when it is a `.drawingGroup()` or `Canvas`
-        /// surface. Returns whether a mask was added.
+        /// Masks `content`, a view or a layer a view draws, when it is a `.drawingGroup()` or `Canvas` surface.
+        /// `noCapture` is whether that view is marked `ph-no-capture`. Returns whether a mask was added.
         @discardableResult
-        func maskFlattenedContent(_ content: NSObject, drawnBy view: UIView, _ window: UIWindow,
+        func maskFlattenedContent(_ content: NSObject, noCapture: Bool, _ window: UIWindow,
                                   _ maskableWidgets: inout [MaskedRegion]) -> Bool
         {
             guard Self.swiftUIFlattenedContentTypes.contains(where: content.isKind(of:)) else {
@@ -2934,7 +2938,7 @@
 
             // The flattened surface can't be inspected and may hold text, images or both,
             // so like a web view, mask the whole of it when either category is masked
-            guard isAnyInputSensitive(view) else {
+            guard isAnyInputSensitive(noCapture: noCapture) else {
                 return false
             }
 

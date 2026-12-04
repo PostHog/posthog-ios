@@ -182,12 +182,12 @@
          */
 
         /// `AsyncImage` and `Image`
-        private let swiftUIImageLayerTypes = [
+        private static let swiftUIImageLayerTypes = [
             "SwiftUI.ImageLayer",
         ].compactMap(NSClassFromString)
 
         /// `Text`, `Button`, `TextEditor` views
-        private let swiftUITextBasedViewTypes = (iOS26OnlyClassNames([
+        private static let swiftUITextBasedViewTypes = (iOS26OnlyClassNames([
             "_TtC7SwiftUIP33_863CCF9D49B535DAEB1C7D61BEE53B5914CGDrawingLayer", // Text, Button
         ]) + [
             "SwiftUI.CGDrawingView", // Text, Button
@@ -1357,7 +1357,9 @@
             return (hasText, hasGraphic)
         }
 
-        private func findMaskableWidgets(_ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ maskChildren: Bool, _ culled: Culled) {
+        private func findMaskableWidgets(_ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ maskChildren: Bool, _ culled: Culled,
+                                         _ candidates: LayerCandidates?)
+        {
             // One read of the accessibility identifier and label answers both.
             let marks = view.noMaskAndNoCapture()
             // Checked first so an explicit unmask wins over the sensitive-type early-returns
@@ -1372,7 +1374,7 @@
                 if isTextViewSensitive(textView, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text view's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
                     return
                 }
             }
@@ -1406,7 +1408,7 @@
                 if isImageViewSensitive(image, noCapture: marks.noCapture) || showsReplacedImage(image, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // subviews can draw outside the image view's bounds, so its mask may not cover them
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
                     return
                 }
             }
@@ -1440,7 +1442,7 @@
                 if isLabelSensitive(label, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the label's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
                     return
                 }
             }
@@ -1459,7 +1461,7 @@
             if Self.isComposeMultiplatformView(type(of: view)), isAnyInputSensitive(noCapture: marks.noCapture) {
                 maskableWidgets.append(.init(view, in: window))
                 // an unclipped subview, such as a UIKit interop view, can draw outside the view's mask
-                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
+                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
                 return
             }
 
@@ -1468,7 +1470,7 @@
                 if isButtonSensitive(button, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // title and image insets can lay the button's subviews out past its bounds
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
                     return
                 }
             }
@@ -1502,7 +1504,7 @@
             }
 
             /// SwiftUI: Text based views like `Text`, `Button`, `TextEditor`
-            if swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) {
+            if Self.swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) {
                 if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1510,7 +1512,7 @@
             }
 
             /// SwiftUI: Image based views like `Image`, `AsyncImage`. (Note: We check the layer type here)
-            if swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) {
+            if Self.swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) {
                 if isSwiftUIImageSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1530,7 +1532,7 @@
             // I could not find a consistent pattern to limit this layer search approach,
             // so for iOS 26 we'll need to iterate over the view's sublayers as well to find maskable elements.
             if #available(iOS 26.0, *) {
-                findMaskableLayers(view.layer, view, noCapture: marks.noCapture, window, &maskableWidgets, culled)
+                findMaskableLayers(view.layer, view, noCapture: marks.noCapture, window, &maskableWidgets, culled, candidates)
             }
 
             // this can be anything, so better to be conservative
@@ -1548,18 +1550,18 @@
                 maskableWidgets.append(.init(view, in: window))
             }
 
-            findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskDescendants, culled)
+            findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskDescendants, culled, candidates)
         }
 
         private func findMaskableWidgets(inSubviewsOf view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
-                                         _ maskChildren: Bool, _ culled: Culled)
+                                         _ maskChildren: Bool, _ culled: Culled, _ candidates: LayerCandidates?)
         {
             for child in view.subviews {
                 if !child.isVisibleForMasking() || isCulled(child.layer, culled) {
                     continue
                 }
 
-                findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled)
+                findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates)
             }
         }
 
@@ -1597,28 +1599,80 @@
                     continue
                 }
 
-                // Text-based layers
-                if swiftUITextBasedViewTypes.contains(where: sublayer.isKind(of:)) {
-                    if isTextInputSensitive(noCapture: noCapture) {
-                        maskableWidgets.append(.init(sublayer, in: window))
-                    }
-                }
+                findMaskableLayers(at: sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+            }
+        }
 
-                // Image layers
-                if swiftUIImageLayerTypes.contains(where: sublayer.isKind(of:)) {
-                    if isSwiftUIImageSensitive(noCapture: noCapture) {
-                        maskableWidgets.append(.init(sublayer, in: window))
-                    }
-                }
+        /// One layer `findMaskableLayers` visits, and its sublayers.
+        @available(iOS 26.0, *)
+        private func findMaskableLayers(at sublayer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow,
+                                        _ maskableWidgets: inout [MaskedRegion], _ culled: Culled)
+        {
+            maskLayerIfSensitive(sublayer, noCapture: noCapture, window, &maskableWidgets)
+            if let sublayers = sublayer.sublayers, !sublayers.isEmpty {
+                findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+            }
+        }
 
-                // `.drawingGroup()` and `Canvas` layers
-                maskFlattenedContent(sublayer, noCapture: noCapture, window, &maskableWidgets)
-
-                // Recursively check sublayers
-                if let sublayers = sublayer.sublayers, !sublayers.isEmpty {
-                    findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+        @available(iOS 26.0, *)
+        private func maskLayerIfSensitive(_ sublayer: CALayer, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion]) {
+            // Text-based layers
+            if Self.swiftUITextBasedViewTypes.contains(where: sublayer.isKind(of:)) {
+                if isTextInputSensitive(noCapture: noCapture) {
+                    maskableWidgets.append(.init(sublayer, in: window))
                 }
             }
+
+            // Image layers
+            if Self.swiftUIImageLayerTypes.contains(where: sublayer.isKind(of:)) {
+                if isSwiftUIImageSensitive(noCapture: noCapture) {
+                    maskableWidgets.append(.init(sublayer, in: window))
+                }
+            }
+
+            // `.drawingGroup()` and `Canvas` layers
+            maskFlattenedContent(sublayer, noCapture: noCapture, window, &maskableWidgets)
+        }
+
+        /// `findMaskableLayers` over what the GPU mirror's walk recorded under `layer`, a view's layer, or live when it
+        /// recorded nothing there.
+        @available(iOS 26.0, *)
+        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
+                                        _ culled: Culled, _ candidates: LayerCandidates?)
+        {
+            guard let recorded = candidates?[ObjectIdentifier(layer)] else {
+                findMaskableLayers(layer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+                return
+            }
+            #if TESTING
+                let first = maskableWidgets.count
+            #endif
+            for candidate in recorded {
+                switch candidate {
+                case let .layer(sublayer):
+                    if !isUnderNoMask(sublayer, below: layer) { maskLayerIfSensitive(sublayer, noCapture: noCapture, window, &maskableWidgets) }
+                case let .subtree(sublayer):
+                    if !isUnderNoMask(sublayer, below: layer) { findMaskableLayers(at: sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled) }
+                }
+            }
+            #if TESTING
+                var live: [MaskedRegion] = []
+                findMaskableLayers(layer, view, noCapture: noCapture, window, &live, culled)
+                if !maskableWidgets[first...].map(\.owner).elementsEqual(live.map(\.owner)) {
+                    assertionFailure("The layers the mirror walk recorded under \(layer) mask differently from findMaskableLayers")
+                }
+            #endif
+        }
+
+        /// Whether `layer`, or a layer between it and `owner`, is tagged `.postHogNoMask()`: `findMaskableLayers` skips it
+        /// with its subtree.
+        private func isUnderNoMask(_ layer: CALayer, below owner: CALayer) -> Bool {
+            var current: CALayer? = layer
+            while let candidate = current, candidate !== owner {
+                if candidate.postHogNoMask { return true }
+                current = candidate.superlayer
+            }
+            return false
         }
 
         func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
@@ -1653,9 +1707,10 @@
         /// yet — the caller must skip the frame rather than capture it under-masked.
         /// `portalSources` are views a GPU capture also draws through a portal: they're masked wherever they sit,
         /// culled or not, outside a cover too, and the whole portal is masked where it shows them unless the source is clean.
-        /// `containsAppDefinedLayer` is the window layer's, when a GPU capture's walk already found it.
+        /// `containsAppDefinedLayer` is the window layer's, when a GPU capture's walk already found it, and
+        /// `layerCandidates` what that walk found for `findMaskableLayers`.
         func collectMaskedRegions(in window: UIWindow, culledLayers: Culled = [], portalSources: [PostHogPortalSource] = [],
-                                  containsAppDefinedLayer: Bool? = nil) -> [MaskedRegion]?
+                                  containsAppDefinedLayer: Bool? = nil, layerCandidates: LayerCandidates? = nil) -> [MaskedRegion]?
         {
             guard !window.hasCameraForReplay() else {
                 return nil
@@ -1669,12 +1724,16 @@
             // Under an app-defined layer, masks come from the model, which runs ahead of what's drawn until Core
             // Animation commits. A capture outside the run-loop opportunity (the bridge)
             // can land mid-turn, so commit first; at the opportunity there's nothing left to commit.
-            if containsAppDefinedLayer ?? window.layer.containsAppDefinedLayer {
+            let hasAppDefinedLayer = containsAppDefinedLayer ?? window.layer.containsAppDefinedLayer
+            if hasAppDefinedLayer {
                 CATransaction.flush()
             }
             guard !window.hasUnreadablePresentationForReplay() else {
                 return nil
             }
+            // App code that can change the tree after the mirror walked it, in `build`'s commit, runs only through an
+            // app-defined layer class.
+            let candidates = hasAppDefinedLayer ? nil : layerCandidates
 
             // A cover such as a SwiftUI `fullScreenCover` leaves the screen it hides attached to
             // the window, and rects from that screen would be redacted over the cover's own
@@ -1698,7 +1757,7 @@
             }
 
             var maskableWidgets: [MaskedRegion] = []
-            findMaskableWidgets(under: cover, in: window, &maskableWidgets, culledLayers)
+            findMaskableWidgets(under: cover, in: window, &maskableWidgets, culledLayers, candidates)
             if !portalSources.isEmpty {
                 let mainWalk = maskableWidgets + reporters
                 for (source, drawn) in zip(portalSources, drawn) {
@@ -2348,6 +2407,7 @@
                                    in window: UIWindow, mainWalk: [MaskedRegion]) -> [MaskedRegion]
         {
             var regions: [MaskedRegion] = []
+            // Live: the mirror recorded its candidates where the source sits, culled.
             findMaskableWidgets(under: source.view, in: window, &regions, [])
             // Rect pass only: the whole source, and the whole portal, are left to the black rects.
             if drawn.hasUnsettledReporters {
@@ -2857,9 +2917,12 @@
         /// `cover` when one holds it. The views between the window and the cover keep the masking
         /// rules for their subtree, and the cover sits inside that subtree, so the walk starting
         /// below them replays those rules first.
-        func findMaskableWidgets(under cover: UIView?, in window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled) {
+        /// `candidates`: what the GPU mirror's walk found under each view's layer, for `findMaskableLayers`.
+        func findMaskableWidgets(under cover: UIView?, in window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled,
+                                 _ candidates: LayerCandidates? = nil)
+        {
             guard let cover else {
-                findMaskableWidgets(window, window, &maskableWidgets, false, culled)
+                findMaskableWidgets(window, window, &maskableWidgets, false, culled, candidates)
                 return
             }
 
@@ -2882,7 +2945,7 @@
                 maskChildren = true
             }
 
-            findMaskableWidgets(cover, window, &maskableWidgets, maskChildren, culled)
+            findMaskableWidgets(cover, window, &maskableWidgets, maskChildren, culled, candidates)
         }
 
         /// The views from the window down to `cover`'s superview.
@@ -2969,7 +3032,7 @@
                 }
                 guard let viewClass else {
                     if isA(layerClass, Self.swiftUIFlattenedContentTypes) { return .opaque }
-                    return isA(layerClass, swiftUITextBasedViewTypes) ? .unreadableText : .container
+                    return isA(layerClass, Self.swiftUITextBasedViewTypes) ? .unreadableText : .container
                 }
                 if isA(viewClass, [UITextView.self]) { return .textView }
                 if isA(viewClass, [UITextField.self]) { return .textField }
@@ -2980,7 +3043,7 @@
                 {
                     return .opaque
                 }
-                return isA(viewClass, swiftUITextBasedViewTypes) ? .unreadableText : .container
+                return isA(viewClass, Self.swiftUITextBasedViewTypes) ? .unreadableText : .container
             }
         }
     #endif
@@ -2988,6 +3051,24 @@
     extension PostHogReplayIntegration {
         /// Source layers whose whole subtree the GPU capture left out of the frame being captured.
         typealias Culled = Set<ObjectIdentifier>
+
+        /// What `findMaskableLayers` visits under a view's layer, as the GPU mirror's walk found it, by that layer.
+        typealias LayerCandidates = [ObjectIdentifier: [LayerCandidate]]
+
+        enum LayerCandidate {
+            /// A layer of a class `findMaskableLayers` can mask.
+            case layer(CALayer)
+            /// A layer the walk didn't descend into: `findMaskableLayers` visits it and its sublayers live.
+            case subtree(CALayer)
+        }
+
+        /// The classes `findMaskableLayers` can mask, as the GPU mirror's walk matches them; nil before iOS 26, where it
+        /// doesn't run.
+        static let maskableLayerClassFilter: ((AnyClass) -> Bool)? = {
+            guard #available(iOS 26.0, *) else { return nil }
+            let types = swiftUITextBasedViewTypes + swiftUIImageLayerTypes + swiftUIFlattenedContentTypes
+            return { cls in (cls as? NSObject.Type).map { cls in types.contains { cls.isSubclass(of: $0) } } ?? false }
+        }()
 
         /// Whether `layer`'s pixels can't appear in the GPU-captured frame, so neither it nor anything under it
         /// needs a mask. Always false outside a GPU capture.
@@ -3204,8 +3285,9 @@
                 let maskingGeneration = currentMaskingGeneration
                 let regions = MaskedRegion.deferringRects {
                     collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
-                                         containsAppDefinedLayer: frame.containsAppDefinedLayer)
+                                         containsAppDefinedLayer: frame.containsAppDefinedLayer, layerCandidates: frame.layerCandidates)
                 }
+                frame.releaseLayerCandidates()
                 guard let regions else {
                     return .unsettled(frame)
                 }
@@ -3319,9 +3401,10 @@
 
             /// The mask walk of a GPU capture, between `build` and `freeze`, without inline masking.
             func maskableRects(for frame: PostHogGPUMirrorCapture.Frame, in window: UIWindow) -> GPUMaskWalk {
-                guard let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
-                                                         containsAppDefinedLayer: frame.containsAppDefinedLayer)
-                else {
+                let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                   containsAppDefinedLayer: frame.containsAppDefinedLayer, layerCandidates: frame.layerCandidates)
+                frame.releaseLayerCandidates()
+                guard let regions else {
                     return .skip
                 }
                 return leftOutCover(of: frame, in: window) ? .fallback : .rects(regions.map(\.rect))
@@ -3675,8 +3758,8 @@
                 let views: [AnyClass] = [UILabel.self, UITextField.self, UITextView.self, UIImageView.self, WKWebView.self, UISwitch.self,
                                          UIPickerView.self]
                     + [reactNativeTextView, reactNativeParagraphView, reactNativeImageView, reactNativeImageComponentView, reactNativeSvgView,
-                       systemSandboxedView].compactMap { $0 } + (swiftUITextBasedViewTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is UIView.Type }
-                let layers = (swiftUITextBasedViewTypes + swiftUIImageLayerTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is CALayer.Type }
+                       systemSandboxedView].compactMap { $0 } + (Self.swiftUITextBasedViewTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is UIView.Type }
+                let layers = (Self.swiftUITextBasedViewTypes + Self.swiftUIImageLayerTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is CALayer.Type }
                 return views.map { (view: $0, layer: CALayer.self) } + layers.map { (view: nil, layer: $0) }
             }
         }

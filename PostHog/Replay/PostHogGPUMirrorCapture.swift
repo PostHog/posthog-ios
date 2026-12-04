@@ -36,6 +36,9 @@
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window layer's `containsAppDefinedLayer` when the walk ran.
             let containsAppDefinedLayer: Bool
+            /// nil when `build` had no `maskableLayerClass`. Holds live layers, so it's let go on main, by
+            /// `releaseLayerCandidates`, `freeze` or `release`.
+            private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
             var rootCopy: MirrorNode? { stageLock.withLock { stage == .built ? rootNode : nil } }
             /// Held through the render, so a `release` on main waits for one in flight.
@@ -60,6 +63,12 @@
                 }
                 copies = walk.copies
                 containsAppDefinedLayer = walk.containsAppDefinedLayer
+                layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
+            }
+
+            /// Main thread.
+            func releaseLayerCandidates() {
+                layerCandidates = nil
             }
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
@@ -74,6 +83,7 @@
                     return true
                 }
                 guard sealed else { return }
+                layerCandidates = nil
                 copies.dropSources()
                 portalSources = []
                 // They hold no layers now, so they're freed off main, after the make.
@@ -150,6 +160,7 @@
                     return stage
                 }
                 guard previous != .released else { return }
+                layerCandidates = nil
                 copies = .init()
                 // Only `freeze` queues making layers.
                 guard previous != .built else { return }
@@ -194,6 +205,8 @@
             let copiesWithInitLayer: Bool
             let presentationSafe: Bool
             let isAppDefined: Bool
+            /// Whether the walk's `maskableLayerClass` matches; nil until a walk with one asks.
+            var isMaskableLayer: Bool?
         }
 
         /// A private CALayer property newer OSes draw with. Read and written through KVC, which CALayer answers for any
@@ -252,6 +265,8 @@
         fileprivate struct Walk {
             let scale: CGFloat
             let root: CALayer
+            /// Set when the walk records `layerCandidates`.
+            let maskableLayerClass: ((AnyClass) -> Bool)?
             var culled: Set<ObjectIdentifier> = []
             /// Each portal source the mirror draws, with the range of `copies` its portal's copy of the source holds.
             var portalSources: [(source: PostHogPortalSource, copies: Range<Int>)] = []
@@ -268,6 +283,16 @@
             /// `layer` and everything under it, which the walk doesn't visit.
             mutating func noteUnwalked(_ layer: CALayer) {
                 if !containsAppDefinedLayer, layer.containsAppDefinedLayer { containsAppDefinedLayer = true }
+            }
+
+            /// What `findMaskableLayers` visits under each view's layer the walk mirrors.
+            var candidates: PostHogLayerCandidateRecorder
+
+            init(scale: CGFloat, root: CALayer, maskableLayerClass: ((AnyClass) -> Bool)?) {
+                self.scale = scale
+                self.root = root
+                self.maskableLayerClass = maskableLayerClass
+                candidates = PostHogLayerCandidateRecorder(isRecording: maskableLayerClass != nil)
             }
         }
 
@@ -479,15 +504,18 @@
         /// mirror's nodes, without making layers or rendering. The mask walk runs between this and `freeze`, against
         /// the same presentation state.
         /// nil when no renderer could be created or nothing of the window renders.
-        /// `scale` is the output's pixels per point.
-        func build(window: UIWindow, scale: CGFloat) -> Frame? {
+        /// `scale` is the output's pixels per point. `maskableLayerClass` picks the layers the iOS 26 layer walk can mask,
+        /// for the frame to record where they sit; it must answer the same for a class on every build.
+        func build(window: UIWindow, scale: CGFloat,
+                   maskableLayerClass: ((AnyClass) -> Bool)? = PostHogReplayIntegration.maskableLayerClassFilter) -> Frame?
+        {
             let key = TargetKey(size: window.bounds.size, scale: scale)
             guard key.width > 0, key.height > 0, let target = targets[key] ?? makeAndInstallTarget(key) else { return nil }
 
             // Commits this turn's changes first: a layer that isn't animating is then presented where its model is, so
             // the mirror and the mask walk can read either.
             CATransaction.flush()
-            var walk = Walk(scale: scale, root: window.layer)
+            var walk = Walk(scale: scale, root: window.layer, maskableLayerClass: maskableLayerClass)
             walk.copies.reserve(lastCopyCount)
             // Explicit, so the layers made here from live ones (backdrops, glass panels) are committed by this thread.
             CATransaction.begin()
@@ -605,10 +633,12 @@
         private func mirror(_ source: CALayer, parent: Space, childSpace rootChildSpace: Space? = nil, throughPortal: Bool = false,
                             walk: inout Walk) -> MirrorNode?
         {
-            let info = classInfo(type(of: source))
+            let info = classInfo(type(of: source), maskableLayerClass: walk.maskableLayerClass)
             if info.isAppDefined { walk.containsAppDefinedLayer = true }
+            let candidateScope = walk.candidates.scope(of: source)
             if info.unmirrorable || !throughPortal && walk.hiddenSources.contains(ObjectIdentifier(source)) {
                 walk.noteUnwalked(source)
+                walk.candidates.recordUnwalked(source, scope: candidateScope)
                 return nil
             }
             // `build`'s commit puts a layer that isn't animating where its model is, so culling reads the model
@@ -649,12 +679,15 @@
             if info.portal {
                 // Its own sublayers aren't walked, and its mask only when the portal is drawn.
                 walk.noteUnwalked(source)
+                walk.candidates.recordUnwalked(source, scope: candidateScope)
                 let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
                 return mirrorPortal(source, presentation: presentation, info: info, walk: &walk)
             }
 
             let firstCopy = walk.copies.count
+            let candidates = walk.candidates.begin(candidateScope, for: source, isMaskable: info.isMaskableLayer == true)
             let children = mirrorChildren(of: source, info: info, space: childSpace, walk: &walk)
+            walk.candidates.end(candidates, for: source, culled: !ownVisible && children.isEmpty)
             if !ownVisible, children.isEmpty {
                 walk.culled.insert(ObjectIdentifier(source))
                 source.mask.map { walk.noteUnwalked($0) }
@@ -715,7 +748,10 @@
             let id = ObjectIdentifier(source)
             let firstCopy = walk.copies.count
             walk.portalsInProgress.insert(id)
+            let records = walk.candidates.isRecording
+            walk.candidates.isRecording = false
             let content = mirror(source, parent: .unknown, throughPortal: true, walk: &walk)
+            walk.candidates.isRecording = records
             walk.portalsInProgress.remove(id)
             guard let content else { return nil }
             let copies = firstCopy ..< walk.copies.count
@@ -798,7 +834,10 @@
             guard let mask = source.mask else { return }
             // A mask that renders nothing (hidden, transparent) shows nothing of the layer. The copy is hidden
             // rather than left out, since a portal hiding its source may already hold it.
+            let records = walk.candidates.isRecording
+            walk.candidates.isRecording = false
             copy.mask = mirror(mask, parent: .unknown, walk: &walk)
+            walk.candidates.isRecording = records
             if copy.mask == nil { copy.isHidden = true }
         }
 
@@ -1031,21 +1070,26 @@
             return copy
         }
 
-        private func classInfo(_ cls: AnyClass) -> ClassInfo {
+        private func classInfo(_ cls: AnyClass, maskableLayerClass: ((AnyClass) -> Bool)?) -> ClassInfo {
             let key = ObjectIdentifier(cls)
-            if let cached = classInfoCache[key] { return cached }
-            let chain = Self.classChain(cls)
-            let info = ClassInfo(kind: MirrorNode.kind(ofClassChain: chain),
-                                 unmirrorable: chain.contains { Self.unmirrorableClasses.contains($0) },
-                                 portal: chain.contains(Self.portalClass),
-                                 glassShape: chain.contains(Self.glassShapeClass),
-                                 signedDistanceField: chain.contains { $0.hasPrefix(Self.signedDistanceFieldPrefix) },
-                                 metal: chain.contains("CAMetalLayer"),
-                                 copiesWithInitLayer: chain.contains { Self.initLayerClasses.contains($0) },
-                                 presentationSafe: Self.isPresentationSafe(cls),
-                                 isAppDefined: CALayer.isAppDefined(cls))
+            if let cached = classInfoCache[key], cached.isMaskableLayer != nil || maskableLayerClass == nil { return cached }
+            var info = classInfoCache[key] ?? makeClassInfo(cls)
+            info.isMaskableLayer = maskableLayerClass?(cls)
             classInfoCache[key] = info
             return info
+        }
+
+        private func makeClassInfo(_ cls: AnyClass) -> ClassInfo {
+            let chain = Self.classChain(cls)
+            return ClassInfo(kind: MirrorNode.kind(ofClassChain: chain),
+                             unmirrorable: chain.contains { Self.unmirrorableClasses.contains($0) },
+                             portal: chain.contains(Self.portalClass),
+                             glassShape: chain.contains(Self.glassShapeClass),
+                             signedDistanceField: chain.contains { $0.hasPrefix(Self.signedDistanceFieldPrefix) },
+                             metal: chain.contains("CAMetalLayer"),
+                             copiesWithInitLayer: chain.contains { Self.initLayerClasses.contains($0) },
+                             presentationSafe: Self.isPresentationSafe(cls),
+                             isAppDefined: CALayer.isAppDefined(cls))
         }
 
         /// The names of `cls` and its superclasses, matched by name since most are private.

@@ -14,183 +14,274 @@
 
     @Suite(.serialized) struct PostHogAITests {
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("A tool-loop turn reports the tokens of every model call, not just the last")
-        func toolLoopTokens() async throws {
-            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.")
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: false, extra: nil)
+        @Test("A tool-loop turn is one generation with every model call's tokens, plus a span for the tool")
+        func toolLoopTurn() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.",
+                                               postHog: sdk, postHogModelOverride: "fake", postHogProviderOverride: "test")
+
             let response = try await session.respond(to: "Temperature in Lisbon?")
-            let props = turn.properties(session: session, error: nil)
 
             // Two model calls: 40 + 12 input, 6 + 3 output. Response.usage only has the second.
             #expect(response.usage.input.totalTokenCount == 12)
-            #expect(props["$ai_input_tokens"] as? Int == 52)
-            #expect(props["$ai_output_tokens"] as? Int == 9)
-            #expect(props["$ai_cache_read_input_tokens"] as? Int == 4)
-            #expect(props["$ai_cache_reporting_exclusive"] as? Bool == false)
-            #expect(props["$ai_reasoning_tokens"] as? Int == 1)
-            let tool = try #require((props["$ai_tools"] as? [[String: Any]])?.first)
-            #expect(tool["type"] as? String == "function")
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input_tokens"] as? Int == 52)
+            #expect(generation["$ai_output_tokens"] as? Int == 9)
+            #expect(generation["$ai_cache_read_input_tokens"] as? Int == 4)
+            #expect(generation["$ai_cache_reporting_exclusive"] as? Bool == false)
+            #expect(generation["$ai_reasoning_tokens"] as? Int == 1)
+            #expect(generation["$ai_model"] as? String == "fake")
+            #expect(generation["$ai_provider"] as? String == "test")
+            #expect(generation["$ai_latency"] is Double)
+            #expect(generation["$ai_time_to_first_token"] is Double)
+            #expect(generation["$ai_tools_called"] as? String == "getTemperature")
+            #expect(generation["$ai_tool_call_count"] as? Int == 1)
+            #expect(generation["$ai_is_error"] == nil)
+            let tool = try #require((generation["$ai_tools"] as? [[String: Any]])?.first)
             let function = try #require(tool["function"] as? [String: Any])
             #expect(function["name"] as? String == "getTemperature")
-            #expect(function["description"] as? String == "Returns the temperature in Celsius for a city.")
-            let parameters = try #require(function["parameters"] as? [String: Any])
-            #expect(parameters["required"] as? [String] == ["city"])
-            #expect((parameters["properties"] as? [String: Any])?["city"] != nil)
-            #expect(props["$ai_model"] as? String == "fake")
-            #expect(props["$ai_provider"] as? String == "test")
-            #expect(props["$ai_trace_id"] is String)
-            #expect(props["$ai_latency"] is Double)
-            #expect(props["$ai_is_error"] == nil)
+            #expect((function["parameters"] as? [String: Any])?["required"] as? [String] == ["city"])
+
+            let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_span_name"] as? String == "getTemperature")
+            #expect(span["$ai_span_type"] as? String == "tool")
+            #expect(span["$ai_latency"] is Double)
+            #expect(span["$ai_trace_id"] as? String == generation["$ai_trace_id"] as? String)
+            #expect(span["$ai_parent_id"] as? String == generation["$ai_span_id"] as? String)
+            #expect(span["$ai_is_error"] == nil)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Input is the conversation up to the prompt; output is everything the turn added after it")
-        func messages() async throws {
-            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.")
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: false, extra: nil)
-            _ = try await session.respond(to: "Temperature in Lisbon?")
-            let props = turn.properties(session: session, error: nil)
+        @Test("Privacy mode, on by default, leaves out messages, tool arguments and tool results")
+        func privacyMode() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.", postHog: sdk)
 
-            let input = try #require(props["$ai_input"] as? [[String: Any]])
+            _ = try await session.respond(to: "Secret")
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input"] == nil)
+            #expect(generation["$ai_output_choices"] == nil)
+            #expect(generation["$ai_input_tokens"] as? Int == 52)
+            let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_input_state"] == nil)
+            #expect(span["$ai_output_state"] == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("With privacy mode off, input is the conversation up to the prompt and output is what the turn added")
+        func messages() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.",
+                                               postHog: sdk, postHogPrivacyMode: false)
+
+            _ = try await session.respond(to: "Temperature in Lisbon?")
+
+            let generation = try await events.wait(for: "$ai_generation")
+            let input = try #require(generation["$ai_input"] as? [[String: Any]])
             #expect(input.map { $0["role"] as? String } == ["system", "user"])
             #expect(input.last?["content"] as? String == "Temperature in Lisbon?")
-
-            let output = try #require(props["$ai_output_choices"] as? [[String: Any]])
+            let output = try #require(generation["$ai_output_choices"] as? [[String: Any]])
             #expect(output.map { $0["role"] as? String } == ["assistant", "tool", "assistant"])
-            let call = try #require((output.first?["tool_calls"] as? [[String: Any]])?.first?["function"] as? [String: Any])
-            #expect(call["name"] as? String == "getTemperature")
             #expect(output[1]["tool_call_id"] as? String == "call-1")
             #expect(output.last?["content"] as? String == "It is fine.")
+            let span = try await events.wait(for: "$ai_span")
+            #expect((span["$ai_input_state"] as? String)?.contains("Lisbon") == true)
+            #expect(span["$ai_output_state"] as? String == "21")
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("A later turn counts only its own tokens and includes the earlier turns as input")
-        func secondTurn() async throws {
-            let session = LanguageModelSession(model: FakeModel())
-            _ = try await session.respond(to: "First")
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: false, extra: nil)
+        @Test("Back-to-back turns are separate generations in one trace, each with its own tokens")
+        func backToBackTurns() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.",
+                                               postHog: sdk, postHogPrivacyMode: false)
+
+            _ = try await session.respond(to: "Temperature in Lisbon?")
+            _ = try await session.respond(to: "And Porto?")
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [52, 12])
+            #expect(generations[0]["$ai_trace_id"] as? String == generations[1]["$ai_trace_id"] as? String)
+            #expect(generations[0]["$ai_span_id"] as? String != generations[1]["$ai_span_id"] as? String)
+            let input = try #require(generations[1]["$ai_input"] as? [[String: Any]])
+            #expect(input.last?["content"] as? String == "And Porto?")
+            #expect(input.count == 6)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A streamed turn reports the time to its first token")
+        func streamingTimeToFirstToken() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
+
+            for try await _ in session.streamResponse(to: "Hi") {}
+
+            let generation = try await events.wait(for: "$ai_generation")
+            let firstToken = try #require(generation["$ai_time_to_first_token"] as? Double)
+            let latency = try #require(generation["$ai_latency"] as? Double)
+            // The model waits 50 ms before its first chunk, then streams for about 40 ms more.
+            #expect(firstToken >= 0.04)
+            #expect(firstToken < latency)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A model error is reported with its type, even though the framework removes the failed turn")
+        func modelError() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk)
+
+            await #expect(throws: ProviderRefused.self) { try await session.respond(to: "Hi") }
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+            #expect(generation["$ai_error"] as? String == "ProviderRefused")
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("With privacy mode off, a model error is reported with its full description")
+        func modelErrorDescription() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: false)
+
+            await #expect(throws: ProviderRefused.self) { try await session.respond(to: "Hi") }
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect((generation["$ai_error"] as? String)?.contains("prompt echoed") == true)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A tool error is reported with the tool's own error on both the span and the generation")
+        func toolError() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk)
+
+            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Temperature in Lisbon?")
+            }
+
+            let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_is_error"] as? Bool == true)
+            #expect(span["$ai_error"] as? String == "Down")
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+            #expect(generation["$ai_error"] as? String == "Down")
+            #expect(generation["$ai_tools_called"] as? String == "getTemperature")
+            // The model call that asked for the tool still used tokens.
+            #expect(generation["$ai_input_tokens"] as? Int == 40)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Session properties and trace ID go on every event and override the built-in ones")
+        func propertiesAndTraceId() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], postHog: sdk,
+                                               postHogProperties: ["feature": "chat", "$ai_model": "custom"],
+                                               postHogTraceId: "conversation-1")
+
+            _ = try await session.respond(to: "Temperature in Lisbon?")
+
+            let generation = try await events.wait(for: "$ai_generation")
+            let span = try await events.wait(for: "$ai_span")
+            for event in [generation, span] {
+                #expect(event["feature"] as? String == "chat")
+                #expect(event["$ai_trace_id"] as? String == "conversation-1")
+            }
+            #expect(generation["$ai_model"] as? String == "custom")
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A session restored from a transcript captures only its new turns")
+        func restoredTranscript() async throws {
+            let earlier = LanguageModelSession(model: FakeModel())
+            _ = try await earlier.respond(to: "First")
+
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), transcript: earlier.transcript, postHog: sdk, postHogPrivacyMode: false)
             _ = try await session.respond(to: "Second")
-            let props = turn.properties(session: session, error: nil)
 
-            #expect(props["$ai_input_tokens"] as? Int == 12)
-            #expect(props["$ai_output_tokens"] as? Int == 3)
-            let input = try #require(props["$ai_input"] as? [[String: Any]])
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input_tokens"] as? Int == 12)
+            let input = try #require(generation["$ai_input"] as? [[String: Any]])
             #expect(input.map { $0["role"] as? String } == ["user", "assistant", "user"])
-            #expect(props["$ai_tools_called"] == nil)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(events.all(named: "$ai_generation").count == 1)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Turns of one session share a trace ID, and another session gets its own")
-        func traceIdPerSession() {
-            let session = LanguageModelSession(model: FakeModel())
-            let first = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
-            let second = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
-            let other = AIGenerationTurn(session: LanguageModelSession(model: FakeModel()), model: "fake", provider: "test",
-                                         privacyMode: true, extra: nil)
+        @Test("String and builder instructions work too")
+        func otherInitializers() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let fromString = LanguageModelSession(model: FakeModel(), instructions: "Be brief.", postHog: sdk, postHogPrivacyMode: false)
+            let fromBuilder = LanguageModelSession(model: FakeModel(), postHog: sdk, postHogPrivacyMode: false) {
+                "Be brief."
+            }
 
-            #expect(first.traceId == second.traceId)
-            #expect(first.traceId != other.traceId)
-            let props = first.properties(session: session, error: nil)
-            #expect(props["$ai_trace_id"] as? String == first.traceId)
-        }
+            _ = try await fromString.respond(to: "Hi")
+            _ = try await fromBuilder.respond(to: "Hi")
 
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Privacy mode leaves prompts and responses out but keeps the numbers and the names of tools called")
-        func privacyMode() async throws {
-            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.")
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
-            _ = try await session.respond(to: "Secret")
-            let props = turn.properties(session: session, error: nil)
-
-            #expect(props["$ai_input"] == nil)
-            #expect(props["$ai_output_choices"] == nil)
-            #expect(props["$ai_input_tokens"] as? Int == 52)
-            #expect(props["$ai_tools_called"] as? String == "getTemperature")
-            #expect(props["$ai_tool_call_count"] as? Int == 1)
+            for generation in try await events.wait(for: "$ai_generation", count: 2) {
+                let input = try #require(generation["$ai_input"] as? [[String: Any]])
+                #expect(input.first?["content"] as? String == "Be brief.")
+            }
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("Generation options become model parameters")
         func modelParameters() async throws {
-            let session = LanguageModelSession(model: FakeModel())
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
-            _ = try await session.respond(to: "Hi", options: GenerationOptions(temperature: 0.3, maximumResponseTokens: 50))
-            let props = turn.properties(session: session, error: nil)
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), postHog: sdk)
 
-            let params = try #require(props["$ai_model_parameters"] as? [String: Any])
+            _ = try await session.respond(to: "Hi", options: GenerationOptions(temperature: 0.3, maximumResponseTokens: 50))
+
+            let generation = try await events.wait(for: "$ai_generation")
+            let params = try #require(generation["$ai_model_parameters"] as? [String: Any])
             #expect(params["temperature"] as? Double == 0.3)
             #expect(params["max_tokens"] as? Int == 50)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("capture sends one $ai_generation without content by default, passes the result through, and lets properties override")
-        func captureSendsEvent() async throws {
-            let (sdk, events) = makeSDK()
+        @Test("Apple's models get their PostHog names, and other models fall back to their type name")
+        func defaultNames() {
+            let apple = PostHogAITracker.defaultNames(for: SystemLanguageModel.default)
+            #expect(apple.model == "apple-foundation-model")
+            #expect(apple.provider == "apple")
+            let other = PostHogAITracker.defaultNames(for: FakeModel())
+            #expect(other.model == "FakeModel")
+            #expect(other.provider == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A session is released when the app lets go of it")
+        func sessionIsReleased() async throws {
+            let (sdk, _) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel())
-
-            let response = try await PostHogAI.capture(session, model: "fake", provider: "test",
-                                                       properties: ["feature": "chat", "$ai_trace_id": "conversation-1"], postHog: sdk)
-            {
-                try await session.respond(to: "Hi")
+            weak var released: LanguageModelSession?
+            do {
+                let session = LanguageModelSession(model: FakeModel(), postHog: sdk)
+                _ = try await session.respond(to: "Hi")
+                released = session
             }
-
-            #expect(response.content == "It is fine.")
-            let event = try await waitForEvent(events)
-            #expect(event.event == "$ai_generation")
-            #expect(event.properties["feature"] as? String == "chat")
-            #expect(event.properties["$ai_trace_id"] as? String == "conversation-1")
-            #expect(event.properties["$ai_output_tokens"] as? Int == 3)
-            #expect(event.properties["$ai_input"] == nil)
-            #expect(event.properties["$ai_output_choices"] == nil)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(released == nil)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("capture records a failed turn and rethrows the error")
-        func captureRecordsError() async throws {
-            let (sdk, events) = makeSDK()
-            defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()])
-
-            await #expect(throws: LanguageModelSession.ToolCallError.self) {
-                try await PostHogAI.capture(session, model: "fake", provider: "test", postHog: sdk) {
-                    try await session.respond(to: "Temperature in Lisbon?")
-                }
-            }
-            let event = try await waitForEvent(events)
-            #expect(event.properties["$ai_is_error"] as? Bool == true)
-            // Privacy mode is on by default, so only the error's type is sent.
-            #expect(event.properties["$ai_error"] as? String == "ToolCallError")
-            // The model call that asked for the tool still used tokens.
-            #expect(event.properties["$ai_input_tokens"] as? Int == 40)
-        }
-
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("With privacy mode off, $ai_error is the full error description")
-        func errorDescriptionWithoutPrivacyMode() async throws {
-            let session = LanguageModelSession(model: FakeModel())
-            let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: false, extra: nil)
-            let props = turn.properties(session: session, error: Leaky.rejected(prompt: "my secret"))
-
-            #expect(props["$ai_is_error"] as? Bool == true)
-            #expect((props["$ai_error"] as? String)?.contains("my secret") == true)
-        }
-
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("In privacy mode, $ai_error names the error's type and case but not its values or description",
-              arguments: [
-                  (Leaky.rejected(prompt: "my secret") as Error, "Leaky.rejected"),
-                  (Leaky.timedOut as Error, "Leaky"),
-                  (LeakyStruct(prompt: "my secret") as Error, "LeakyStruct"),
-              ])
-        func privateErrorSummary(error: Error, expected: String) {
-            #expect(AIGenerationTurn.privateErrorSummary(error) == expected)
-        }
-
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("capture sends the event to the AI endpoint")
-        func captureUsesAiLane() async throws {
-            let paths = Captured<String>()
+        @Test("Events go to the AI endpoint")
+        func usesAiLane() async throws {
+            let paths = Recorder<String>()
             let stubs = stub(condition: isHost("localhost")) { request in
                 paths.add(request.url?.path ?? "")
                 return HTTPStubsResponse(jsonObject: [:], statusCode: 200, headers: nil)
@@ -201,11 +292,9 @@
             config.preloadFeatureFlags = false
             let sdk = PostHogSDK.with(config)
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel())
+            let session = LanguageModelSession(model: FakeModel(), postHog: sdk)
 
-            _ = try await PostHogAI.capture(session, model: "fake", provider: "test", postHog: sdk) {
-                try await session.respond(to: "Hi")
-            }
+            _ = try await session.respond(to: "Hi")
 
             for _ in 0 ..< 100 where !paths.all.contains("/i/v1/ai/events") {
                 try await Task.sleep(for: .milliseconds(20))
@@ -214,48 +303,70 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("capture can be called from the main actor")
-        @MainActor func captureFromMainActor() async throws {
-            let (sdk, _) = makeSDK()
+        @Test("A session can be created and used from the main actor")
+        @MainActor func mainActor() async throws {
+            let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel())
-            let response = try await PostHogAI.capture(session, model: "fake", provider: "test", postHog: sdk) {
-                try await session.respond(to: "Hi")
-            }
+            let session = LanguageModelSession(model: FakeModel(), postHog: sdk)
+            let response = try await session.respond(to: "Hi")
             #expect(response.content == "It is fine.")
+            _ = try await events.wait(for: "$ai_generation")
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("In privacy mode, an error is named by its type and case but not its values or description",
+              arguments: [
+                  (Leaky.rejected(prompt: "my secret") as Error, "Leaky.rejected"),
+                  (Leaky.timedOut as Error, "Leaky"),
+                  (LeakyStruct(prompt: "my secret") as Error, "LeakyStruct"),
+              ])
+        func privateErrorSummary(error: Error, expected: String) {
+            #expect(PostHogAITracker.privateErrorSummary(error) == expected)
         }
 
         // MARK: - Helpers
 
-        private final class Captured<Value>: @unchecked Sendable {
+        final class Recorder<Value>: @unchecked Sendable {
             private let lock = NSLock()
             private var values: [Value] = []
             func add(_ value: Value) {
                 lock.withLock { values.append(value) }
             }
-            var first: Value? { lock.withLock { values.first } }
+
             var all: [Value] { lock.withLock { values } }
         }
 
-        /// An SDK whose beforeSend records `$ai_generation` events and drops everything, so nothing
-        /// leaves the device.
-        private func makeSDK() -> (PostHogSDK, Captured<PostHogEvent>) {
-            let captured = Captured<PostHogEvent>()
-            let config = PostHogConfig(projectToken: "test-token", host: "http://localhost:9001")
-            config.setBeforeSend { event in
-                if event.event == "$ai_generation" { captured.add(event) }
-                return nil
+        final class Events: @unchecked Sendable {
+            let recorder = Recorder<PostHogEvent>()
+
+            func all(named name: String) -> [[String: Any]] {
+                recorder.all.filter { $0.event == name }.map(\.properties)
             }
-            return (PostHogSDK.with(config), captured)
+
+            func wait(for name: String, count: Int) async throws -> [[String: Any]] {
+                for _ in 0 ..< 100 {
+                    let events = all(named: name)
+                    if events.count >= count { return events }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                Issue.record("expected \(count) \(name) event(s) within 2s, got \(all(named: name).count)")
+                throw CancellationError()
+            }
+
+            func wait(for name: String) async throws -> [String: Any] {
+                try await wait(for: name, count: 1)[0]
+            }
         }
 
-        private func waitForEvent(_ captured: Captured<PostHogEvent>) async throws -> PostHogEvent {
-            for _ in 0 ..< 100 {
-                if let event = captured.first { return event }
-                try await Task.sleep(for: .milliseconds(20))
+        /// An SDK whose beforeSend records AI events and drops everything, so nothing leaves the device.
+        private func makeSDK() -> (PostHogSDK, Events) {
+            let events = Events()
+            let config = PostHogConfig(projectToken: "test-token", host: "http://localhost:9001")
+            config.setBeforeSend { event in
+                if event.event.hasPrefix("$ai_") { events.recorder.add(event) }
+                return nil
             }
-            Issue.record("no $ai_generation event within 2s")
-            throw CancellationError()
+            return (PostHogSDK.with(config), events)
         }
     }
 
@@ -296,6 +407,64 @@
         }
     }
 
+    /// Waits 50 ms before its first chunk, then streams four chunks 10 ms apart.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct StreamModel: LanguageModel {
+        typealias Executor = StreamExecutor
+        var capabilities: LanguageModelCapabilities { .init([]) }
+        var executorConfiguration: StreamExecutor.Configuration { .init() }
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct StreamExecutor: LanguageModelExecutor {
+        typealias Model = StreamModel
+        struct Configuration: Hashable, Sendable {}
+        init(configuration _: Configuration) {}
+
+        nonisolated(nonsending) func respond(
+            to _: LanguageModelExecutorGenerationRequest,
+            model _: StreamModel,
+            streamingInto channel: LanguageModelExecutorGenerationChannel
+        ) async throws {
+            try await Task.sleep(for: .milliseconds(50))
+            for word in ["It ", "is ", "fine", "."] {
+                await channel.send(.response(action: .appendText(word, tokenCount: 1)))
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            await channel.send(.response(action: .updateUsage(input: .init(totalTokenCount: 5, cachedTokenCount: 0),
+                                                              output: .init(totalTokenCount: 4, reasoningTokenCount: 0))))
+        }
+    }
+
+    /// A provider error whose description carries the prompt, as provider errors often do.
+    struct ProviderRefused: Error {
+        let reason = "the prompt echoed back"
+    }
+
+    /// Sends part of a response, then fails like a provider rejecting the request.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct ThrowingModel: LanguageModel {
+        typealias Executor = ThrowingExecutor
+        var capabilities: LanguageModelCapabilities { .init([]) }
+        var executorConfiguration: ThrowingExecutor.Configuration { .init() }
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct ThrowingExecutor: LanguageModelExecutor {
+        typealias Model = ThrowingModel
+        struct Configuration: Hashable, Sendable {}
+        init(configuration _: Configuration) {}
+
+        nonisolated(nonsending) func respond(
+            to _: LanguageModelExecutorGenerationRequest,
+            model _: ThrowingModel,
+            streamingInto channel: LanguageModelExecutorGenerationChannel
+        ) async throws {
+            await channel.send(.response(action: .appendText("Partial", tokenCount: 1)))
+            throw ProviderRefused()
+        }
+    }
+
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
     struct Temperature: Tool {
         let name = "getTemperature"
@@ -304,16 +473,6 @@
         func call(arguments _: Arguments) async throws -> String {
             "21"
         }
-    }
-
-    /// Errors whose description carries the prompt, as provider errors often do.
-    enum Leaky: Error {
-        case rejected(prompt: String)
-        case timedOut
-    }
-
-    struct LeakyStruct: Error {
-        let prompt: String
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
@@ -325,5 +484,15 @@
         func call(arguments _: Arguments) async throws -> String {
             throw Down()
         }
+    }
+
+    /// Errors whose description carries the prompt.
+    enum Leaky: Error {
+        case rejected(prompt: String)
+        case timedOut
+    }
+
+    struct LeakyStruct: Error {
+        let prompt: String
     }
 #endif

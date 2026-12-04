@@ -1,0 +1,399 @@
+//
+//  PostHogAITracker.swift
+//  PostHogAI
+//
+
+#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+    import Foundation
+    import FoundationModels
+    import Observation
+    import PostHog
+
+    /// Watches one session and captures each turn as an `$ai_generation` event and each tool call as
+    /// an `$ai_span` event.
+    ///
+    /// The session's transcript and usage give a turn's messages and tokens. The wrapped model and
+    /// tools add what the transcript can't: when a turn's first model call started, which turn a tool
+    /// call belongs to, and the error when a turn fails, since the framework removes a failed turn's
+    /// entries from the transcript.
+    ///
+    /// The session owns this tracker through its wrapped model, and the tracker's observation holds
+    /// the session weakly, so both go away together.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    @available(tvOS, unavailable)
+    final class PostHogAITracker: @unchecked Sendable {
+        private let postHog: PostHogSDK
+        private let privacyMode: Bool
+        private let properties: [String: Any]
+        let traceId: String
+        private let modelName: String
+        private let provider: String?
+
+        // Shared with the wrapped model and tools, which run on the framework's threads.
+        private let lock = NSLock()
+        private var turnSpans: [String: (spanId: String, start: ContinuousClock.Instant)] = [:]
+        private var currentSpanId: String?
+        private var lastError: Error?
+
+        private var observation: ObservationTracking.Token?
+
+        // Only used on `queue`.
+        private let queue = DispatchQueue(label: "com.posthog.ai.session")
+        private var scanned = 0
+        private var tokenBaseline = TokenCounts()
+        private var turn: Turn?
+
+        private struct Turn {
+            let promptIndex: Int
+            let promptId: String
+            let observedStart: ContinuousClock.Instant
+            var firstOutput: ContinuousClock.Instant?
+            /// The transcript as last seen while the turn ran, kept when the framework removes a
+            /// failed turn's entries.
+            var entries: [Transcript.Entry]
+            var failed = false
+        }
+
+        struct ToolCall {
+            let spanId = UUID().uuidString
+            let parentId: String?
+            let name: String
+            let start = ContinuousClock.now
+        }
+
+        init(model: some LanguageModel, postHog: PostHogSDK, privacyMode: Bool, properties: [String: Any]?,
+             traceId: String?, modelOverride: String?, providerOverride: String?)
+        {
+            let names = Self.defaultNames(for: model)
+            self.postHog = postHog
+            self.privacyMode = privacyMode
+            self.properties = properties ?? [:]
+            self.traceId = traceId ?? UUID().uuidString
+            modelName = modelOverride ?? names.model
+            provider = providerOverride ?? names.provider
+        }
+
+        /// The names PostHog shows for a model, and uses to look up pricing.
+        static func defaultNames(for model: some LanguageModel) -> (model: String, provider: String?) {
+            switch model as Any {
+            case is SystemLanguageModel: ("apple-foundation-model", "apple")
+            case is PrivateCloudComputeLanguageModel: ("apple-private-cloud-compute", "apple")
+            default: (String(describing: type(of: model)), nil)
+            }
+        }
+
+        func track(_ tools: [any Tool]) -> [any Tool] {
+            func track<T: Tool>(_ tool: T) -> any Tool {
+                TrackedTool(base: tool, tracker: self)
+            }
+            return tools.map { track($0) }
+        }
+
+        /// Starts watching `session`. Whatever it already holds, such as a restored transcript, is
+        /// not captured.
+        func watch(_ session: LanguageModelSession) {
+            // Read synchronously, so a prompt sent right after init counts as new.
+            let entries = session.transcript.count
+            let tokens = TokenCounts(session.usage)
+            queue.async {
+                self.scanned = entries
+                self.tokenBaseline = tokens
+            }
+            // Called after each change, possibly on several threads at once. Reading the properties
+            // here is what keeps them observed; the state itself is read again on the queue, so
+            // updates are applied in order and the last change of a turn is never missed.
+            observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                _ = (session.isResponding, session.transcript.count, session.usage)
+                self.queue.async { [weak self, weak session] in
+                    guard let self, let session else { return }
+                    self.update(responding: session.isResponding, entries: Array(session.transcript),
+                                tokens: TokenCounts(session.usage), now: .now)
+                }
+            }
+        }
+
+        // MARK: - Called by the wrapped model and tools
+
+        func turnStarted(promptId: String) {
+            lock.withLock {
+                guard turnSpans[promptId] == nil else { return }
+                let spanId = UUID().uuidString
+                turnSpans[promptId] = (spanId, .now)
+                currentSpanId = spanId
+            }
+        }
+
+        func recordError(_ error: Error) {
+            lock.withLock { lastError = error }
+        }
+
+        func toolStarted(name: String) -> ToolCall {
+            ToolCall(parentId: lock.withLock { currentSpanId }, name: name)
+        }
+
+        func toolFinished(_ call: ToolCall, arguments: Any, output: Any?, error: Error?) {
+            var props: [String: Any] = [
+                "$ai_trace_id": traceId,
+                "$ai_span_id": call.spanId,
+                "$ai_span_name": call.name,
+                "$ai_span_type": "tool",
+                "$ai_latency": Self.seconds(ContinuousClock.now - call.start),
+            ]
+            if let parentId = call.parentId { props["$ai_parent_id"] = parentId }
+            if !privacyMode {
+                props["$ai_input_state"] = String(describing: arguments)
+                if let output { props["$ai_output_state"] = String(describing: output) }
+            }
+            if let error {
+                props["$ai_is_error"] = true
+                props["$ai_error"] = describe(error)
+            }
+            postHog.captureAi("$ai_span", properties: props.merging(properties) { _, theirs in theirs })
+        }
+
+        // MARK: - Watching the session
+
+        private func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
+            if entries.count < scanned {
+                // The framework removed a failed turn's entries.
+                turn?.failed = true
+                scanned = entries.count
+            }
+            for index in scanned ..< entries.count {
+                let entry = entries[index]
+                if case .prompt = entry {
+                    // A new prompt ends the previous turn, even if the session never stopped responding
+                    // in between.
+                    if let previous = turn {
+                        finish(previous, entries: Array(entries[..<index]), tokens: tokens, now: now)
+                    }
+                    turn = Turn(promptIndex: index, promptId: entry.id, observedStart: now, entries: entries)
+                } else if turn?.firstOutput == nil, Self.isOutput(entry) {
+                    turn?.firstOutput = now
+                }
+            }
+            scanned = entries.count
+            if turn?.failed == false { turn?.entries = entries }
+
+            guard !responding else { return }
+            if let current = turn {
+                finish(current, entries: current.entries, tokens: tokens, now: now)
+                turn = nil
+            } else {
+                finishUnseenTurn(tokens: tokens, now: now)
+            }
+        }
+
+        private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
+            let (span, error) = lock.withLock { () -> ((spanId: String, start: ContinuousClock.Instant)?, Error?) in
+                let span = turnSpans.removeValue(forKey: turn.promptId)
+                let error = lastError
+                lastError = nil
+                if currentSpanId == span?.spanId { currentSpanId = nil }
+                return (span, error)
+            }
+            let start = span?.start ?? turn.observedStart
+            var props = generationProperties(spanId: span?.spanId ?? UUID().uuidString, start: start, now: now,
+                                             tokens: takeTurnTokens(tokens))
+            if let firstOutput = turn.firstOutput {
+                props["$ai_time_to_first_token"] = Self.seconds(max(firstOutput - start, .zero))
+            }
+
+            if turn.promptIndex < entries.count, case let .prompt(prompt) = entries[turn.promptIndex] {
+                let added = entries[(turn.promptIndex + 1)...]
+                if let tools = Self.toolDefinitions(in: entries), !tools.isEmpty {
+                    props["$ai_tools"] = tools.map(Self.tool)
+                }
+                let toolsCalled = added.flatMap { entry -> [String] in
+                    if case let .toolCalls(calls) = entry { return calls.map(\.toolName) }
+                    return []
+                }
+                if !toolsCalled.isEmpty {
+                    props["$ai_tools_called"] = toolsCalled.joined(separator: ",")
+                    props["$ai_tool_call_count"] = toolsCalled.count
+                }
+                let params = Self.modelParameters(prompt)
+                if !params.isEmpty { props["$ai_model_parameters"] = params }
+                if !privacyMode {
+                    props["$ai_input"] = entries[...turn.promptIndex].compactMap(Self.message)
+                    props["$ai_output_choices"] = added.compactMap(Self.message)
+                }
+            }
+
+            if turn.failed || error != nil {
+                props["$ai_is_error"] = true
+                if let error { props["$ai_error"] = describe(error) }
+            }
+            capture(props)
+        }
+
+        /// Captures a turn that failed before the watcher saw its prompt, which is known from its
+        /// tokens, its first model call or its error.
+        private func finishUnseenTurn(tokens: TokenCounts, now: ContinuousClock.Instant) {
+            let (spans, error) = lock.withLock { () -> ([(spanId: String, start: ContinuousClock.Instant)], Error?) in
+                let spans = Array(turnSpans.values)
+                let error = lastError
+                turnSpans.removeAll()
+                lastError = nil
+                currentSpanId = nil
+                return (spans, error)
+            }
+            guard tokens != tokenBaseline || !spans.isEmpty || error != nil else { return }
+            let span = spans.min { $0.start < $1.start }
+            var props = generationProperties(spanId: span?.spanId ?? UUID().uuidString, start: span?.start ?? now,
+                                             now: now, tokens: takeTurnTokens(tokens))
+            props["$ai_is_error"] = true
+            if let error { props["$ai_error"] = describe(error) }
+            capture(props)
+        }
+
+        /// The tokens used since the last captured turn. Session usage is cumulative and covers every
+        /// model call, including tool-loop calls.
+        private func takeTurnTokens(_ tokens: TokenCounts) -> TokenCounts {
+            defer { tokenBaseline = tokens }
+            return tokens - tokenBaseline
+        }
+
+        private func generationProperties(spanId: String, start: ContinuousClock.Instant, now: ContinuousClock.Instant,
+                                          tokens turnTokens: TokenCounts) -> [String: Any]
+        {
+            var props: [String: Any] = [
+                "$ai_trace_id": traceId,
+                "$ai_span_id": spanId,
+                "$ai_model": modelName,
+                "$ai_latency": Self.seconds(now - start),
+            ]
+            if let provider { props["$ai_provider"] = provider }
+
+            props["$ai_input_tokens"] = turnTokens.input
+            props["$ai_output_tokens"] = turnTokens.output
+            if turnTokens.cached > 0 {
+                props["$ai_cache_read_input_tokens"] = turnTokens.cached
+                // The framework's input total already includes cached tokens, whatever the provider.
+                props["$ai_cache_reporting_exclusive"] = false
+            }
+            if turnTokens.reasoning > 0 { props["$ai_reasoning_tokens"] = turnTokens.reasoning }
+            return props
+        }
+
+        private func capture(_ props: [String: Any]) {
+            postHog.captureAi("$ai_generation", properties: props.merging(properties) { _, theirs in theirs })
+        }
+
+        private func describe(_ error: Error) -> String {
+            privacyMode ? Self.privateErrorSummary(error) : String(describing: error)
+        }
+
+        // MARK: - Helpers
+
+        struct TokenCounts: Equatable {
+            var input = 0
+            var output = 0
+            var cached = 0
+            var reasoning = 0
+
+            init() {}
+
+            init(_ usage: LanguageModelSession.Usage) {
+                input = usage.input.totalTokenCount
+                output = usage.output.totalTokenCount
+                cached = usage.input.cachedTokenCount
+                reasoning = usage.output.reasoningTokenCount
+            }
+
+            static func - (lhs: Self, rhs: Self) -> Self {
+                var result = Self()
+                result.input = lhs.input - rhs.input
+                result.output = lhs.output - rhs.output
+                result.cached = lhs.cached - rhs.cached
+                result.reasoning = lhs.reasoning - rhs.reasoning
+                return result
+            }
+        }
+
+        private static func seconds(_ duration: Duration) -> Double {
+            Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        }
+
+        private static func isOutput(_ entry: Transcript.Entry) -> Bool {
+            switch entry {
+            case .response, .toolCalls, .reasoning: true
+            default: false
+            }
+        }
+
+        /// Names an error without its description or associated values, which can echo the prompt:
+        /// the type, plus the enum case when it has a payload, such as
+        /// `GenerationError.exceededContextWindowSize`.
+        static func privateErrorSummary(_ error: Error) -> String {
+            let type = String(describing: Swift.type(of: error))
+            let mirror = Mirror(reflecting: error)
+            if mirror.displayStyle == .enum, let caseName = mirror.children.first?.label {
+                return "\(type).\(caseName)"
+            }
+            return type
+        }
+
+        private static func toolDefinitions(in entries: [Transcript.Entry]) -> [Transcript.ToolDefinition]? {
+            for case let .instructions(instructions) in entries {
+                return instructions.toolDefinitions
+            }
+            return nil
+        }
+
+        /// Converts a tool definition to the OpenAI function format, with its argument schema.
+        private static func tool(_ definition: Transcript.ToolDefinition) -> [String: Any] {
+            var function: [String: Any] = ["name": definition.name, "description": definition.description]
+            if let data = try? JSONEncoder().encode(definition.parameters),
+               let schema = try? JSONSerialization.jsonObject(with: data)
+            {
+                function["parameters"] = schema
+            }
+            return ["type": "function", "function": function]
+        }
+
+        private static func modelParameters(_ prompt: Transcript.Prompt) -> [String: Any] {
+            var params: [String: Any] = [:]
+            if let temperature = prompt.options.temperature { params["temperature"] = temperature }
+            if let maxTokens = prompt.options.maximumResponseTokens { params["max_tokens"] = maxTokens }
+            if let level = prompt.contextOptions.reasoningLevel { params["reasoning_level"] = String(describing: level) }
+            return params
+        }
+
+        /// Converts a transcript entry to the OpenAI-style message PostHog displays.
+        private static func message(_ entry: Transcript.Entry) -> [String: Any]? {
+            switch entry {
+            case let .instructions(instructions):
+                return ["role": "system", "content": text(instructions.segments)]
+            case let .prompt(prompt):
+                return ["role": "user", "content": text(prompt.segments)]
+            case let .response(response):
+                return ["role": "assistant", "content": text(response.segments)]
+            case let .toolCalls(calls):
+                return ["role": "assistant", "tool_calls": calls.map { call in
+                    ["id": call.id, "type": "function",
+                     "function": ["name": call.toolName, "arguments": call.arguments.jsonString]]
+                }]
+            case let .toolOutput(output):
+                // The output's id is the id of the tool call it answers.
+                return ["role": "tool", "tool_call_id": output.id, "name": output.toolName, "content": text(output.segments)]
+            case .reasoning:
+                return nil
+            @unknown default:
+                return nil
+            }
+        }
+
+        private static func text(_ segments: [Transcript.Segment]) -> String {
+            segments.map { segment in
+                switch segment {
+                case let .text(text): text.content
+                case let .structure(structure): structure.content.jsonString
+                case .attachment: "[attachment]"
+                @unknown default: ""
+                }
+            }.joined(separator: "\n")
+        }
+    }
+#endif

@@ -25,14 +25,14 @@
         private let postHog: PostHogSDK
         private let privacyMode: Bool
         private let properties: [String: Any]
-        let traceId: String
+        let sessionId: String
         private let modelName: String
         private let provider: String?
 
         // Shared with the wrapped model and tools, which run on the framework's threads.
         private let lock = NSLock()
-        private var turnSpans: [String: (spanId: String, start: ContinuousClock.Instant)] = [:]
-        private var currentSpanId: String?
+        private var turnSpans: [String: TurnSpan] = [:]
+        private var currentSpan: TurnSpan?
         private var lastError: Error?
 
         private var observation: ObservationTracking.Token?
@@ -54,21 +54,29 @@
             var failed = false
         }
 
+        /// A turn's trace and generation span, known from its first model call.
+        struct TurnSpan {
+            let traceId = UUID().uuidString
+            let spanId = UUID().uuidString
+            let start = ContinuousClock.now
+        }
+
         struct ToolCall {
             let spanId = UUID().uuidString
+            let traceId: String
             let parentId: String?
             let name: String
             let start = ContinuousClock.now
         }
 
         init(model: some LanguageModel, postHog: PostHogSDK, privacyMode: Bool, properties: [String: Any]?,
-             traceId: String?, modelOverride: String?, providerOverride: String?)
+             sessionId: String?, modelOverride: String?, providerOverride: String?)
         {
             let names = Self.defaultNames(for: model)
             self.postHog = postHog
             self.privacyMode = privacyMode
             self.properties = properties ?? [:]
-            self.traceId = traceId ?? UUID().uuidString
+            self.sessionId = sessionId ?? UUID().uuidString
             modelName = modelOverride ?? names.model
             provider = providerOverride ?? names.provider
         }
@@ -118,9 +126,9 @@
         func turnStarted(promptId: String) {
             lock.withLock {
                 guard turnSpans[promptId] == nil else { return }
-                let spanId = UUID().uuidString
-                turnSpans[promptId] = (spanId, .now)
-                currentSpanId = spanId
+                let span = TurnSpan()
+                turnSpans[promptId] = span
+                currentSpan = span
             }
         }
 
@@ -138,12 +146,14 @@
         }
 
         func toolStarted(name: String) -> ToolCall {
-            ToolCall(parentId: lock.withLock { currentSpanId }, name: name)
+            let turn = lock.withLock { currentSpan }
+            return ToolCall(traceId: turn?.traceId ?? UUID().uuidString, parentId: turn?.spanId, name: name)
         }
 
         func toolFinished(_ call: ToolCall, arguments: Any, output: Any?, error: Error?) {
             var props: [String: Any] = [
-                "$ai_trace_id": traceId,
+                "$ai_trace_id": call.traceId,
+                "$ai_session_id": sessionId,
                 "$ai_span_id": call.spanId,
                 "$ai_span_name": call.name,
                 "$ai_span_type": "tool",
@@ -195,16 +205,15 @@
         }
 
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
-            let (span, error) = lock.withLock { () -> ((spanId: String, start: ContinuousClock.Instant)?, Error?) in
+            let (span, error) = lock.withLock { () -> (TurnSpan?, Error?) in
                 let span = turnSpans.removeValue(forKey: turn.promptId)
                 let error = lastError
                 lastError = nil
-                if currentSpanId == span?.spanId { currentSpanId = nil }
+                if let span, currentSpan?.spanId == span.spanId { currentSpan = nil }
                 return (span, error)
             }
             let start = span?.start ?? turn.observedStart
-            var props = generationProperties(spanId: span?.spanId ?? UUID().uuidString, start: start, now: now,
-                                             tokens: takeTurnTokens(tokens))
+            var props = generationProperties(span: span ?? TurnSpan(), start: start, now: now, tokens: takeTurnTokens(tokens))
             if let firstOutput = turn.firstOutput {
                 props["$ai_time_to_first_token"] = Self.seconds(max(firstOutput - start, .zero))
             }
@@ -240,18 +249,18 @@
         /// Captures a turn that failed before the watcher saw its prompt, which is known from its
         /// tokens, its first model call or its error.
         private func finishUnseenTurn(tokens: TokenCounts, now: ContinuousClock.Instant) {
-            let (spans, error) = lock.withLock { () -> ([(spanId: String, start: ContinuousClock.Instant)], Error?) in
+            let (spans, error) = lock.withLock { () -> ([TurnSpan], Error?) in
                 let spans = Array(turnSpans.values)
                 let error = lastError
                 turnSpans.removeAll()
                 lastError = nil
-                currentSpanId = nil
+                currentSpan = nil
                 return (spans, error)
             }
             guard tokens != tokenBaseline || !spans.isEmpty || error != nil else { return }
             let span = spans.min { $0.start < $1.start }
-            var props = generationProperties(spanId: span?.spanId ?? UUID().uuidString, start: span?.start ?? now,
-                                             now: now, tokens: takeTurnTokens(tokens))
+            var props = generationProperties(span: span ?? TurnSpan(), start: span?.start ?? now, now: now,
+                                             tokens: takeTurnTokens(tokens))
             props["$ai_is_error"] = true
             if let error { props["$ai_error"] = describe(error) }
             capture(props)
@@ -264,12 +273,13 @@
             return tokens - tokenBaseline
         }
 
-        private func generationProperties(spanId: String, start: ContinuousClock.Instant, now: ContinuousClock.Instant,
+        private func generationProperties(span: TurnSpan, start: ContinuousClock.Instant, now: ContinuousClock.Instant,
                                           tokens turnTokens: TokenCounts) -> [String: Any]
         {
             var props: [String: Any] = [
-                "$ai_trace_id": traceId,
-                "$ai_span_id": spanId,
+                "$ai_trace_id": span.traceId,
+                "$ai_session_id": sessionId,
+                "$ai_span_id": span.spanId,
                 "$ai_model": modelName,
                 "$ai_latency": Self.seconds(now - start),
             ]

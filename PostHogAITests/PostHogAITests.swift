@@ -48,16 +48,18 @@
             #expect(span["$ai_span_type"] as? String == "tool")
             #expect(span["$ai_latency"] is Double)
             #expect(span["$ai_trace_id"] as? String == generation["$ai_trace_id"] as? String)
+            #expect(span["$ai_session_id"] as? String == generation["$ai_session_id"] as? String)
             #expect(span["$ai_parent_id"] as? String == generation["$ai_span_id"] as? String)
             #expect(span["$ai_is_error"] == nil)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Privacy mode, on by default, leaves out messages, tool arguments and tool results")
+        @Test("Privacy mode leaves out messages, tool arguments and tool results")
         func privacyMode() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.", postHog: sdk)
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.",
+                                               postHog: sdk, postHogPrivacyMode: true)
 
             _ = try await session.respond(to: "Secret")
 
@@ -71,12 +73,11 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("With privacy mode off, input is the conversation up to the prompt and output is what the turn added")
+        @Test("By default, input is the conversation up to the prompt and output is what the turn added")
         func messages() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.",
-                                               postHog: sdk, postHogPrivacyMode: false)
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.", postHog: sdk)
 
             _ = try await session.respond(to: "Temperature in Lisbon?")
 
@@ -103,7 +104,7 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Back-to-back turns are separate generations in one trace, each with its own tokens")
+        @Test("Back-to-back turns are separate traces in one session, each with its own tokens")
         func backToBackTurns() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
@@ -115,7 +116,8 @@
 
             let generations = try await events.wait(for: "$ai_generation", count: 2)
             #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [52, 12])
-            #expect(generations[0]["$ai_trace_id"] as? String == generations[1]["$ai_trace_id"] as? String)
+            #expect(generations[0]["$ai_trace_id"] as? String != generations[1]["$ai_trace_id"] as? String)
+            #expect(generations[0]["$ai_session_id"] as? String == generations[1]["$ai_session_id"] as? String)
             #expect(generations[0]["$ai_span_id"] as? String != generations[1]["$ai_span_id"] as? String)
             let input = try #require(generations[1]["$ai_input"] as? [[String: Any]])
             #expect(input.last?["content"] as? String == "And Porto?")
@@ -140,11 +142,11 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("A model error is reported with its type, even though the framework removes the failed turn")
+        @Test("In privacy mode, a model error is reported with its type, even though the framework removes the failed turn")
         func modelError() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk)
+            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: true)
 
             await #expect(throws: ProviderRefused.self) { try await session.respond(to: "Hi") }
 
@@ -154,11 +156,11 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("With privacy mode off, a model error is reported with its full description")
+        @Test("By default, a model error is reported with its full description")
         func modelErrorDescription() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: false)
+            let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk)
 
             await #expect(throws: ProviderRefused.self) { try await session.respond(to: "Hi") }
 
@@ -171,7 +173,8 @@
         func toolError() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
-            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk)
+            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk,
+                                               postHogPrivacyMode: true)
 
             await #expect(throws: LanguageModelSession.ToolCallError.self) {
                 try await session.respond(to: "Temperature in Lisbon?")
@@ -189,13 +192,13 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Session properties and trace ID go on every event and override the built-in ones")
-        func propertiesAndTraceId() async throws {
+        @Test("Session properties and session ID go on every event, and properties override the built-in ones")
+        func propertiesAndSessionId() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
             let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], postHog: sdk,
                                                postHogProperties: ["feature": "chat", "$ai_model": "custom"],
-                                               postHogTraceId: "conversation-1")
+                                               postHogSessionId: "conversation-1")
 
             _ = try await session.respond(to: "Temperature in Lisbon?")
 
@@ -203,7 +206,7 @@
             let span = try await events.wait(for: "$ai_span")
             for event in [generation, span] {
                 #expect(event["feature"] as? String == "chat")
-                #expect(event["$ai_trace_id"] as? String == "conversation-1")
+                #expect(event["$ai_session_id"] as? String == "conversation-1")
             }
             #expect(generation["$ai_model"] as? String == "custom")
         }

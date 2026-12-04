@@ -20,7 +20,7 @@
         /// A view whose animation mixes an NSNumber with a boxed CGPoint, the pair Core Animation can't interpolate. Its
         /// label is masked, so measuring the mask reads through the animation.
         @discardableResult
-        private func addMismatchedAnimation(to window: UIWindow) -> UIView {
+        private func addMismatchedAnimation(to window: UIWindow, forKey key: String? = "mismatched") -> UIView {
             let view = UIView(frame: CGRect(x: 0, y: 40, width: 200, height: 100))
             view.backgroundColor = .green
             let label = UILabel(frame: CGRect(x: 10, y: 10, width: 120, height: 20))
@@ -31,7 +31,7 @@
             animation.fromValue = NSNumber(value: 0.0)
             animation.toValue = NSValue(cgPoint: CGPoint(x: 100, y: 100))
             animation.duration = 60
-            view.layer.add(animation, forKey: "mismatched")
+            view.layer.add(animation, forKey: key)
             // Commits the animation and lets it leave its first frame, so reading the presentation interpolates.
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
             return view
@@ -50,6 +50,28 @@
             CATransaction.flush()
             #expect(PostHogReplayIntegration().collectMaskableRects(in: window) != nil)
             #expect(window.toImage(renderer: .presentationTree) != nil)
+        }
+
+        @Test("An animation added without a key is checked too")
+        func unkeyedAnimationIsChecked() {
+            let window = window()
+            defer { window.isHidden = true }
+            let view = addMismatchedAnimation(to: window, forKey: nil)
+            #expect(view.layer.animationKeys() == nil)
+            #expect(window.layer.hasUnreadablePresentation)
+            #expect(PostHogReplayIntegration().collectMaskableRects(in: window) == nil)
+        }
+
+        @Test("An animation removed but not yet committed is still checked")
+        func uncommittedRemovalIsChecked() {
+            let window = window()
+            defer { window.isHidden = true }
+            let view = addMismatchedAnimation(to: window)
+            view.layer.removeAllAnimations()
+            #expect(window.layer.hasUnreadablePresentation)
+            #expect(PostHogReplayIntegration().collectMaskableRects(in: window) == nil)
+            CATransaction.flush()
+            #expect(!window.layer.hasUnreadablePresentation)
         }
 
         @Test("Animations Core Animation can interpolate don't skip frames")

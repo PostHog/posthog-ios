@@ -411,10 +411,11 @@
 
         /// Whether reading this layer's presentation raises. Core Animation raises an Objective-C exception, which
         /// Swift can't catch, when it interpolates an animation whose values it can't mix, such as an NSNumber and a
-        /// boxed CGPoint, and it raises again on every read while that animation runs. Only an animating layer is
-        /// read here, and never an app-defined one, whose presentation replay doesn't read.
+        /// boxed CGPoint, and it raises again on every read while that animation runs. Every layer is probed, since
+        /// `animationKeys()` misses an animation added without a key and one removed but not yet committed. An
+        /// app-defined layer is skipped: replay doesn't read its presentation.
         var hasUnreadableOwnPresentation: Bool {
-            animationKeys() != nil && !isAppDefined && !PHLayerSafeAccess.canReadPresentation(of: self)
+            !isAppDefined && !PHLayerSafeAccess.canReadPresentation(of: self)
         }
 
         /// Whether reading the presentation of this layer or a sublayer, at any depth, raises. Rendering the

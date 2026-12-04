@@ -56,8 +56,10 @@ class RequestInterceptor: URLProtocol {
         condition.unlock()
     }
 
-    private static func isStale(_ request: URLRequest) -> Bool {
-        request.value(forHTTPHeaderField: generationHeader) != String(generation)
+    private static func isCurrent(_ generation: Int) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return generation == _generation
     }
 
     static var inFlightCount: Int {
@@ -66,16 +68,24 @@ class RequestInterceptor: URLProtocol {
         return _inFlightCount
     }
 
-    private static func incrementInFlight() {
+    /// Counts the request as in flight and returns its generation, or returns nil for a request
+    /// from a fenced-off SDK. Checked and counted under one lock, so a fence can't land between.
+    private static func startInFlightIfCurrent(_ request: URLRequest) -> Int? {
         condition.lock()
+        defer { condition.unlock() }
+        guard request.value(forHTTPHeaderField: generationHeader) == String(_generation) else { return nil }
         _inFlightCount += 1
         condition.broadcast()
-        condition.unlock()
+        return _generation
     }
 
-    private static func decrementInFlight() {
+    /// Uncounts a request started in `generation`. A fence is always followed by reset(), which
+    /// clears the count, so a request from an older generation isn't decremented again.
+    private static func endInFlight(generation: Int) {
         condition.lock()
-        _inFlightCount = max(0, _inFlightCount - 1)
+        if generation == _generation {
+            _inFlightCount = max(0, _inFlightCount - 1)
+        }
         condition.broadcast()
         condition.unlock()
     }
@@ -152,7 +162,7 @@ class RequestInterceptor: URLProtocol {
         let request = self.request
         print("[INTERCEPTOR] startLoading called for: \(request.url?.absoluteString ?? "nil")")
 
-        if Self.isStale(request) {
+        guard let generation = Self.startInFlightIfCurrent(request) else {
             print("[INTERCEPTOR] Dropping request from a closed SDK instance: \(request.url?.absoluteString ?? "nil")")
             client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
             return
@@ -174,13 +184,11 @@ class RequestInterceptor: URLProtocol {
             // Decrement only after every URLProtocol client callback has fired, so the SDK
             // has fully processed the response (including any sync retry/queue hand-off)
             // before waitForFlushSettle can see in-flight = 0.
-            // A stale request's increment was already cleared by reset(); decrementing it would
-            // undercount the next test's requests.
-            defer { if !Self.isStale(request) { Self.decrementInFlight() } }
+            defer { Self.endInFlight(generation: generation) }
             print("[INTERCEPTOR] Task completed for: \(proxiedRequest.url?.absoluteString ?? "nil"), error: \(error?.localizedDescription ?? "none")")
             guard let self = self else { return }
             // Sent before a reset but answered after it: don't track it as the next test's request.
-            if Self.isStale(request) {
+            if !Self.isCurrent(generation) {
                 self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
                 return
             }
@@ -205,7 +213,6 @@ class RequestInterceptor: URLProtocol {
             }
             self.client?.urlProtocolDidFinishLoading(self)
         }
-        Self.incrementInFlight()
         task.resume()
     }
 

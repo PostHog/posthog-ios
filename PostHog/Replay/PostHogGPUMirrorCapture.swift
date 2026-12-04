@@ -11,16 +11,17 @@
     /// this window either in place or on themselves, image-queue contents such as video, and `CAMetalLayer` pixels,
     /// which are drawn as a labelled placeholder.
     final class PostHogGPUMirrorCapture {
-        /// One mirrored tree, taken through `freeze` on main, then `encode` and `readbackResult` on one serial queue, then
-        /// `release` on main, in that order. Each step is a no-op (or reports failure) out of order or after `release`,
-        /// from any of those threads, and `release` is safe to call more than once, so every exit of a capture can simply
-        /// release.
+        /// One mirrored tree, taken through `freeze` on main, then `encode` and `readbackResult` on `encodeQueue`, then
+        /// `release` on main, in that order. `freeze` makes the layers and `release` detaches them on `encodeQueue` too,
+        /// so per frame that queue runs make, render, detach. Each step is a no-op (or reports failure) out of order or after
+        /// `release`, from any of those threads, and `release` is safe to call more than once, so every exit of a capture
+        /// can simply release.
         final class Frame {
             private let target: Target
             var scale: CGFloat { target.scale }
-            /// The mirror's nodes until `freeze` turns them into layers.
+            /// The mirror's nodes until they're made into layers on `encodeQueue`, or `release`.
             private var rootNode: MirrorNode?
-            /// The cached wrapper keeps the mirror alive until `release`; this only identifies it.
+            /// The cached wrapper keeps the mirror alive until `release`; this only identifies it. `encodeQueue` only.
             private weak var root: CALayer?
             /// Source layers whose whole subtree the mirror left out (hidden, transparent, clipped away, far off
             /// screen, or an app class an animation moves). Nothing under them reaches this frame's pixels, so the
@@ -34,7 +35,7 @@
             /// Every copy in the mirror, by source, for masking them in place. Emptied by `freeze`.
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
-            var rootCopy: MirrorNode? { stageLock.withLock { stage == .built } ? rootNode : nil }
+            var rootCopy: MirrorNode? { stageLock.withLock { stage == .built ? rootNode : nil } }
             /// Held through the render, so a `release` on main waits for one in flight.
             private let stageLock = NSLock()
             private var stage = FrameStage.built
@@ -58,36 +59,58 @@
                 copies = walk.copies
             }
 
-            /// Main thread. Makes the mirror's layers from its nodes and commits them so CARenderer sees them: host changes
-            /// to layers after `build` don't reach the frame, so its geometry and masks stay as walked. A copy shares its host
-            /// layer's contents, which the render reads on the encode queue. A host redraw doesn't reach the frame, as Core
-            /// Animation draws it into a new backing store, but an `IOSurface` the host writes in place before the render does.
-            /// Call after the mask walk (the commit can move host layers) and in the same turn as `build`.
+            /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
+            /// the walk read, so host changes after this don't reach it, and queues making its layers on `encodeQueue`,
+            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then. A host redraw doesn't
+            /// reach the frame, as Core Animation draws it into a new backing store, but an `IOSurface` the host writes in place
+            /// before the render does.
             func freeze() {
-                guard stageLock.withLock({ stage == .built }), let rootNode else { return }
+                let sealed = stageLock.withLock {
+                    guard stage == .built else { return false }
+                    stage = .sealed
+                    return true
+                }
+                guard sealed else { return }
+                rootNode?.dropSources()
+                culledLayers = []
+                portalSources = []
+                copies = .init()
+                let generation = PostHogGPUMirrorCapture.encodeGeneration
+                PostHogGPUMirrorCapture.encodeQueue.async { [self] in
+                    materialize(ifStillAt: generation)
+                }
+            }
+
+            /// `encodeQueue`. Makes the layers from the nodes and commits them so CARenderer sees them. Skipped, as the
+            /// encode is, when a background drain ran since `freeze`: the frame then never encodes.
+            private func materialize(ifStillAt generation: Int) {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                guard PostHogGPUMirrorCapture.encodeGeneration == generation else { return }
+                let rootNode: MirrorNode? = stageLock.withLock {
+                    guard stage == .sealed, let rootNode = self.rootNode else { return nil }
+                    self.rootNode = nil
+                    stage = .materialized
+                    return rootNode
+                }
+                guard let rootNode else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 let root = rootNode.materialize { node, layer in
                     #if TESTING
-                        if node.source != nil { madeForTesting(layer) }
+                        if node.isCopy { madeForTesting(layer) }
                     #endif
                 }
                 target.wrapper.sublayers = [root]
                 CATransaction.commit()
                 CATransaction.flush()
                 self.root = root
-                self.rootNode = nil
-                culledLayers = []
-                portalSources = []
-                copies = .init()
-                stageLock.withLock { stage = .frozen }
             }
 
-            /// Any thread, after `freeze`. Encodes the GPU render without waiting for it; false
-            /// when nothing could be encoded.
+            /// `encodeQueue`, after `freeze`. Encodes the GPU render without waiting for it; false when the layers
+            /// weren't made or nothing could be encoded.
             func encode() -> Bool {
                 stageLock.withLock {
-                    guard stage == .frozen, target.render() else { return false }
+                    guard stage == .materialized, target.render() else { return false }
                     stage = .encoded
                     return true
                 }
@@ -110,15 +133,28 @@
                 layer.mask = nil
             }
 
-            /// Main thread. Detaches the mirror from the cached renderer; the layers are taken apart and freed off-main.
+            /// Main thread. Drops the nodes, and detaches the mirror from the cached renderer on `encodeQueue`, after
+            /// anything queued for this frame; the layers are taken apart and freed off-main.
             func release() {
-                let alreadyReleased = stageLock.withLock {
-                    defer { stage = .released }
-                    return stage == .released
+                let previous: FrameStage = stageLock.withLock {
+                    defer {
+                        stage = .released
+                        rootNode = nil
+                    }
+                    return stage
                 }
-                guard !alreadyReleased else { return }
+                guard previous != .released else { return }
                 copies = .init()
-                rootNode = nil
+                // Only `freeze` queues making layers.
+                guard previous != .built else { return }
+                // Never skipped by a background drain, unlike the make and the render: the layers would stay attached.
+                PostHogGPUMirrorCapture.encodeQueue.async { [self] in
+                    detach()
+                }
+            }
+
+            /// `encodeQueue`. Leaves the wrapper alone once another frame's layers replaced these.
+            private func detach() {
                 let wrapper = target.wrapper
                 guard let root, wrapper.sublayers?.first === root else { return }
                 CATransaction.begin()
@@ -139,7 +175,7 @@
         }
 
         private enum FrameStage {
-            case built, frozen, encoded, released
+            case built, sealed, materialized, encoded, released
         }
 
         private struct ClassInfo {
@@ -248,6 +284,26 @@
 
         /// nil when the device has no Metal; callers keep the `drawHierarchy` path.
         static let shared = PostHogGPUMirrorCapture()
+
+        /// Serial, so renders never overlap, and each frame's layers are made before its render and detached after it.
+        /// Not the replay queue: frame teardown and WebP encode run there and would hold the next render back.
+        /// User-initiated: a lower QoS slows the render, and the render slot stays held until it ends.
+        static let encodeQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration.gpuEncode", qos: .userInitiated)
+        /// Bumped by each `drainEncodeQueue`. Not `isInBackground`: off main that reads a flag only `didBecomeActive` clears.
+        private static var drainGeneration = 0
+        private static let drainGenerationLock = NSLock()
+
+        /// Any thread. Work queued on `encodeQueue` before a drain checks this hasn't moved, and skips itself if it has.
+        static var encodeGeneration: Int {
+            drainGenerationLock.withLock { drainGeneration }
+        }
+
+        /// Main thread, on `didEnterBackground`. Skips the layer makes and encodes still queued and waits for one in
+        /// flight, so no GPU work is submitted in the background. Detaches still run.
+        static func drainEncodeQueue() {
+            drainGenerationLock.withLock { drainGeneration += 1 }
+            encodeQueue.sync {}
+        }
 
         // Matched by name: these are private Core Animation / UIKit classes with no public symbol to compare against.
         /// Contexts hosting another process's or context's pixels: nothing in-process to share.
@@ -387,17 +443,17 @@
             }
         }
 
-        /// Main thread. Commits the host's pending changes, then mirrors the window's presentation tree and commits it
-        /// to the renderer's wrapper, without rendering. The mask walk runs between this and `freeze`, against the
-        /// same presentation state.
+        /// Main thread. Commits the host's pending changes, then records the window's presentation tree into the
+        /// mirror's nodes, without making layers or rendering. The mask walk runs between this and `freeze`, against
+        /// the same presentation state.
         /// nil when no renderer could be created or nothing of the window renders.
         /// `scale` is the output's pixels per point.
         func build(window: UIWindow, scale: CGFloat) -> Frame? {
             let key = TargetKey(size: window.bounds.size, scale: scale)
             guard key.width > 0, key.height > 0, let target = targets[key] ?? makeAndInstallTarget(key) else { return nil }
 
-            // Commits this turn's changes first, as `freeze` would anyway: a layer that isn't animating is then
-            // presented where its model is, so the mirror and the mask walk can read either.
+            // Commits this turn's changes first: a layer that isn't animating is then presented where its model is, so
+            // the mirror and the mask walk can read either.
             CATransaction.flush()
             var walk = Walk(scale: scale, root: window.layer)
             walk.copies.reserve(lastCopyCount)
@@ -405,14 +461,16 @@
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             let root = mirrorRoot(window.layer, walk: &walk)
-            if root == nil, target.wrapper.sublayers?.first != nil { target.wrapper.sublayers = nil }
             CATransaction.commit()
             guard let root else { return nil }
             lastCopyCount = walk.copies.count
             #if TESTING
                 let made: (CALayer) -> Void = { [weak self] copy in
-                    self?.copiesForTesting.add(copy)
-                    self?.copiesMadeForTesting += 1
+                    guard let self else { return }
+                    copiesForTestingLock.withLock {
+                        self.copiesTableForTesting.add(copy)
+                        self.copiesMadeCountForTesting += 1
+                    }
                 }
             #else
                 let made: (CALayer) -> Void = { _ in }
@@ -428,14 +486,27 @@
         }
 
         #if TESTING
-            /// Every mirror copy made (by `freeze`), held weakly: what's left in it is still alive.
-            let copiesForTesting = NSHashTable<CALayer>.weakObjects()
-            private(set) var copiesMadeForTesting = 0
+            private let copiesForTestingLock = NSLock()
+            private let copiesTableForTesting = NSHashTable<CALayer>.weakObjects()
+            private var copiesMadeCountForTesting = 0
 
-            /// Whether a frame's mirror is still attached to a renderer, i.e. built and not yet released.
+            /// Every mirror copy made so far (on `encodeQueue`, after `freeze`) that is still alive.
+            var copiesForTesting: [CALayer] {
+                copiesForTestingLock.withLock { copiesTableForTesting.allObjects }
+            }
+
+            var copiesMadeForTesting: Int {
+                copiesForTestingLock.withLock { copiesMadeCountForTesting }
+            }
+
+            /// Main thread. Whether a frame's mirror is still attached to a renderer, once `encodeQueue` ran what's
+            /// queued on it.
             var hasAttachedFrameForTesting: Bool {
-                targets.values.contains { !($0.wrapper.sublayers ?? []).isEmpty }
-            } #endif
+                Self.encodeQueue.sync {
+                    targets.values.contains { !($0.wrapper.sublayers ?? []).isEmpty }
+                }
+            }
+        #endif
 
         /// Main thread. Frees the cached renderers, their textures, the placeholders and the masked-text bitmaps; the next
         /// capture builds what it needs again. A frame in flight holds its own renderer until it's released, so this is

@@ -3252,23 +3252,15 @@
             /// Instruments intervals for each GPU capture's two main-thread turns and the off-main render between them.
             private static let signposter = OSSignposter(subsystem: "com.posthog", category: "SessionReplay")
 
-            /// Serial, so renders never overlap. Not the replay queue: frame teardown and WebP encode run there and would hold
-            /// the next render back. User-initiated: a lower QoS slows the render, and the render slot stays held until it ends.
-            private static let gpuEncodeQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration.gpuEncode", qos: .userInitiated)
-
-            /// Bumped by each `drainGPUEncodes`. Not `isInBackground`: off main that reads a flag only `didBecomeActive` clears.
-            private static var backgroundGeneration = 0
-            private static let backgroundGenerationLock = NSLock()
-
             /// Main thread, after `freeze` and the foreground check, with the render slot claimed. Renders on the encode queue,
             /// then calls `completion` on the replay queue; nil when the app went to the background before the render started.
             /// Keep the frame unreleased until `completion`.
             static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback?) -> Void) {
-                let generation = backgroundGenerationLock.withLock { backgroundGeneration }
-                gpuEncodeQueue.async {
+                let generation = PostHogGPUMirrorCapture.encodeGeneration
+                PostHogGPUMirrorCapture.encodeQueue.async {
                     let signpost = signposter.beginInterval("GPU capture encode")
                     defer { signposter.endInterval("GPU capture encode", signpost) }
-                    guard backgroundGenerationLock.withLock({ backgroundGeneration }) == generation else {
+                    guard PostHogGPUMirrorCapture.encodeGeneration == generation else {
                         dispatchQueue.async { completion(nil) }
                         return
                     }
@@ -3285,16 +3277,14 @@
                 }
             }
 
-            /// Main thread, on `didEnterBackground`. Skips the encodes still queued and waits for one in flight, so no GPU work
-            /// is submitted in the background.
+            /// Main thread, on `didEnterBackground`. See `PostHogGPUMirrorCapture.drainEncodeQueue`.
             static func drainGPUEncodes() {
-                backgroundGenerationLock.withLock { backgroundGeneration += 1 }
-                gpuEncodeQueue.sync {}
+                PostHogGPUMirrorCapture.drainEncodeQueue()
             }
 
             #if TESTING
-                static var gpuEncodeQueueForTesting: DispatchQueue { gpuEncodeQueue }
-                static var backgroundGenerationForTesting: Int { backgroundGenerationLock.withLock { backgroundGeneration } }
+                static var gpuEncodeQueueForTesting: DispatchQueue { PostHogGPUMirrorCapture.encodeQueue }
+                static var backgroundGenerationForTesting: Int { PostHogGPUMirrorCapture.encodeGeneration }
                 /// Called on the encode queue before each encode; false fails it as a render failure would.
                 static var beforeEncodeForTesting: (() -> Bool)?
             #endif

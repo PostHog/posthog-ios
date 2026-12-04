@@ -123,6 +123,19 @@
             }
         }
 
+        /// Blocks the GPU encode queue until the returned closure runs, so what main queues meanwhile waits behind it.
+        private func blockEncodeQueue() -> () -> Void {
+            let gate = DispatchSemaphore(value: 0)
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { gate.wait() }
+            return { gate.signal() }
+        }
+
+        private func readback(_ frame: PostHogGPUMirrorCapture.Frame) async -> CGImage? {
+            await withCheckedContinuation { continuation in
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
+            }
+        }
+
         /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
         private func render(_ window: UIWindow, with mirror: PostHogGPUMirrorCapture, scale: CGFloat = 1,
                             integration: PostHogReplayIntegration = PostHogReplayIntegration()) async throws -> (CGImage, [CGRect])
@@ -131,7 +144,7 @@
             let frame = try #require(mirror.build(window: window, scale: scale))
             #expect(frame.scale == scale)
             let rects = try #require(integration.maskableRects(for: frame, in: window).rects)
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
                 frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
@@ -165,7 +178,7 @@
                 return
             }
             #expect(outcome != .fallback, "frame drawn, mask rects \(rects)", sourceLocation: sourceLocation)
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode(), sourceLocation: sourceLocation)
             let image = await withCheckedContinuation { continuation in
                 frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
@@ -2119,7 +2132,7 @@
 
             window.layoutIfNeeded()
             let frame = try #require(mirror.build(window: window, scale: 1))
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
                 frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
@@ -2165,7 +2178,7 @@
 
             window.layoutIfNeeded()
             let frame = try #require(mirror.build(window: window, scale: 1))
-            frame.freeze()
+            freezeAndMaterialize(frame)
             let readback = await withCheckedContinuation { continuation in
                 holdEncodeQueue()
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
@@ -2734,8 +2747,8 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            frame.freeze()
-            let images = mirror.copiesForTesting.allObjects.compactMap { $0.contents as AnyObject? }
+            freezeAndMaterialize(frame)
+            let images = mirror.copiesForTesting.compactMap { $0.contents as AnyObject? }
                 .filter { CFGetTypeID($0) == CGImage.typeID }.map { $0 as! CGImage }
             let placeholder = try #require(images.first)
             #expect(max(placeholder.width, placeholder.height) <= 1024, "\(placeholder.width) x \(placeholder.height)")
@@ -3035,10 +3048,12 @@
                 #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
                 await waitForCaptureToFinish(integration)
             }
+            // Detached on the encode queue, then taken apart on the replay queue.
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
             await drainReplayQueue()
 
             let perCapture = mirror.copiesMadeForTesting / captures
-            let live = mirror.copiesForTesting.allObjects.count
+            let live = mirror.copiesForTesting.count
             #expect(perCapture > 40)
             #expect(live < perCapture, "\(live) mirror layers alive after \(captures) captures of \(perCapture)")
         }
@@ -3143,7 +3158,7 @@
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
-            frame.freeze()
+            freezeAndMaterialize(frame)
             mirror.purge()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
@@ -3151,6 +3166,29 @@
             }
             frame.release()
             #expect(try Pixels(#require(image))[100, 150] == .blue)
+        }
+
+        @Test("Purging while a frame's layers wait to be made off main leaves the frame its renderer, and its release frees them")
+        func purgeBeforeMaterializeKeepsFrameRenderer() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            mirror.purge()
+            #expect(mirror.needsPrewarm(for: window.bounds.size, scale: 1))
+            unblock()
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+            }
+            frame.release()
+            #expect(try Pixels(#require(readback?.image))[100, 150] == .blue)
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            await drainReplayQueue()
+            #expect(mirror.copiesMadeForTesting > 0)
+            #expect(mirror.copiesForTesting.isEmpty)
         }
 
         @Test("Purging while a renderer warms up keeps it out of the cache, and still calls back the capture waiting for it")
@@ -3190,6 +3228,94 @@
             #expect(mirror.needsPrewarm(for: window.bounds.size, scale: scale))
         }
 
+        // MARK: - Layers made off main
+
+        @Test("A host change after turn 1, before the frame's layers are made off main, doesn't reach the frame")
+        func hostChangeBeforeMaterializeIsNotCopied() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let view = UIView(frame: CGRect(x: 20, y: 20, width: 60, height: 60))
+            view.backgroundColor = .blue
+            window.addSubview(view)
+            window.layoutIfNeeded()
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            view.backgroundColor = .red
+            view.frame.origin = CGPoint(x: 100, y: 200)
+            CATransaction.flush()
+            unblock()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            #expect(frame.encode())
+            let image = await readback(frame)
+            frame.release()
+            let pixels = try Pixels(#require(image))
+            #expect(pixels[50, 50] == .blue)
+            #expect(pixels[130, 230] == .white)
+        }
+
+        @Test("A background drain skips a frame's queued layer make and render, and the frame's release still detaches and frees its layers",
+              arguments: [false, true])
+        func drainedFrameStillDetaches(madeBeforeDrain: Bool) async throws {
+            let mirror = try makeMirror()
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            if madeBeforeDrain { freezeAndMaterialize(frame) }
+            holdEncodeQueue()
+            if !madeBeforeDrain { frame.freeze() }
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                // As on `didEnterBackground`, with the make (or only the render) still queued.
+                PostHogReplayIntegration.drainGPUEncodes()
+            }
+            #expect(readback == nil)
+            #expect((mirror.copiesMadeForTesting > 0) == madeBeforeDrain)
+            frame.release()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            await drainReplayQueue()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("A frame released before its layers are made off main makes none and leaves nothing attached")
+        func releaseBeforeMaterializeLeavesNothingAttached() async throws {
+            let mirror = try makeMirror()
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            frame.release()
+            unblock()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting == 0)
+            #expect(!frame.encode())
+        }
+
+        @Test("A frame released after a later frame at its size made its layers leaves the later frame's layers to render")
+        func releaseAfterLaterFrameKeepsItsLayers() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .red)
+            await prewarm(mirror, for: window)
+
+            let first = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(first)
+            window.backgroundColor = .blue
+            let second = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(second)
+            first.release()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            #expect(second.encode())
+            let image = await readback(second)
+            second.release()
+            #expect(try Pixels(#require(image))[100, 150] == .blue)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
         @Test("A shape layer's dash phase and miter limit are mirrored")
         func shapeDashPhaseAndMiterLimitAreMirrored() async throws {
             let mirror = try makeMirror()
@@ -3207,8 +3333,8 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            frame.freeze()
-            let copy = try #require(mirror.copiesForTesting.allObjects.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [6, 4] })
+            freezeAndMaterialize(frame)
+            let copy = try #require(mirror.copiesForTesting.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [6, 4] })
             #expect(copy.lineDashPhase == 3)
             #expect(copy.miterLimit == 2)
         }
@@ -3259,8 +3385,8 @@
             defer { layer.removeFromSuperlayer() }
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            frame.freeze()
-            return mirror.copiesForTesting.allObjects.contains { ($0.contents as AnyObject?) === contents }
+            freezeAndMaterialize(frame)
+            return mirror.copiesForTesting.contains { ($0.contents as AnyObject?) === contents }
         }
 
         /// The contents Core Animation keeps for a view or a layer that draws itself.

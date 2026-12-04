@@ -362,6 +362,32 @@
             #expect(card.alpha == 255 && card.green > 200 && card.red < 60, "\(card)")
         }
 
+        @Test("two window layers of one size, rendered through one cached renderer, each show their own window")
+        func sameSizeLayersKeepTheirOwnPixels() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror)
+            defer { close(sut) }
+            let scene = makeScene()
+            defer { scene.close() }
+            try #require(scene.app.bounds.size == scene.alert.bounds.size)
+            await prewarm(mirror, scene)
+
+            await capture(scene, integration, sut)
+
+            let wireframes = try #require(snapshots.fullSnapshots.first)
+            try #require(wireframes.count == 2)
+            let base = try pixels(wireframes[0]), upper = try pixels(wireframes[1])
+            let isMarker = { (pixel: RGBA) in pixel.blue > 200 && pixel.red < 60 && pixel.green < 60 }
+            let isCard = { (pixel: RGBA) in pixel.alpha == 255 && pixel.green > 200 && pixel.red < 60 }
+            let marker = (x: Int(scene.marker.frame.midX), y: Int(scene.marker.frame.midY))
+            let card = (x: Int(scene.card.frame.midX), y: Int(scene.card.frame.midY))
+            #expect(isMarker(base[marker.x, marker.y]), "\(base[marker.x, marker.y])")
+            #expect(!isCard(base[card.x, card.y]), "\(base[card.x, card.y])")
+            #expect(isCard(upper[card.x, card.y]), "\(upper[card.x, card.y])")
+            #expect(!isMarker(upper[marker.x, marker.y]), "\(upper[marker.x, marker.y])")
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
         @Test("a change in the app window alone sends a new frame; no change sends nothing", arguments: [false, true])
         func baseChangeSendsNewFrame(gpu: Bool) async throws {
             let mirror = try makeMirror()

@@ -490,8 +490,10 @@ class PostHogStorage {
 
     /// Excludes the entire SDK subtree, including queues and existing installations.
     /// The parent bundle/app-group folder may also contain unrelated application data.
-    /// Only writes when needed: setting the flag on macOS blocks on Spotlight (mds), while reading it is cheap.
+    /// Only writes when needed: setting the flag on macOS blocks on Spotlight (mds), while reading it only checks
+    /// extended attributes and backup settings.
     private static func excludeFromBackup(_ url: URL) -> Bool {
+        // On macOS this is also true when an ancestor folder is excluded; relying on that inherited exclusion is intended.
         if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true {
             return true
         }

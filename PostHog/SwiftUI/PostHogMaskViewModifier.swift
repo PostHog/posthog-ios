@@ -84,6 +84,11 @@
             lock.withLock { reporters[ObjectIdentifier(reporter)] = nil }
         }
 
+        /// Whether any `postHogMask()` view is alive, in any window.
+        var hasLiveReporters: Bool {
+            lock.withLock { reporters.values.contains { $0.value != nil } }
+        }
+
         /// The rects to redact in `window`, read live from the registered reporters. A reporter
         /// whose content is not on screen — hidden anywhere up its ancestry, or outside `cover`
         /// when one holds the whole window — is left out, so its rect can't be painted over the
@@ -104,7 +109,8 @@
             var hasUnsettledReporters = false
             var hasEmptyReporters = false
             for reporter in liveReporters {
-                guard reporter.isVisibleToWindow(window, insideCover: cover) else { continue }
+                // Another window's presentation may be unreadable: only this window passed the caller's check.
+                guard reporter.window === window, reporter.isVisibleToWindow(window, insideCover: cover) else { continue }
                 guard reporter.hasCompletedFirstLayout else {
                     hasUnsettledReporters = true
                     continue

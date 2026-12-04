@@ -325,6 +325,29 @@
             #expect(resolve(host, window, CGPoint(x: 10, y: 10)) != nil)
         }
 
+        @Test func tapIsSkippedWhileAMaskedViewsAnimationCantBeRead() {
+            let (window, host) = fixture()
+            host.accessibilityIdentifier = "safe-target"
+            let animated = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+            host.addSubview(animated)
+            let mask = PostHogMaskReporterUIView(frame: animated.bounds)
+            animated.addSubview(mask)
+            mask.layoutSubviews()
+            // Core Animation raises interpolating an NSNumber toward a boxed CGPoint.
+            let animation = CABasicAnimation(keyPath: "position")
+            animation.fromValue = NSNumber(value: 0.0)
+            animation.toValue = NSValue(cgPoint: CGPoint(x: 50, y: 50))
+            animation.duration = 60
+            animated.layer.add(animation, forKey: "mismatched")
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+            defer { mask.removeFromSuperview() }
+
+            #expect(resolve(host, window, CGPoint(x: 200, y: 300)) == nil)
+            animated.layer.removeAllAnimations()
+            CATransaction.flush()
+            #expect(resolve(host, window, CGPoint(x: 200, y: 300)) != nil)
+        }
+
         @Test func accessibilityIdentifierNotUserFacingTextIsUsed() {
             let container = UIView()
             let element = UIAccessibilityElement(accessibilityContainer: container)

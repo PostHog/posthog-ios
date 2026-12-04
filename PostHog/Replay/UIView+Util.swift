@@ -8,6 +8,7 @@
 #if os(iOS)
     import Foundation
     import IOSurface
+    internal import PostHogObjCExceptionSupport
     import UIKit
 
     extension UIView {
@@ -357,6 +358,15 @@
             }
             return rootViewController.map(containsCamera) ?? false
         }
+
+        /// Whether a capture has to skip this window: reading its presentation tree would raise. See
+        /// `CALayer.hasUnreadablePresentation`. The next capture tries again. Call on main, after any commit the
+        /// reads that follow depend on: a presentation applies only committed animations.
+        func hasUnreadablePresentationForReplay() -> Bool {
+            guard layer.hasUnreadablePresentation else { return false }
+            hedgeLog("Skipping a capture: Core Animation raises reading an animation in the window")
+            return true
+        }
     }
 
     extension CALayer {
@@ -397,6 +407,22 @@
         /// Whether this layer or a sublayer, at any depth, is app-defined. Rendering a presentation copies them all.
         var containsAppDefinedLayer: Bool {
             isAppDefined || mask?.containsAppDefinedLayer == true || sublayers?.contains(where: \.containsAppDefinedLayer) == true
+        }
+
+        /// Whether reading this layer's presentation raises. Core Animation raises an Objective-C exception, which
+        /// Swift can't catch, when it interpolates an animation whose values it can't mix, such as an NSNumber and a
+        /// boxed CGPoint, and it raises again on every read while that animation runs. Every layer is probed, since
+        /// `animationKeys()` misses an animation added without a key and one removed but not yet committed. An
+        /// app-defined layer is skipped: replay doesn't read its presentation.
+        var hasUnreadableOwnPresentation: Bool {
+            !isAppDefined && !PHLayerSafeAccess.canReadPresentation(of: self)
+        }
+
+        /// Whether reading the presentation of this layer or a sublayer, at any depth, raises. Rendering the
+        /// presentation tree or converting through it reads each one, so a frame that would is skipped instead.
+        var hasUnreadablePresentation: Bool {
+            hasUnreadableOwnPresentation || mask?.hasUnreadablePresentation == true
+                || sublayers?.contains(where: \.hasUnreadablePresentation) == true
         }
 
         /// `modelRect` for a layer in an app-defined chain, whose presentation can't be read. The model matches the

@@ -34,6 +34,8 @@
             private(set) var portalSources: [PostHogPortalSource]
             /// Every copy in the mirror, by source, for masking them in place. Emptied by `freeze`.
             private(set) var copies: PostHogInlineMask.CopyMap
+            /// The window layer's `containsAppDefinedLayer` when the walk ran.
+            let containsAppDefinedLayer: Bool
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
             var rootCopy: MirrorNode? { stageLock.withLock { stage == .built ? rootNode : nil } }
             /// Held through the render, so a `release` on main waits for one in flight.
@@ -57,6 +59,7 @@
                     return source
                 }
                 copies = walk.copies
+                containsAppDefinedLayer = walk.containsAppDefinedLayer
             }
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
@@ -190,6 +193,7 @@
             let metal: Bool
             let copiesWithInitLayer: Bool
             let presentationSafe: Bool
+            let isAppDefined: Bool
         }
 
         /// A private CALayer property newer OSes draw with. Read and written through KVC, which CALayer answers for any
@@ -257,6 +261,14 @@
             /// The Liquid Glass background the walk is inside, if any.
             var glass: PostHogGlassStandIn.Kind?
             var copies = PostHogInlineMask.CopyMap()
+            /// The root's `containsAppDefinedLayer`: true once a layer the walk visits, or one under a layer or mask it
+            /// doesn't walk, has an app-defined class.
+            var containsAppDefinedLayer = false
+
+            /// `layer` and everything under it, which the walk doesn't visit.
+            mutating func noteUnwalked(_ layer: CALayer) {
+                if !containsAppDefinedLayer, layer.containsAppDefinedLayer { containsAppDefinedLayer = true }
+            }
         }
 
         /// Where a layer's sublayers land in the window.
@@ -594,8 +606,11 @@
                             walk: inout Walk) -> MirrorNode?
         {
             let info = classInfo(type(of: source))
-            if info.unmirrorable { return nil }
-            if !throughPortal, walk.hiddenSources.contains(ObjectIdentifier(source)) { return nil }
+            if info.isAppDefined { walk.containsAppDefinedLayer = true }
+            if info.unmirrorable || !throughPortal && walk.hiddenSources.contains(ObjectIdentifier(source)) {
+                walk.noteUnwalked(source)
+                return nil
+            }
             // `build`'s commit puts a layer that isn't animating where its model is, so culling reads the model
             // unless it animates: presentation() allocates a copy per layer. Layers that render are copied from their
             // presentation state, the state the mask rects are measured from. A class whose presentation can't be
@@ -603,12 +618,14 @@
             // culled: everything drawn then sits where the mask walk measures it.
             if !info.presentationSafe, source.hasGeometricAnimation {
                 walk.culled.insert(ObjectIdentifier(source))
+                walk.noteUnwalked(source)
                 return nil
             }
             let animating = info.presentationSafe && source.animationKeys() != nil
             let geometry = animating ? (source.presentation() ?? source) : source
             if source.isHidden || geometry.isHidden || geometry.opacity == 0 {
                 walk.culled.insert(ObjectIdentifier(source))
+                walk.noteUnwalked(source)
                 return nil
             }
 
@@ -620,6 +637,7 @@
             if case let .known(parentToWindow, visible) = parent {
                 guard let placed = place(geometry, info: info, parentToWindow: parentToWindow, visible: visible) else {
                     walk.culled.insert(ObjectIdentifier(source))
+                    walk.noteUnwalked(source)
                     return nil
                 }
                 childSpace = placed.children
@@ -629,6 +647,8 @@
             }
 
             if info.portal {
+                // Its own sublayers aren't walked, and its mask only when the portal is drawn.
+                walk.noteUnwalked(source)
                 let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
                 return mirrorPortal(source, presentation: presentation, info: info, walk: &walk)
             }
@@ -637,6 +657,7 @@
             let children = mirrorChildren(of: source, info: info, space: childSpace, walk: &walk)
             if !ownVisible, children.isEmpty {
                 walk.culled.insert(ObjectIdentifier(source))
+                source.mask.map { walk.noteUnwalked($0) }
                 return nil
             }
 
@@ -744,6 +765,7 @@
             // A transform layer renders none of its own style, contents, effects or mask, and warns when they're set.
             if info.kind == .transform {
                 copyOpacity(from: presentation, to: copy)
+                source.mask.map { walk.noteUnwalked($0) }
                 return copy
             }
             copyStyle(from: presentation, to: copy)
@@ -1020,7 +1042,8 @@
                                  signedDistanceField: chain.contains { $0.hasPrefix(Self.signedDistanceFieldPrefix) },
                                  metal: chain.contains("CAMetalLayer"),
                                  copiesWithInitLayer: chain.contains { Self.initLayerClasses.contains($0) },
-                                 presentationSafe: Self.isPresentationSafe(cls))
+                                 presentationSafe: Self.isPresentationSafe(cls),
+                                 isAppDefined: CALayer.isAppDefined(cls))
             classInfoCache[key] = info
             return info
         }

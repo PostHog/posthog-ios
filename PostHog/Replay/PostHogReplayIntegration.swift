@@ -1653,15 +1653,23 @@
         /// yet — the caller must skip the frame rather than capture it under-masked.
         /// `portalSources` are views a GPU capture also draws through a portal: they're masked wherever they sit,
         /// culled or not, outside a cover too, and the whole portal is masked where it shows them unless the source is clean.
-        func collectMaskedRegions(in window: UIWindow, culledLayers: Culled = [], portalSources: [PostHogPortalSource] = []) -> [MaskedRegion]? {
+        /// `containsAppDefinedLayer` is the window layer's, when a GPU capture's walk already found it.
+        func collectMaskedRegions(in window: UIWindow, culledLayers: Culled = [], portalSources: [PostHogPortalSource] = [],
+                                  containsAppDefinedLayer: Bool? = nil) -> [MaskedRegion]?
+        {
             guard !window.hasCameraForReplay() else {
                 return nil
             }
 
+            #if TESTING
+                if let containsAppDefinedLayer, containsAppDefinedLayer != window.layer.containsAppDefinedLayer {
+                    assertionFailure("The mirror walk's app-defined layer flag differs from the window's containsAppDefinedLayer")
+                }
+            #endif
             // Under an app-defined layer, masks come from the model, which runs ahead of what's drawn until Core
             // Animation commits. A capture outside the run-loop opportunity (the bridge)
             // can land mid-turn, so commit first; at the opportunity there's nothing left to commit.
-            if window.layer.containsAppDefinedLayer {
+            if containsAppDefinedLayer ?? window.layer.containsAppDefinedLayer {
                 CATransaction.flush()
             }
             guard !window.hasUnreadablePresentationForReplay() else {
@@ -3195,7 +3203,8 @@
                 guard let frame = mirror.build(window: window, scale: scale) else { return .unbuilt }
                 let maskingGeneration = currentMaskingGeneration
                 let regions = MaskedRegion.deferringRects {
-                    collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources)
+                    collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                         containsAppDefinedLayer: frame.containsAppDefinedLayer)
                 }
                 guard let regions else {
                     return .unsettled(frame)
@@ -3310,7 +3319,9 @@
 
             /// The mask walk of a GPU capture, between `build` and `freeze`, without inline masking.
             func maskableRects(for frame: PostHogGPUMirrorCapture.Frame, in window: UIWindow) -> GPUMaskWalk {
-                guard let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources) else {
+                guard let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                         containsAppDefinedLayer: frame.containsAppDefinedLayer)
+                else {
                     return .skip
                 }
                 return leftOutCover(of: frame, in: window) ? .fallback : .rects(regions.map(\.rect))

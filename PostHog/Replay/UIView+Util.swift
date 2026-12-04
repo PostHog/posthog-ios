@@ -472,7 +472,7 @@
             animationKeys() != nil || superlayer?.hasAnimationInChain == true
         }
 
-        private static func isAppDefined(_ cls: AnyClass) -> Bool {
+        static func isAppDefined(_ cls: AnyClass) -> Bool {
             let key = ObjectIdentifier(cls)
             appDefinedLock.lock()
             defer { appDefinedLock.unlock() }

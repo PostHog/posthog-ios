@@ -128,6 +128,15 @@
             lock.withLock { lastError = error }
         }
 
+        /// What the model sees of a tool's arguments or result: the string itself, or the JSON of a
+        /// generable type. Anything else is left out, because describing the Swift value could show
+        /// fields its prompt representation leaves out on purpose.
+        static func modelFacing(_ value: Any) -> String? {
+            if let text = value as? String { return text }
+            if let content = value as? any ConvertibleToGeneratedContent { return content.generatedContent.jsonString }
+            return nil
+        }
+
         func toolStarted(name: String) -> ToolCall {
             ToolCall(parentId: lock.withLock { currentSpanId }, name: name)
         }
@@ -142,8 +151,8 @@
             ]
             if let parentId = call.parentId { props["$ai_parent_id"] = parentId }
             if !privacyMode {
-                props["$ai_input_state"] = String(describing: arguments)
-                if let output { props["$ai_output_state"] = String(describing: output) }
+                if let input = Self.modelFacing(arguments) { props["$ai_input_state"] = input }
+                if let output, let text = Self.modelFacing(output) { props["$ai_output_state"] = text }
             }
             if let error {
                 props["$ai_is_error"] = true

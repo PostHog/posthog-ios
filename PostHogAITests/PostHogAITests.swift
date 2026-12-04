@@ -94,6 +94,15 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Tool state is what the model sees: generable values as JSON, and nothing for other types")
+        func modelFacingToolState() {
+            #expect(PostHogAITracker.modelFacing("21") == "21")
+            let json = PostHogAITracker.modelFacing(Forecast(summary: "Sunny"))
+            #expect(json?.contains("Sunny") == true)
+            #expect(PostHogAITracker.modelFacing(Account(balance: "12", token: "secret-token")) == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("Back-to-back turns are separate generations in one trace, each with its own tokens")
         func backToBackTurns() async throws {
             let (sdk, events) = makeSDK()
@@ -484,6 +493,17 @@
         func call(arguments _: Arguments) async throws -> String {
             throw Down()
         }
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    @Generable struct Forecast { var summary: String }
+
+    /// A tool result that keeps a credential next to what it shows the model.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct Account: PromptRepresentable {
+        let balance: String
+        let token: String
+        var promptRepresentation: Prompt { balance }
     }
 
     /// Errors whose description carries the prompt.

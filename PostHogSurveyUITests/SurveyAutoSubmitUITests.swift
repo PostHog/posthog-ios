@@ -288,6 +288,52 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         XCTAssertEqual(skipButton.label, "Passer")
     }
 
+    func testBlankSkipButtonTextFallsBackToDefault() {
+        for skipText in ["", "   "] {
+            launch(kind: "single", flag: "false", optional: true, skipText: skipText)
+            XCTAssertEqual(skipButton.label, "Skip")
+            app.terminate()
+        }
+    }
+
+    func testOptionalOpenTextRequiresRealTextToSubmit() {
+        launch(kind: "open_text", flag: "false", optional: true)
+        XCTAssertFalse(continueButton.isEnabled)
+        let input = app.textViews.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("   \n  ")
+        XCTAssertFalse(continueButton.isEnabled)
+        input.typeText("Real text")
+        XCTAssertTrue(continueButton.isEnabled)
+        continueButton.tap()
+        assertQuestion("Second question")
+        let recorded = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "0:", "Real text"),
+            object: app.staticTexts["answers"]
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [recorded], timeout: 5), .completed)
+    }
+
+    func testSkipDiscardsTypedOpenText() {
+        launch(kind: "open_text", flag: "false", optional: true)
+        let input = app.textViews.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("Typed text")
+        XCTAssertTrue(continueButton.isEnabled)
+        skipButton.tap()
+        assertQuestion("Second question")
+        assertAnswers("0:nil")
+    }
+
+    func testRequiredOpenTextHasNoSkip() {
+        launch(kind: "open_text", flag: "false")
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(skipButton.exists)
+        XCTAssertFalse(continueButton.isEnabled)
+    }
+
     private func launchPositionedSurvey(position: String, longContent: Bool = false, windowHeight: Int? = nil) {
         app.launchEnvironment = [
             "SURVEY_POSITION": position,

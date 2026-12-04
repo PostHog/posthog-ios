@@ -25,7 +25,8 @@ import Foundation
         public let submitButtonText: String?
         /// Optional text color for the submit button as web color
         public let submitButtonTextColor: String?
-        /// Optional custom text for the skip button shown on optional questions
+        /// Optional custom text for the skip button shown on optional questions.
+        /// Nil when not set; the built-in UI defaults to "Skip".
         public let skipButtonText: String?
 
         // Text colors

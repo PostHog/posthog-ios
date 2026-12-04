@@ -47,7 +47,9 @@ private final class SurveyFixture: ObservableObject {
         position = environment["SURVEY_POSITION"]
         let fontFamily = environment["SURVEY_FONT"]
         let skipButtonText = environment["SURVEY_SKIP_TEXT"]
-        let type = kind == "number" || kind == "emoji" ? "rating" : kind == "multiple" ? "multiple_choice" : "single_choice"
+        let type = kind == "number" || kind == "emoji" ? "rating"
+            : kind == "multiple" ? "multiple_choice"
+            : kind == "open_text" ? "open" : "single_choice"
         var first: [String: Any] = [
             "id": "first", "question": "First question", "type": type,
             "display": kind, "scale": 5, "choices": ["First", "Second", "Other"],
@@ -82,7 +84,7 @@ private final class SurveyFixture: ObservableObject {
         )
         controller.onSurveyResponse = { [weak self] _, index, response in
             let value = response.ratingValue.map(String.init)
-                ?? response.selectedOptions?.joined(separator: ",") ?? "nil"
+                ?? response.selectedOptions?.joined(separator: ",") ?? response.textValue ?? "nil"
             self?.answers.append("\(index):\(value)")
             return PostHogNextSurveyQuestion(questionIndex: 2, isSurveyCompleted: index == 2)
         }

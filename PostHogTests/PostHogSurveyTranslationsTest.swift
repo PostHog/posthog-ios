@@ -197,6 +197,30 @@
                 #expect(resolved.questions.allSatisfy { $0 == nil })
             }
 
+            @Test("blank skipButtonText translation is ignored", arguments: ["", "   "])
+            func blankSkipButtonTextTranslationIsIgnored(raw: String) throws {
+                let json: [String: Any] = [
+                    "id": "blank-skip-survey",
+                    "name": "Survey",
+                    "type": "popover",
+                    "questions": [["id": "q1", "type": "open", "question": "Question?"]],
+                    "appearance": ["skipButtonText": "Not now"],
+                    "translations": ["fr": ["skipButtonText": raw]],
+                    "start_date": "2025-01-16T22:23:38.805000Z",
+                ]
+                let data = try JSONSerialization.data(withJSONObject: json)
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+
+                let resolved = resolveSurveyTranslations(survey: survey, targetLanguage: "fr")
+                #expect(resolved.matchedKey == nil)
+
+                let display = survey.toDisplaySurvey(
+                    surveyTranslation: survey.translations?["fr"],
+                    questionTranslations: resolved.questions
+                )
+                #expect(display.appearance?.skipButtonText == "Not now")
+            }
+
             private func decodeTranslationsFixture() throws -> PostHogSurvey {
                 let data = try loadFixture("fixture_survey_translations")
                 return try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)

@@ -230,15 +230,16 @@
             return Scene(app: app, alert: alert, marker: marker, card: card)
         }
 
-        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture) throws
+        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture,
+                             lifecycle: MockApplicationLifecyclePublisher = MockApplicationLifecyclePublisher()) throws
             -> (PostHogSDK, PostHogReplayIntegration, ReplaySnapshots)
         {
+            DI.main.appLifecyclePublisher = lifecycle
             let (sut, integration, snapshots) = try makeScreenshotReplaySut {
                 $0.captureMethod = gpu ? .gpu : .standard
                 $0.maskAllTextInputs = mask
             }
             integration.gpuMirror = mirror
-            DI.main.appLifecyclePublisher = MockApplicationLifecyclePublisher()
             // drawHierarchy draws nothing in this hostless bundle.
             PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
             return (sut, integration, snapshots)
@@ -291,6 +292,28 @@
             #expect(wireframes.allSatisfy { ($0["base64"] as? String)?.hasPrefix("data:image/webp") == true })
             #expect(snapshots.metas.last?["width"] as? Int == 200)
             #expect(snapshots.metas.last?["height"] as? Int == 300)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
+        @Test("a layer whose queued encode the background drain skipped uploads no frame, falls back to nothing and frees the slot")
+        func drainedEncodeEndsLayeredCapture() async throws {
+            let mirror = try makeMirror()
+            let lifecycle = MockApplicationLifecyclePublisher()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror, lifecycle: lifecycle)
+            defer { close(sut) }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+            CATransaction.flush()
+
+            await startCaptureThenBackground(lifecycle) {
+                integration.startScreenshotCapture(window: scene.alert, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(snapshots.fullSnapshots.isEmpty)
+            #expect(snapshots.screenshots.isEmpty)
             #expect(!integration.isScreenshotRenderInFlightForTesting)
             #expect(!mirror.hasAttachedFrameForTesting)
         }
@@ -550,6 +573,30 @@
             let wireframes = try #require(snapshots.fullSnapshots.first)
             #expect(snapshots.fullSnapshots.count == 1)
             #expect(wireframes.count == 2)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
+        @Test("a layer whose render fails falls back to the default path for the whole frame, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror)
+            defer { close(sut) }
+            let lifecycle = try #require(DI.main.appLifecyclePublisher as? MockApplicationLifecyclePublisher)
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                DispatchQueue.main.sync { lifecycle.isInBackground = backgrounded }
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+
+            await capture(scene, integration, sut)
+
+            #expect(snapshots.fullSnapshots.count == (backgrounded ? 0 : 1))
+            #expect(snapshots.fullSnapshots.first?.count ?? 2 == 2)
             #expect(!integration.isScreenshotRenderInFlightForTesting)
             #expect(!mirror.hasAttachedFrameForTesting)
         }

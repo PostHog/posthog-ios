@@ -11,9 +11,10 @@
     /// this window either in place or on themselves, image-queue contents such as video, and `CAMetalLayer` pixels,
     /// which are drawn as a labelled placeholder.
     final class PostHogGPUMirrorCapture {
-        /// One mirrored tree, taken through `freeze`, `encode` and `readback` in that order on main. Each step is
-        /// a no-op (or reports failure) out of order or after `release`, and `release` is safe to call more than once,
-        /// so every exit of a capture can simply release.
+        /// One mirrored tree, taken through `freeze` on main, then `encode` and `readbackResult` on one serial queue, then
+        /// `release` on main, in that order. Each step is a no-op (or reports failure) out of order or after `release`,
+        /// from any of those threads, and `release` is safe to call more than once, so every exit of a capture can simply
+        /// release.
         final class Frame {
             private let target: Target
             var scale: CGFloat { target.scale }
@@ -31,7 +32,9 @@
             /// Every copy in the mirror, for masking them in place. Emptied by `freeze`.
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
-            var rootCopy: CALayer? { stage == .built ? root : nil }
+            var rootCopy: CALayer? { stageLock.withLock { stage == .built } ? root : nil }
+            /// Held through the render, so a `release` on main waits for one in flight.
+            private let stageLock = NSLock()
             private var stage = FrameStage.built
 
             fileprivate init(target: Target, root: CALayer, walk: Walk) {
@@ -46,35 +49,33 @@
                 copies = walk.copies
             }
 
-            /// Main thread. Commits the mirror so CARenderer sees it; host redraws after this, even in place into shared
-            /// contents, don't reach the frame. Call after the mask walk (the commit can move host layers) and in the
-            /// same turn as `build`.
+            /// Main thread. Commits the mirror so CARenderer sees it: host changes to layers after this don't reach the frame,
+            /// so its geometry and masks stay as walked. Contents the copies share are read when the render runs on the encode
+            /// queue, so a host redraw into them before then can show. Call after the mask walk (the commit can move host
+            /// layers) and in the same turn as `build`.
             func freeze() {
-                guard stage == .built else { return }
+                guard stageLock.withLock({ stage == .built }) else { return }
                 CATransaction.flush()
                 culledLayers = []
                 portalSources = []
                 copies = .init()
-                stage = .frozen
+                stageLock.withLock { stage = .frozen }
             }
 
-            /// Main thread, any run-loop turn after `freeze`. Encodes the GPU render without waiting for it; false
+            /// Any thread, after `freeze`. Encodes the GPU render without waiting for it; false
             /// when nothing could be encoded.
             func encode() -> Bool {
-                guard stage == .frozen, target.render() else { return false }
-                stage = .encoded
-                return true
+                stageLock.withLock {
+                    guard stage == .frozen, target.render() else { return false }
+                    stage = .encoded
+                    return true
+                }
             }
 
-            /// Main thread, after `encode`. Calls `completion` on `queue` with the frame's pixels (nil on failure, or when
-            /// every pixel is transparent) once the GPU has finished. Keep the frame unreleased until then.
-            func readback(on queue: DispatchQueue, completion: @escaping (CGImage?) -> Void) {
-                readbackResult(on: queue) { completion($0.image) }
-            }
-
-            /// `readback`, telling a blank frame apart from a failed one.
+            /// The thread that called `encode`, after it. Calls `completion` on `queue` once the GPU has finished, telling a
+            /// blank frame apart from a failed one. Keep the frame unreleased until then.
             func readbackResult(on queue: DispatchQueue, completion: @escaping (Readback) -> Void) {
-                guard stage == .encoded else {
+                guard stageLock.withLock({ stage == .encoded }) else {
                     queue.async { completion(.failed) }
                     return
                 }
@@ -90,8 +91,11 @@
 
             /// Main thread. Detaches the mirror from the cached renderer; the layers are taken apart and freed off-main.
             func release() {
-                guard stage != .released else { return }
-                stage = .released
+                let alreadyReleased = stageLock.withLock {
+                    defer { stage = .released }
+                    return stage == .released
+                }
+                guard !alreadyReleased else { return }
                 copies = .init()
                 let wrapper = target.wrapper
                 guard wrapper.sublayers?.first === root else { return }

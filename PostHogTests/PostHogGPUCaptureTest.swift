@@ -23,6 +23,18 @@
         override class var layerClass: AnyClass { CAMetalLayer.self }
     }
 
+    /// Fills itself with `color`, redrawing its own contents on each change.
+    private final class SwatchView: UIView {
+        var color = UIColor.red {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_: CGRect) {
+            color.setFill()
+            UIRectFill(bounds)
+        }
+    }
+
     private final class TransformLayerView: UIView {
         override class var layerClass: AnyClass { CATransformLayer.self }
     }
@@ -71,6 +83,11 @@
     @Suite("Replay GPU capture", .serialized)
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
+        /// Keeps the GPU encode queue busy for a moment, so an encode queued now waits behind it.
+        private func holdEncodeQueue() {
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { Thread.sleep(forTimeInterval: 0.2) }
+        }
+
         /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
         private func render(_ window: UIWindow, with mirror: PostHogGPUMirrorCapture, scale: CGFloat = 1,
                             integration: PostHogReplayIntegration = PostHogReplayIntegration()) async throws -> (CGImage, [CGRect])
@@ -82,7 +99,7 @@
             frame.freeze()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             return try (#require(image), rects)
@@ -116,7 +133,7 @@
             frame.freeze()
             #expect(frame.encode(), sourceLocation: sourceLocation)
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             let cgImage = try #require(image, sourceLocation: sourceLocation)
@@ -2058,10 +2075,202 @@
             frame.freeze()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(image == nil)
+        }
+
+        @Test("A capture renders off main: the encode finishes while main waits on the encode queue, with the frozen mirror's pixels")
+        func encodeRunsOffMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var encodedOnMain: Bool?
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                encodedOnMain = Thread.isMainThread
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            var encodedAgain = true
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+                // Already encoded by the queued block, so a second encode is refused.
+                encodedAgain = frame.encode()
+            }
+            frame.release()
+            #expect(encodedOnMain == false)
+            #expect(!encodedAgain)
+            let image = try #require(readback?.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
+        }
+
+        @Test("A capture whose app went to the background before its render submits no GPU work and reports the skip")
+        func encodeSkipsInBackground() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            let readback = await withCheckedContinuation { continuation in
+                holdEncodeQueue()
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                // As on `didEnterBackground`, with the encode still queued.
+                PostHogReplayIntegration.drainGPUEncodes()
+            }
+            if let readback {
+                Issue.record("read back \(readback), expected a skip")
+            }
+            // Still frozen: the skipped capture never encoded.
+            #expect(frame.encode())
+            frame.release()
+        }
+
+        @Test("A capture back from the background renders while the off-main lifecycle flag still reads backgrounded")
+        func encodeRunsWithStaleBackgroundFlag() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+            // Between willEnterForeground and didBecomeActive: main reads `.inactive`, the observed flag still says background.
+            let center = NotificationCenter()
+            let lifecycle = ApplicationLifecyclePublisher(notificationCenter: center, applicationState: { .inactive })
+            center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            DI.main.appLifecyclePublisher = lifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            try #require(!lifecycle.isInBackground)
+            try #require(await Task.detached { lifecycle.isInBackground }.value)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+            }
+            frame.release()
+            let image = try #require(readback?.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
+        }
+
+        @Test("didEnterBackground returns only once a queued encode has run, skipping its render, even after replay stopped",
+              arguments: [false, true])
+        func backgroundDrainsQueuedEncode(replayStopped: Bool) async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, _, _) = try makeSut()
+            defer { sut.close() }
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var skipped: Bool?
+            holdEncodeQueue()
+            PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            if replayStopped {
+                sut.stopSessionRecording()
+            }
+            mockLifecycle.simulateAppDidEnterBackground()
+            // The encode already ran, so its completion is already queued here.
+            PostHogReplayIntegration.dispatchQueue.sync {}
+            frame.release()
+
+            #expect(skipped == true)
+            #expect(!rendered)
+        }
+
+        @Test("didEnterBackground drains a queued encode when the app switched to GPU capture after install")
+        func backgroundDrainsAfterSwitchingToGPU() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, _, _) = try makeSut(gpuCapture: false)
+            defer { sut.close() }
+            sut.config.sessionReplayConfig.captureMethod = .gpu
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var skipped: Bool?
+            holdEncodeQueue()
+            PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            mockLifecycle.simulateAppDidEnterBackground()
+            PostHogReplayIntegration.dispatchQueue.sync {}
+            frame.release()
+
+            #expect(skipped == true)
+            #expect(!rendered)
+        }
+
+        @Test("Captures render off main while main keeps scrolling and redrawing the layers their copies share contents with")
+        func encodeOffMainWhileMainCommits() async throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+            let scroll = UIScrollView(frame: window.bounds)
+            window.addSubview(scroll)
+            let swatch = SwatchView(frame: CGRect(x: 0, y: 600, width: 320, height: 40))
+            window.addSubview(swatch)
+            var labels: [UILabel] = []
+            for row in 0 ..< 120 {
+                let cell = UIView(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: 320, height: 44))
+                let shape = CAShapeLayer()
+                shape.path = CGPath(ellipseIn: CGRect(x: 4, y: 4, width: 36, height: 36), transform: nil)
+                shape.fillColor = UIColor.systemTeal.cgColor
+                cell.layer.addSublayer(shape)
+                let label = UILabel(frame: CGRect(x: 48, y: 0, width: 260, height: 44))
+                label.text = "row \(row)"
+                cell.addSubview(label)
+                labels.append(label)
+                scroll.addSubview(cell)
+            }
+            scroll.contentSize = CGSize(width: 320, height: 120 * 44)
+            let fixture = try await makeFixture(window: window)
+            defer { fixture.close() }
+
+            var tick = 0
+            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
+                tick += 1
+                scroll.contentOffset.y = CGFloat(tick * 7 % 4000)
+                labels[tick % labels.count].text = "tick \(tick)"
+                swatch.color = tick.isMultiple(of: 2) ? .red : .green
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            defer { timer.invalidate() }
+
+            // Inset from the swatch's edges, which blend with the window's background.
+            let swatchPixels = CGRect(x: 2, y: 602, width: 316, height: 36)
+            let area = Int(swatchPixels.width * swatchPixels.height)
+            for _ in 0 ..< 12 {
+                let pixels = try await Pixels(capture(fixture).image)
+                let red = pixels.count(in: swatchPixels) { $0.red > 200 && $0.green < 60 }
+                let green = pixels.count(in: swatchPixels) { $0.green > 200 && $0.red < 60 }
+                // A redraw racing the off-main render may show, but whole: never part old and part new.
+                #expect(red == area || green == area, "\(red) red and \(green) green of \(area) swatch pixels")
+            }
+            #expect(tick > 0, "main never scrolled during the captures")
         }
 
         @Test("A lens portal or its source mid-animation has its masks where the pixels are drawn", arguments: [true, false])
@@ -2515,6 +2724,65 @@
             #expect(snapshots.screenshots.isEmpty)
         }
 
+        @Test("A capture whose queued encode the background drain skipped uploads nothing, falls back to nothing and frees the slot")
+        func drainedEncodeEndsCapture() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // A fallback here would upload a frame from the default path.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            await startCaptureThenBackground(mockLifecycle) {
+                integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(!rendered)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.isEmpty)
+        }
+
+        @Test("A capture whose render fails falls back to the default path, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // drawHierarchy draws nothing in this hostless bundle; the fallback still has to upload a frame.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                DispatchQueue.main.sync { mockLifecycle.isInBackground = backgrounded }
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
+
+            await waitForCaptureToFinish(integration)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.count == (backgrounded ? 0 : 1))
+        }
+
         @Test("With the flag off, a capture takes the default path and never touches the GPU capture")
         func flagOffTakesDefaultPath() async throws {
             let mirror = try makeMirror()
@@ -2679,7 +2947,7 @@
             mirror.purge()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(try Pixels(#require(image))[100, 150] == .blue)

@@ -109,7 +109,8 @@
             var hasUnsettledReporters = false
             var hasEmptyReporters = false
             for reporter in liveReporters {
-                guard reporter.isVisibleToWindow(window, insideCover: cover) else { continue }
+                // Another window's presentation may be unreadable: only this window passed the caller's check.
+                guard reporter.window === window, reporter.isVisibleToWindow(window, insideCover: cover) else { continue }
                 guard reporter.hasCompletedFirstLayout else {
                     hasUnsettledReporters = true
                     continue

@@ -147,6 +147,26 @@
             #expect(layers.map(ObjectIdentifier.init) == [ObjectIdentifier(alert)])
         }
 
+        @Test("Measuring one window's masks doesn't read another window's presentation")
+        func otherWindowsReportersAreNotRead() {
+            let tapped = window()
+            let other = window(level: .alert)
+            defer {
+                tapped.isHidden = true
+                other.isHidden = true
+            }
+            // A transparent ancestor makes the visibility check read its presentation.
+            let hidden = addMismatchedAnimation(to: other)
+            hidden.alpha = 0
+            let mask = PostHogMaskReporterUIView(frame: hidden.bounds)
+            hidden.addSubview(mask)
+            mask.layoutSubviews()
+            defer { mask.removeFromSuperview() }
+
+            #expect(!tapped.hasUnreadablePresentationForReplay())
+            #expect(PostHogSessionReplayMaskRegistry.shared.maskedRects(in: tapped).regions.isEmpty)
+        }
+
         @Test("The bridge skips the frame and recording stays active")
         func bridgeSkipsFrame() throws {
             let config = PostHogConfig(projectToken: UUID().uuidString)

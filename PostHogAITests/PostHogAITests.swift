@@ -3,7 +3,7 @@
 //  PostHogAITests
 //
 
-#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+#if canImport(FoundationModels, _version: 2.0) && compiler(>=6.4) && !os(tvOS)
     import Foundation
     import FoundationModels
     import OHHTTPStubs

@@ -3,7 +3,7 @@
 //  PostHogAI
 //
 
-#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+#if canImport(FoundationModels, _version: 2.0) && compiler(>=6.4) && !os(tvOS)
     import FoundationModels
 
     /// Runs `Base` unchanged and tells the tracker when a turn's first model call starts and when a

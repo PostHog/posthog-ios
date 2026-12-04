@@ -3,8 +3,9 @@
 //  PostHogAI
 //
 
-// Needs the iOS 27 SDK (Swift 6.4): LanguageModel and session usage are new there.
-#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+// Needs the iOS 27 SDK (FoundationModels 2.0, Swift 6.4): LanguageModel and session usage are new
+// there. The compiler check alone isn't enough: Swift 6.4 can be paired with an older SDK.
+#if canImport(FoundationModels, _version: 2.0) && compiler(>=6.4) && !os(tvOS)
     import FoundationModels
     import PostHog
 

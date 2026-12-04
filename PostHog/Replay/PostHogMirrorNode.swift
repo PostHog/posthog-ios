@@ -94,9 +94,23 @@
             get { children.isEmpty ? nil : children }
             set {
                 children.forEach { $0.superlayer = nil }
-                children = []
                 hasSetSublayers = true
-                newValue?.forEach(addSublayer)
+                guard let newValue else {
+                    children = []
+                    return
+                }
+                // Fresh nodes are taken as given; from the first one already placed (or listed twice), each moves as
+                // `addSublayer` moves it.
+                children = newValue
+                for index in newValue.indices {
+                    let node = newValue[index]
+                    guard node.superlayer == nil else {
+                        children = Array(newValue[..<index])
+                        newValue[index...].forEach(addSublayer)
+                        return
+                    }
+                    node.superlayer = self
+                }
             }
         }
 

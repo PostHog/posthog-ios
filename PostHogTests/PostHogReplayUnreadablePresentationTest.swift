@@ -103,6 +103,50 @@
             #expect(layers.map(ObjectIdentifier.init) == [ObjectIdentifier(alert)])
         }
 
+        @Test("Mask rects passed in still skip the frame")
+        func overrideMaskRectsSkipFrame() {
+            let window = window()
+            defer { window.isHidden = true }
+            let view = addMismatchedAnimation(to: window)
+            #expect(PostHogReplayIntegration().prepareScreenshotWireframe(window, overrideMaskRects: []) == nil)
+
+            view.layer.removeAllAnimations()
+            CATransaction.flush()
+            #expect(PostHogReplayIntegration().prepareScreenshotWireframe(window, overrideMaskRects: []) != nil)
+        }
+
+        @Test("Touches are skipped while an animation can't be read")
+        func touchIsSkipped() {
+            let window = window()
+            defer { window.isHidden = true }
+            let view = addMismatchedAnimation(to: window)
+            #expect(PostHogReplayIntegration().unmaskedTouch(UITouch(), in: window) == nil)
+
+            view.layer.removeAllAnimations()
+            CATransaction.flush()
+            #expect(PostHogReplayIntegration().unmaskedTouch(UITouch(), in: window) != nil)
+        }
+
+        @Test("A base window whose own layer can't be read is hidden under the window above")
+        func unreadableBaseLayerFailsClosed() {
+            let base = window()
+            let alert = window(level: .alert)
+            defer {
+                base.isHidden = true
+                alert.isHidden = true
+            }
+            #expect(PostHogReplayIntegration.screenshotLayers(keyWindow: alert, candidates: [base, alert]).count == 2)
+
+            let animation = CABasicAnimation(keyPath: "position")
+            animation.fromValue = NSNumber(value: 0.0)
+            animation.toValue = NSValue(cgPoint: CGPoint(x: 100, y: 150))
+            animation.duration = 60
+            base.layer.add(animation, forKey: "mismatched")
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+            let layers = PostHogReplayIntegration.screenshotLayers(keyWindow: alert, candidates: [base, alert])
+            #expect(layers.map(ObjectIdentifier.init) == [ObjectIdentifier(alert)])
+        }
+
         @Test("The bridge skips the frame and recording stays active")
         func bridgeSkipsFrame() throws {
             let config = PostHogConfig(projectToken: UUID().uuidString)

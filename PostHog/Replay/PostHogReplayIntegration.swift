@@ -1411,7 +1411,7 @@
             }
         }
 
-        private func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
+        func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
             // this will bail on view controller animations (interactive or not)
             if !window.isVisible() || isAnimatingTransition(window) || window.hasCameraForReplay() {
                 return nil
@@ -3406,6 +3406,17 @@
 
     // MARK: - Explicitly masked touches
 
+    extension PostHogReplayIntegration {
+        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
+            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
+            if window.hasCameraForReplay() || window.hasUnreadablePresentationForReplay() {
+                return nil
+            }
+            let location = touch.location(in: window)
+            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
+        }
+    }
+
     private extension PostHogReplayIntegration {
         /// Nil for other phases and for touches in an explicit mask. A touch that began masked stays dropped
         /// through its end, because a handler of its start may have removed or hidden the masked view.
@@ -3430,15 +3441,6 @@
             default:
                 return nil
             }
-        }
-
-        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
-            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
-            if window.hasCameraForReplay() || window.hasUnreadablePresentationForReplay() {
-                return nil
-            }
-            let location = touch.location(in: window)
-            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
         }
 
         /// Whether `point` lands on a `ph-no-capture` view or a `postHogMask()` region. Masking

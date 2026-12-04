@@ -221,6 +221,26 @@
                 #expect(display.appearance?.skipButtonText == "Not now")
             }
 
+            @Test("skipButtonText translation applies when the survey has no appearance")
+            func skipButtonTextTranslationWithoutAppearance() throws {
+                let json: [String: Any] = [
+                    "id": "no-appearance-survey",
+                    "name": "Survey",
+                    "type": "popover",
+                    "questions": [["id": "q1", "type": "open", "question": "Question?"]],
+                    "translations": ["fr": ["skipButtonText": "Passer"]],
+                    "start_date": "2025-01-16T22:23:38.805000Z",
+                ]
+                let data = try JSONSerialization.data(withJSONObject: json)
+                let survey = try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)
+                #expect(survey.appearance == nil)
+
+                let display = survey.toDisplaySurvey(surveyTranslation: survey.translations?["fr"])
+                #expect(display.appearance?.skipButtonText == "Passer")
+                #expect(display.appearance?.displayThankYouMessage == true)
+                #expect(survey.toDisplaySurvey().appearance == nil)
+            }
+
             private func decodeTranslationsFixture() throws -> PostHogSurvey {
                 let data = try loadFixture("fixture_survey_translations")
                 return try PostHogApi.jsonDecoder.decode(PostHogSurvey.self, from: data)

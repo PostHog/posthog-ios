@@ -71,13 +71,16 @@
                     return true
                 }
                 guard sealed else { return }
-                rootNode?.dropSources()
-                culledLayers = []
+                copies.dropSources()
                 portalSources = []
+                // They hold no layers now, so they're freed off main, after the make.
+                let retired = (copies, culledLayers)
                 copies = .init()
+                culledLayers = []
                 let generation = PostHogGPUMirrorCapture.encodeGeneration
                 PostHogGPUMirrorCapture.encodeQueue.async { [self] in
                     materialize(ifStillAt: generation)
+                    withExtendedLifetime(retired) {}
                 }
             }
 

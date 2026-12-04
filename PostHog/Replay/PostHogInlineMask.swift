@@ -147,6 +147,11 @@
                 return [first] + (laterCopies[id] ?? [])
             }
 
+            /// Main thread. Only copies have a source, and every copy is recorded here.
+            func dropSources() {
+                copies.forEach { $0.dropSource() }
+            }
+
             mutating func recordHiddenByPortal(_ copy: MirrorNode) {
                 hiddenByPortal.insert(ObjectIdentifier(copy))
             }

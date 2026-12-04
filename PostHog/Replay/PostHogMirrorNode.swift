@@ -15,9 +15,9 @@
         }
 
         let kind: Kind
-        /// The layer this node copies; nil for layers the mirror or the mask adds, and after `dropSources`.
+        /// The layer this node copies; nil for layers the mirror or the mask adds, and after `dropSource`.
         private(set) var source: CALayer?
-        /// Whether the node copies a window layer, which stays known after `dropSources`.
+        /// Whether the node copies a window layer, which stays known after `dropSource`.
         let isCopy: Bool
         /// Whether the mirror made this copy outside any portal.
         var isInPlaceCopy = false
@@ -539,12 +539,10 @@
 
         // MARK: - Layers
 
-        /// Main thread. Lets go of the window's layers, so the nodes, freed off-main, never hold a window layer's last
+        /// Main thread. Lets go of the window's layer, so the node, freed off-main, never holds a window layer's last
         /// reference.
-        func dropSources() {
+        func dropSource() {
             source = nil
-            children.forEach { $0.dropSources() }
-            _mask??.dropSources()
         }
 
         /// Any thread, inside a transaction the caller commits. Builds the layer tree from the nodes alone and the layers

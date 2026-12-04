@@ -719,7 +719,7 @@
             if info.copiesWithInitLayer, PostHogGlassStandIn.isGlassBackground(source) { walk.glass = PostHogGlassStandIn.kind(of: source) }
             defer { walk.glass = enclosingGlass }
             var children: [MirrorNode] = []
-            for child in source.sublayers ?? [] {
+            source.forEachSublayer { child in
                 if let childCopy = mirror(child, parent: space, walk: &walk) {
                     children.append(childCopy)
                 }

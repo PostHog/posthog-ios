@@ -1586,17 +1586,17 @@
         private func findMaskableLayers(_ layer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
                                         _ culled: Culled)
         {
-            for sublayer in layer.sublayers ?? [] {
+            layer.forEachSublayer { sublayer in
                 // Skip layers tagged with .postHogNoMask(), and layers the GPU capture left out of the frame
                 if sublayer.postHogNoMask || isCulled(sublayer, culled) {
-                    continue
+                    return
                 }
 
                 // Skip backing layers for child UIViews. Those are visited when
                 // findMaskableWidgets recurses into the child view, so traversing
                 // them here would duplicate large layer subtrees on iOS 26.
                 if let sublayerView = sublayer.delegate as? UIView, sublayerView !== view {
-                    continue
+                    return
                 }
 
                 findMaskableLayers(at: sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
@@ -1609,9 +1609,7 @@
                                         _ maskableWidgets: inout [MaskedRegion], _ culled: Culled)
         {
             maskLayerIfSensitive(sublayer, noCapture: noCapture, window, &maskableWidgets)
-            if let sublayers = sublayer.sublayers, !sublayers.isEmpty {
-                findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
-            }
+            findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
         }
 
         @available(iOS 26.0, *)

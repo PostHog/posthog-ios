@@ -382,6 +382,20 @@
     }
 
     extension CALayer {
+        private static let sublayersGetter = #selector(getter: CALayer.sublayers)
+
+        /// Calls `body` with each sublayer, read through the public getter as the array CALayer returns, without
+        /// bridging it to a Swift Array.
+        func forEachSublayer(_ body: (CALayer) -> Void) {
+            guard let sublayers = perform(Self.sublayersGetter)?.takeUnretainedValue() else { return }
+            let array = unsafeBitCast(sublayers, to: CFArray.self)
+            withExtendedLifetime(array) {
+                for index in 0 ..< CFArrayGetCount(array) {
+                    body(Unmanaged<CALayer>.fromOpaque(CFArrayGetValueAtIndex(array, index)!).takeUnretainedValue())
+                }
+            }
+        }
+
         func toPresentationRect(_ window: UIWindow?, outsets: UIEdgeInsets = .zero) -> CGRect {
             if hasAppDefinedLayerInChain {
                 return failingClosedWhileAnimating(convert(bounds.outset(by: outsets), to: window?.layer), in: window)

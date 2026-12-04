@@ -1393,6 +1393,21 @@ enum PostHogRemoteConfigTest {
                 #expect(afterFlags.flagId == 6)
             }
 
+            @Test("a partial flags response reports a trigger group flag leg with the value the committed flags keep")
+            func partialFlagsResponseReportsGroupFlagWithKeptValue() async {
+                let recorder = ExposureRecorder()
+                let sut = exposureSut(recorder: recorder, groups: [flagGroup("g1", flag: "bool-value")])
+                await reloadConfigThenFlags(sut)
+                #expect(recorder.values(for: "bool-value").count == 1)
+
+                server.errorsWhileComputingFlags = true
+                await loadFeatureFlags(sut)
+
+                #expect(sut.getFeatureFlag("bool-value") as? Bool == true)
+                #expect(recorder.values(for: "bool-value").count == 2)
+                #expect(recorder.values(for: "bool-value").last.flatMap { $0 } as? Bool == true)
+            }
+
             @Test("a reset() during the trigger group flag leg report hands the load callback the post-reset result")
             func resetDuringTriggerGroupFlagLegReportHandsCallbackPostResetResult() async throws {
                 let storage = PostHogStorage(config)

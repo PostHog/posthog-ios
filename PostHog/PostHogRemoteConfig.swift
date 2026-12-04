@@ -660,7 +660,7 @@ class PostHogRemoteConfig {
                 // /flags carries no config; re-arm from the cached remote config. After the commit above,
                 // so the linked flag report reads this response's flags, metadata, and loaded state.
                 #if os(iOS)
-                    if self.rearmSessionReplayAndReportIsStale(featureFlags: featureFlags, generation: generation, callback: callback) {
+                    if self.rearmSessionReplayAndReportIsStale(featureFlags: loadedFeatureFlags ?? featureFlags, generation: generation, callback: callback) {
                         return
                     }
                 #endif

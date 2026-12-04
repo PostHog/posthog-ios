@@ -76,19 +76,37 @@
             #expect(props["$ai_output_tokens"] as? Int == 3)
             let input = try #require(props["$ai_input"] as? [[String: Any]])
             #expect(input.map { $0["role"] as? String } == ["user", "assistant", "user"])
+            #expect(props["$ai_tools_called"] == nil)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Privacy mode leaves prompts and responses out but keeps the numbers")
-        func privacyMode() async throws {
+        @Test("Turns of one session share a trace ID, and another session gets its own")
+        func traceIdPerSession() {
             let session = LanguageModelSession(model: FakeModel())
+            let first = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
+            let second = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
+            let other = AIGenerationTurn(session: LanguageModelSession(model: FakeModel()), model: "fake", provider: "test",
+                                         privacyMode: true, extra: nil)
+
+            #expect(first.traceId == second.traceId)
+            #expect(first.traceId != other.traceId)
+            let props = first.properties(session: session, error: nil)
+            #expect(props["$ai_trace_id"] as? String == first.traceId)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Privacy mode leaves prompts and responses out but keeps the numbers and the names of tools called")
+        func privacyMode() async throws {
+            let session = LanguageModelSession(model: FakeModel(), tools: [Temperature()], instructions: "Use the tool.")
             let turn = AIGenerationTurn(session: session, model: "fake", provider: "test", privacyMode: true, extra: nil)
             _ = try await session.respond(to: "Secret")
             let props = turn.properties(session: session, error: nil)
 
             #expect(props["$ai_input"] == nil)
             #expect(props["$ai_output_choices"] == nil)
-            #expect(props["$ai_input_tokens"] as? Int == 12)
+            #expect(props["$ai_input_tokens"] as? Int == 52)
+            #expect(props["$ai_tools_called"] as? String == "getTemperature")
+            #expect(props["$ai_tool_call_count"] as? Int == 1)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

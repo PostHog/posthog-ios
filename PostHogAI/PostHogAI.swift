@@ -19,7 +19,8 @@
         /// create the stream inside `body` too, and iterate it there:
         ///
         /// ```swift
-        /// let reply = try await PostHogAI.capture(session, model: "claude-sonnet-5", provider: "anthropic") {
+        /// let session = LanguageModelSession()
+        /// let reply = try await PostHogAI.capture(session, model: "apple-foundation-model", provider: "apple") {
         ///     try await session.respond(to: prompt)
         /// }
         /// ```
@@ -28,21 +29,24 @@
         /// session gained while `body` ran, so overlapping turns would count each other's.
         ///
         /// The event carries the token counts the model reported for the whole turn, including any
-        /// tool calls, plus latency, tools, model parameters and, when the turn fails, the error.
-        /// It's sent with `PostHogSDK.captureAi`, so it goes through your `beforeSend` hooks.
+        /// tool calls, plus latency, tools, the names of the tools it called, model parameters and,
+        /// when the turn fails, the error. Every turn of a session shares one `$ai_trace_id`, so a
+        /// conversation shows as one trace. It's sent with `PostHogSDK.captureAi`, so it goes through your `beforeSend` hooks.
         /// `body`'s result and errors pass through unchanged.
         ///
         /// - Parameters:
         ///   - session: The session `body` calls.
-        ///   - model: The model name to report, for example `"claude-sonnet-5"`. PostHog uses it to
+        ///   - model: The model name to report, for example `"apple-foundation-model"` for Apple's
+        ///     on-device model. For a paid model, use the provider's model name: PostHog uses it to
         ///     look up pricing.
-        ///   - provider: The provider to report, for example `"apple"` or `"anthropic"`.
+        ///   - provider: The provider to report, for example `"apple"`.
         ///   - privacyMode: When `true` (the default), prompts and responses are left out of the
         ///     event, and a failed turn's `$ai_error` names only the error's type and case, because
         ///     an error's description can contain the prompt. Set to `false` to send the prompts and
         ///     responses as `$ai_input` and `$ai_output_choices`, and the full error description.
         ///   - properties: Extra properties to add to the event. They override the built-in ones, so
-        ///     pass the same `$ai_trace_id` on every turn to group a conversation into one trace.
+        ///     pass your own `$ai_trace_id` to group turns differently, for example a conversation
+        ///     that spans several sessions.
         ///   - postHog: The SDK instance that captures the event.
         ///   - body: The session call to run.
         /// - Returns: Whatever `body` returns.
@@ -68,6 +72,24 @@
         }
     }
 
+    /// One trace ID per session, so all of a conversation's turns group into one trace. Sessions are
+    /// held weakly, so a session's ID goes away with it.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    @available(tvOS, unavailable)
+    enum SessionTraceIds {
+        private static let lock = NSLock()
+        private nonisolated(unsafe) static let ids = NSMapTable<LanguageModelSession, NSString>.weakToStrongObjects()
+
+        static func id(for session: LanguageModelSession) -> String {
+            lock.withLock {
+                if let id = ids.object(forKey: session) { return id as String }
+                let id = UUID().uuidString
+                ids.setObject(id as NSString, forKey: session)
+                return id
+            }
+        }
+    }
+
     /// Snapshot of a session taken before a turn, used to work out what the turn added.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
     @available(tvOS, unavailable)
@@ -76,7 +98,7 @@
         let provider: String
         let privacyMode: Bool
         let extra: [String: Any]?
-        let traceId = UUID().uuidString
+        let traceId: String
         let entriesBefore: Int
         let usageBefore: LanguageModelSession.Usage
         let start = ContinuousClock.now
@@ -86,6 +108,7 @@
             self.provider = provider
             self.privacyMode = privacyMode
             self.extra = extra
+            traceId = SessionTraceIds.id(for: session)
             entriesBefore = session.transcript.count
             usageBefore = session.usage
         }
@@ -120,6 +143,15 @@
 
             if let tools = Self.toolDefinitions(in: entries), !tools.isEmpty {
                 props["$ai_tools"] = tools.map(Self.tool)
+            }
+            // Only the names, so PostHog can show tool use even when privacy mode leaves out the output.
+            let toolsCalled = added.flatMap { entry -> [String] in
+                if case let .toolCalls(calls) = entry { return calls.map(\.toolName) }
+                return []
+            }
+            if !toolsCalled.isEmpty {
+                props["$ai_tools_called"] = toolsCalled.joined(separator: ",")
+                props["$ai_tool_call_count"] = toolsCalled.count
             }
             if let promptIndex, case let .prompt(prompt) = entries[promptIndex] {
                 let params = Self.modelParameters(prompt)

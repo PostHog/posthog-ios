@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.9
+
+### Patch Changes
+
+- 8d75efe: Fix session replay crashing the app while an animation Core Animation can't interpolate runs; frames and touches are skipped until it ends.
+
 ## 4.2.8
 
 ### Patch Changes

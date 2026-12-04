@@ -1416,6 +1416,10 @@
             if !window.isVisible() || isAnimatingTransition(window) || window.hasCameraForReplay() {
                 return nil
             }
+            // The mask walk checks the presentation tree can be read; rects passed in skip it, and the render still reads it.
+            if overrideMaskRects != nil, window.hasUnreadablePresentationForReplay() {
+                return nil
+            }
 
             // nil = a mask reporter has no geometry yet; capturing now could show that
             // content unmasked. Skip the tick (fail closed), like the transition bail.
@@ -1449,6 +1453,9 @@
             // can land mid-turn, so commit first; at the opportunity there's nothing left to commit.
             if window.layer.containsAppDefinedLayer {
                 CATransaction.flush()
+            }
+            guard !window.hasUnreadablePresentationForReplay() else {
+                return nil
             }
 
             // A cover such as a SwiftUI `fullScreenCover` leaves the screen it hides attached to
@@ -2954,6 +2961,9 @@
             {
                 // Camera first: its layers can trap when presentation() copies them.
                 guard window.isVisible(), !window.hasCameraForReplay(), !isAnimatingTransition(window) else { return .skipped }
+                // `build` commits first. Committing here instead lets the check see the animations it would start.
+                CATransaction.flush()
+                guard !window.hasUnreadablePresentationForReplay() else { return .skipped }
                 guard let frame = mirror.build(window: window, scale: scale) else { return .unbuilt }
                 let maskingGeneration = currentMaskingGeneration
                 let regions = MaskedRegion.deferringRects {
@@ -3424,7 +3434,7 @@
 
         func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
             // Presentation-layer reads can trap on camera windows, and no frames are captured there.
-            if window.hasCameraForReplay() {
+            if window.hasCameraForReplay() || window.hasUnreadablePresentationForReplay() {
                 return nil
             }
             let location = touch.location(in: window)
@@ -3529,6 +3539,10 @@
         }
 
         private static func isOpaqueCover(_ window: UIWindow, over base: UIWindow) -> Bool {
+            // Failing closed: a window whose presentation can't be read hides what's under it, and its own capture is
+            // skipped. A camera window is never walked: copying its layers traps.
+            if !window.hasCameraForReplay(), window.hasUnreadablePresentationForReplay() { return true }
+            if base.layer.hasUnreadableOwnPresentation { return true }
             guard isUnclippedCover(window, over: base) else { return false }
             if PostHogPresentationCover.hasOpaqueBackground(window) { return true }
             if let root = window.rootViewController?.viewIfLoaded, root.window === window, !root.isHidden,

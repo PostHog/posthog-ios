@@ -78,6 +78,8 @@
 		3AC745C6296D6FE60025C109 /* PostHog.h in Headers */ = {isa = PBXBuildFile; fileRef = 3AC745B8296D6FE60025C109 /* PostHog.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E1A0B0063A0B000100000001 /* PHURLSessionTaskSafeAccess.h in Headers */ = {isa = PBXBuildFile; fileRef = E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		E1A0B0013A0B000100000001 /* PHURLSessionTaskSafeAccess.m in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */; };
+		E1A0B0073A0B000100000001 /* PHLayerSafeAccess.h in Headers */ = {isa = PBXBuildFile; fileRef = E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */; settings = {ATTRIBUTES = (Private, ); }; };
+		E1A0B00A3A0B000100000001 /* PHLayerSafeAccess.m in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */; };
 		3AE3FB2C2991320300AFFC18 /* Api.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB2B2991320300AFFC18 /* Api.swift */; };
 		3AE3FB332991388500AFFC18 /* PostHogQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB322991388500AFFC18 /* PostHogQueue.swift */; };
 		3AE3FB37299162EA00AFFC18 /* PostHogApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB36299162EA00AFFC18 /* PostHogApi.swift */; };
@@ -362,6 +364,7 @@
 		DA578E9C2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA578E9B2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift */; };
 		C0FFEE842FA000030000E001 /* DrainMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE842FA000030000E002 /* DrainMain.swift */; };
 		C08700012E00000100000870 /* PostHogReplayCameraTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C08700022E00000100000870 /* PostHogReplayCameraTest.swift */; };
+		C11550012E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */; };
 		C0870A012E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */; };
 		C0A1E0DA7E57000000000A01 /* PostHogClearedContentMaskingTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */; };
 		C0A1E0DA7E57000000000C01 /* PostHogAppLayerPresentationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */; };
@@ -962,6 +965,8 @@
 		3AC745BF296D6FE60025C109 /* PostHogTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PostHogTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PHURLSessionTaskSafeAccess.h; sourceTree = "<group>"; };
 		E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PHURLSessionTaskSafeAccess.m; sourceTree = "<group>"; };
+		E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PHLayerSafeAccess.h; sourceTree = "<group>"; };
+		E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PHLayerSafeAccess.m; sourceTree = "<group>"; };
 		3AE3FB2B2991320300AFFC18 /* Api.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Api.swift; sourceTree = "<group>"; };
 		3AE3FB322991388500AFFC18 /* PostHogQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogQueue.swift; sourceTree = "<group>"; };
 		3AE3FB36299162EA00AFFC18 /* PostHogApi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogApi.swift; sourceTree = "<group>"; };
@@ -1250,6 +1255,7 @@
 		DA578E9B2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockApplicationLifecyclePublisher.swift; sourceTree = "<group>"; };
 		C0FFEE842FA000030000E002 /* DrainMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrainMain.swift; sourceTree = "<group>"; };
 		C08700022E00000100000870 /* PostHogReplayCameraTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayCameraTest.swift; sourceTree = "<group>"; };
+		C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayUnreadablePresentationTest.swift; sourceTree = "<group>"; };
 		C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayLayoutCaptureTest.swift; sourceTree = "<group>"; };
 		C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogClearedContentMaskingTest.swift; sourceTree = "<group>"; };
 		C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogAppLayerPresentationTest.swift; sourceTree = "<group>"; };
@@ -1909,6 +1915,8 @@
 				BF5E00000000000000000007 /* PHObjCExceptionCatcher.m */,
 				E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */,
 				E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */,
+				E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */,
+				E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */,
 			);
 			path = ObjCExceptionSupport;
 			sourceTree = "<group>";
@@ -1996,6 +2004,7 @@
 				DA6F24812D4A6CA100CA2777 /* PostHogApiTest.swift */,
 				DA578E9D2D6858B200B3A56C /* PostHogScreenViewIntegrationTest.swift */,
 				C08700022E00000100000870 /* PostHogReplayCameraTest.swift */,
+				C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */,
 				C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */,
 				C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */,
 				C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */,
@@ -2940,6 +2949,7 @@
 				3AC745C6296D6FE60025C109 /* PostHog.h in Headers */,
 				BF5E00000000000000000002 /* PHObjCExceptionCatcher.h in Headers */,
 				E1A0B0063A0B000100000001 /* PHURLSessionTaskSafeAccess.h in Headers */,
+				E1A0B0073A0B000100000001 /* PHLayerSafeAccess.h in Headers */,
 				DA0B66A52D64EC00006F5FF3 /* ph_sharpyuv_csp.h in Headers */,
 				DA0B66A62D64EC00006F5FF3 /* ph_sharpyuv_dsp.h in Headers */,
 				DA0B66A72D64EC00006F5FF3 /* ph_huffman_utils.h in Headers */,
@@ -3535,6 +3545,7 @@
 				DAB9E23F2DE8901D00E62DB9 /* URLSessionInterceptor.swift in Sources */,
 				BF5E00000000000000000003 /* PHObjCExceptionCatcher.m in Sources */,
 				E1A0B0013A0B000100000001 /* PHURLSessionTaskSafeAccess.m in Sources */,
+				E1A0B00A3A0B000100000001 /* PHLayerSafeAccess.m in Sources */,
 				DA5175B32F6C4CEA00F0E00A /* PostHogReplayBufferDelegate.swift in Sources */,
 				DA5175B42F6C4CEA00F0E00A /* PostHogReplayBufferQueue.swift in Sources */,
 				69F23A782BB30991001194F6 /* NetworkSample.swift in Sources */,
@@ -3897,6 +3908,7 @@
 				69ED1AB62C90711D00FE7A91 /* PostHogSDKPersonProfilesTest.swift in Sources */,
 				DA578E9E2D6858BA00B3A56C /* PostHogScreenViewIntegrationTest.swift in Sources */,
 				C08700012E00000100000870 /* PostHogReplayCameraTest.swift in Sources */,
+				C11550012E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift in Sources */,
 				C0870A012E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift in Sources */,
 				C0A1E0DA7E57000000000A01 /* PostHogClearedContentMaskingTest.swift in Sources */,
 				C0A1E0DA7E57000000000C01 /* PostHogAppLayerPresentationTest.swift in Sources */,

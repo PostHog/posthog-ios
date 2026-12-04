@@ -2186,4 +2186,63 @@
             expectSameAsPlainRead(tree: toggle.layer, keys, "switch animating")
         }
     }
+    /// The GPU mirror keeps a shape layer's path without copying it: CAShapeLayer stores its own immutable copy.
+    @Suite("Replay GPU mirror shape layer paths", .serialized)
+    @MainActor
+    struct PostHogShapePathImmutabilityTest {
+        @Test("The setter stores its own copy, which later changes to the path set don't reach, and the getter returns it each time")
+        func setterStoresItsOwnCopy() throws {
+            let mutable = CGMutablePath()
+            mutable.addRect(CGRect(x: 0, y: 0, width: 10, height: 10))
+            let bezier = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 10, height: 10))
+            let cases: [(String, CGPath, () -> Void)] = [
+                ("CGMutablePath", mutable, { mutable.addRect(CGRect(x: 0, y: 0, width: 50, height: 50)) }),
+                ("CGPath(rect:)", CGPath(rect: CGRect(x: 0, y: 0, width: 10, height: 10), transform: nil), {}),
+                ("UIBezierPath.cgPath", bezier.cgPath, { bezier.append(UIBezierPath(rect: CGRect(x: 0, y: 0, width: 50, height: 50))) }),
+            ]
+            for (name, path, mutate) in cases {
+                let shape = CAShapeLayer()
+                shape.path = path
+                let stored = try #require(shape.path)
+                #expect(stored !== path, "\(name): the layer keeps the path it was given")
+                #expect(shape.path === stored, "\(name): the getter returns a different path each time")
+                let before = stored.boundingBox
+                mutate()
+                #expect(shape.path === stored)
+                #expect(stored.boundingBox == before, "\(name): changing the path set changed the stored one")
+            }
+            #expect(mutable.boundingBox != CGRect(x: 0, y: 0, width: 10, height: 10))
+        }
+
+        @Test("A presentation shares its model's path")
+        func presentationSharesTheModelPath() async throws {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+            window.isHidden = false
+            defer { window.isHidden = true }
+            let shape = CAShapeLayer()
+            shape.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+            shape.path = CGPath(ellipseIn: shape.bounds, transform: nil)
+            window.layer.addSublayer(shape)
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            let views: [UIView] = [UISwitch(), spinner, UIProgressView(progressViewStyle: .default), UISegmentedControl(items: ["a", "b"])]
+            for (index, view) in views.enumerated() {
+                view.frame = CGRect(x: 10, y: 100 + CGFloat(index) * 60, width: 120, height: 40)
+                window.addSubview(view)
+            }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            var presented = 0
+            func visit(_ layer: CALayer) {
+                if let shape = layer as? CAShapeLayer, let path = shape.path, let presentation = shape.presentation() {
+                    presented += 1
+                    #expect(presentation.path === path, "\(type(of: shape)) under \(String(describing: shape.superlayer?.delegate))")
+                }
+                layer.sublayers?.forEach(visit)
+            }
+            visit(window.layer)
+            #expect(presented > 0)
+        }
+    }
 #endif

@@ -1047,7 +1047,8 @@
                 copy.truncationMode = text.truncationMode
             case .shape:
                 let shape = presentation as! CAShapeLayer
-                copy.path = shape.path.map(Self.detachedPath)
+                // The setter stores its own immutable copy, which the getter returns: the host can't change it.
+                copy.path = shape.path
                 copy.fillColor = shape.fillColor
                 copy.strokeColor = shape.strokeColor
                 copy.lineWidth = shape.lineWidth

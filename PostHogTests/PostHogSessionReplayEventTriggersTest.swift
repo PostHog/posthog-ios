@@ -556,6 +556,45 @@
             #expect(calls.allSatisfy { $0.properties["$feature_flag"] as? String != "unmatched_replay_flag" })
         }
 
+        @Test("the v1 linked flag read by replay sends one $feature_flag_called event")
+        func linkedFlagReadByReplaySendsOneFeatureFlagCalledEvent() async throws {
+            server.featureFlags = ["unmatched_replay_flag": true]
+            let sut = getSut(linkedFlagNotMatched: true)
+            defer { sut.close() }
+            server.reset(batchCount: 1)
+
+            await reloadFlags(sut)
+
+            let calls = try await flagCalledEvents(sut).filter { $0.properties["$feature_flag"] as? String == "unmatched_replay_flag" }
+            #expect(calls.count == 1)
+        }
+
+        @Test("under react native the v1 linked flag read by replay sends no event but an app read does")
+        func reactNativeLinkedFlagReplayReadSendsNoEventButAppReadDoes() async throws {
+            let original = postHogSdkName
+            postHogSdkName = "posthog-react-native"
+            defer { postHogSdkName = original }
+
+            server.featureFlags = ["unmatched_replay_flag": true]
+            let sut = getSut(linkedFlagNotMatched: true)
+            defer { sut.close() }
+            server.reset(batchCount: 1)
+
+            await reloadFlags(sut)
+
+            let linkedFlagCalls = { (events: [PostHogEvent]) in
+                events.filter { $0.properties["$feature_flag"] as? String == "unmatched_replay_flag" }
+            }
+            #expect(try await linkedFlagCalls(flagCalledEvents(sut)).isEmpty)
+
+            server.reset(batchCount: 1)
+            #expect(sut.getFeatureFlag("unmatched_replay_flag") as? Bool == true)
+
+            let appReadCalls = try await linkedFlagCalls(flagCalledEvents(sut))
+            #expect(appReadCalls.count == 1)
+            #expect(appReadCalls.first?.properties["$feature_flag_response"] as? Bool == true)
+        }
+
         @Test("v1 event triggers do not gate recording under trigger groups")
         func eventTriggersIgnoredUnderTriggerGroups() async throws {
             let sut = getSut(

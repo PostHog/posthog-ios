@@ -956,6 +956,86 @@ enum PostHogRemoteConfigTest {
                 #expect(callbackInvoked == false)
             }
 
+            private func expectNoLinkedFlagReportUnderReactNative(expectedActive: Bool, configure: () -> Void) async {
+                let originalSdkName = postHogSdkName
+                postHogSdkName = "posthog-react-native"
+                defer { postHogSdkName = originalSdkName }
+
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+
+                let recorder = ExposureRecorder()
+                let sut = getSut(storage: storage) { key, value in
+                    recorder.record(key, value)
+                }
+
+                server.returnReplay = true
+                server.returnReplayWithVariant = true
+                configure()
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(sut.isSessionReplayFlagActive() == expectedActive)
+                #expect(recorder.all.isEmpty)
+            }
+
+            @Test("v1 bool linked flag is not reported under react native when true")
+            func v1BoolLinkedFlagIsNotReportedUnderReactNativeWhenTrue() async {
+                await expectNoLinkedFlagReportUnderReactNative(expectedActive: true) {}
+            }
+
+            @Test("v1 bool linked flag is not reported under react native when false")
+            func v1BoolLinkedFlagIsNotReportedUnderReactNativeWhenFalse() async {
+                await expectNoLinkedFlagReportUnderReactNative(expectedActive: false) {
+                    server.replayVariantValue = false
+                }
+            }
+
+            @Test("v1 variant linked flag is not reported under react native")
+            func v1VariantLinkedFlagIsNotReportedUnderReactNative() async {
+                await expectNoLinkedFlagReportUnderReactNative(expectedActive: true) {
+                    server.returnReplayWithMultiVariant = true
+                    server.replayVariantName = "recording-platform"
+                    server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
+                }
+            }
+
+            private func cachedLinkedFlagSut(recorder: ExposureRecorder) -> PostHogRemoteConfig {
+                let storage = PostHogStorage(config)
+                storage.setDictionary(forKey: .remoteConfig, contents: [
+                    "sessionRecording": ["endpoint": "/s/", "linkedFlag": "v1-flag"],
+                ])
+                storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["v1-flag": true])
+                return getSut(storage: storage) { key, value in
+                    recorder.record(key, value)
+                }
+            }
+
+            @Test("the cache preload at init reports the v1 linked flag from the cached flags")
+            func cachePreloadReportsV1LinkedFlagFromCachedFlags() {
+                defer { PostHogStorage(config).reset() }
+
+                let recorder = ExposureRecorder()
+                let sut = cachedLinkedFlagSut(recorder: recorder)
+
+                #expect(sut.isSessionReplayFlagActive() == true)
+                #expect(recorder.keys == ["v1-flag"])
+            }
+
+            @Test("the cache preload at init does not report the v1 linked flag under react native")
+            func cachePreloadDoesNotReportV1LinkedFlagUnderReactNative() {
+                let originalSdkName = postHogSdkName
+                postHogSdkName = "posthog-react-native"
+                defer { postHogSdkName = originalSdkName }
+                defer { PostHogStorage(config).reset() }
+
+                let recorder = ExposureRecorder()
+                let sut = cachedLinkedFlagSut(recorder: recorder)
+
+                #expect(sut.isSessionReplayFlagActive() == true)
+                #expect(recorder.all.isEmpty)
+            }
+
             @Test("session replay re-arms from cached config after reset")
             func sessionReplayReArmsFromCachedConfigAfterReset() async {
                 let storage = PostHogStorage(config)

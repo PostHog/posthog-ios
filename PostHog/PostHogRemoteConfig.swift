@@ -449,10 +449,15 @@ class PostHogRemoteConfig {
 
         // The caller reports this after releasing `sessionReplayLock`. Capturing
         // `$feature_flag_called` reads replay state under that lock, and the lock is not recursive.
-        if let flagKey, let flagValue, config.sendFeatureFlagEvent {
+        if let flagKey, let flagValue, reportsReplayFlagExposures {
             return (recordingActive, flagKey, flagValue)
         }
         return (recordingActive, nil, nil)
+    }
+
+    /// Off when `sendFeatureFlagEvent` is off, and under React Native, whose JS SDK reports the replay flags.
+    private var reportsReplayFlagExposures: Bool {
+        config.sendFeatureFlagEvent && postHogSdkName != "posthog-react-native"
     }
 
     private static func linkedFlagExposures(flagKey: String?, flagValue: Any?) -> [LinkedFlagExposure] {
@@ -743,9 +748,8 @@ class PostHogRemoteConfig {
             return triggerGroupFlagExposures(groups, featureFlags: featureFlags)
         }
 
-        /// Off when `sendFeatureFlagEvent` is off, and under React Native, whose JS layer evaluates trigger groups.
         private func triggerGroupFlagExposures(_ groups: [PostHogTriggerGroup], featureFlags: [String: Any]) -> [LinkedFlagExposure] {
-            guard config.sendFeatureFlagEvent, postHogSdkName != "posthog-react-native" else { return [] }
+            guard reportsReplayFlagExposures else { return [] }
             var seen = Set<String>()
             return groups.compactMap { group -> LinkedFlagExposure? in
                 guard group.conditions.hasFlagLeg,

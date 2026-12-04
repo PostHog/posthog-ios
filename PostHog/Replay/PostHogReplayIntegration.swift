@@ -1671,7 +1671,9 @@
         private func isTextViewSensitive(_ view: UITextView) -> Bool {
             // textStorage rather than attributedText, which copies the whole text.
             // A content transition keeps drawing cleared text, as for labels.
-            ((isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
+            // Sensitive types are masked even when empty: autofill can fill them before the frame renders.
+            view.isSensitiveText()
+                || (isTextInputSensitive(view) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.textStorage)
         }
 

@@ -402,6 +402,39 @@
             #expect(isCovered(overflow.toAbsoluteRect(window), by: sut.integration.collectMaskableRects(in: window)))
         }
 
+        enum EmptyTextView: String, CaseIterable {
+            case secure, emailContentType, passwordContentType
+        }
+
+        @Test("an empty sensitive text view is masked before autofill fills it", arguments: EmptyTextView.allCases)
+        func emptySensitiveTextViewIsMasked(kind: EmptyTextView) {
+            let sut = makeSut(maskAllTextInputs: false)
+            defer { teardown(sut) }
+
+            let textView = UITextView(frame: CGRect(x: 24, y: 120, width: 200, height: 80))
+            switch kind {
+            case .secure: textView.isSecureTextEntry = true
+            case .emailContentType: textView.textContentType = .emailAddress
+            case .passwordContentType: textView.textContentType = .password
+            }
+            let window = makeWindow(containing: textView)
+
+            let rects = sut.integration.collectMaskableRects(in: window)
+            textView.text = "user@example.com"
+
+            #expect(rects == [textView.frame])
+        }
+
+        @Test("an empty non-sensitive text view stays unmasked")
+        func emptyPlainTextViewIsNotMasked() {
+            let sut = makeSut()
+            defer { teardown(sut) }
+
+            let window = makeWindow(containing: UITextView(frame: CGRect(x: 24, y: 120, width: 200, height: 80)))
+
+            #expect(sut.integration.collectMaskableRects(in: window) == [])
+        }
+
         @Test("an empty non-sensitive text field stays unmasked when text inputs aren't masked")
         func emptyPlainTextFieldIsNotMasked() {
             let sut = makeSut(maskAllTextInputs: false)

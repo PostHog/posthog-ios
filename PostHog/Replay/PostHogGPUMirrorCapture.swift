@@ -215,6 +215,9 @@
             let name: String
             /// Bridged once: KVC takes an `NSString`, and bridging `name` for every layer shows in the mirror walk.
             private let key: NSString
+            /// `key` for `shouldArchiveValue(forKey:)`, nil for a key that check doesn't skip reads of. NSString-backed,
+            /// so passing it back to Objective-C doesn't bridge it again.
+            private let archiveKey: String?
             private let defaultValue: NSObject?
             private static let valueForKey = #selector(NSObject.value(forKey:))
 
@@ -222,11 +225,15 @@
                 guard CALayer.instancesRespond(to: NSSelectorFromString(name)) else { return nil }
                 self.name = name
                 key = name as NSString
+                // UIKit's layers archive contentsMultiplyColor while it's unset, so checking first would only add a call.
+                archiveKey = name == "contentsMultiplyColor" ? nil : key as String
                 defaultValue = CALayer().value(forKey: name) as? NSObject
             }
 
             /// The layer's value when it differs from a fresh layer's.
             func changedValue(in layer: CALayer) -> NSObject? {
+                // A layer archives only the keys set on it: cheaper than reading a value KVC boxes, mostly to the default.
+                if let archiveKey, !layer.shouldArchiveValue(forKey: archiveKey) { return nil }
                 guard let value = layer.perform(Self.valueForKey, with: key)?.takeUnretainedValue() as? NSObject,
                       !value.isEqual(defaultValue)
                 else { return nil }

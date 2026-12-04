@@ -19,6 +19,8 @@
         private(set) var source: CALayer?
         /// Whether the node copies a window layer, which stays known after `dropSources`.
         let isCopy: Bool
+        /// Whether the mirror made this copy outside any portal.
+        var isInPlaceCopy = false
         /// Where the mirror placed the node; nil when it couldn't (3D or flipped geometry above it, or through a portal).
         var placement: PostHogInlineMask.Placement?
         /// A layer made on main from a live one (a backdrop, glass panel material), in a transaction main committed.

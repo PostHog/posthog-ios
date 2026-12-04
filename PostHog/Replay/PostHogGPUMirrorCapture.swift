@@ -53,7 +53,7 @@
                 culledLayers = walk.culled
                 portalSources = walk.portalSources.map { drawn in
                     var source = drawn.source
-                    source.hasInPlaceCopies = walk.copies.sources(in: drawn.copies).allSatisfy { walk.inPlaceCopied.contains(ObjectIdentifier($0)) }
+                    source.hasInPlaceCopies = walk.copies.sources(in: drawn.copies).allSatisfy(walk.copies.hasInPlaceCopy)
                     return source
                 }
                 copies = walk.copies
@@ -250,10 +250,6 @@
             var portalSources: [(source: PostHogPortalSource, copies: Range<Int>)] = []
             /// Sources a portal draws in place of themselves: left out where they sit, without being culled.
             var hiddenSources: Set<ObjectIdentifier> = []
-            /// Copies of view-backed layers outside any portal, for hiding a source mirrored before its portal.
-            var viewCopies: [ObjectIdentifier: MirrorNode] = [:]
-            /// Layers with a copy outside any portal.
-            var inPlaceCopied: Set<ObjectIdentifier> = []
             var portalsInProgress: Set<ObjectIdentifier> = []
             /// The Liquid Glass background the walk is inside, if any.
             var glass: PostHogGlassStandIn.Kind?
@@ -702,7 +698,8 @@
 
             if portal.value(forKey: "hidesSourceLayer") as? Bool == true {
                 walk.hiddenSources.insert(id)
-                if let copy = walk.viewCopies[id] {
+                // A source mirrored before its portal; `view` makes it view-backed.
+                if let copy = walk.copies.inPlaceCopy(of: source) {
                     copy.isHidden = true
                     walk.copies.recordHiddenByPortal(copy)
                 }
@@ -738,10 +735,7 @@
             let copy = prebuilt.map { MirrorNode(prebuilt: $0, kind: info.kind, isBackdrop: true, source: source) }
                 ?? plainCopy(presentation, kind: info.kind, source: source)
             copy.placement = placement
-            if walk.portalsInProgress.isEmpty {
-                walk.inPlaceCopied.insert(ObjectIdentifier(source))
-                if source.delegate is UIView { walk.viewCopies[ObjectIdentifier(source)] = copy }
-            }
+            if walk.portalsInProgress.isEmpty { copy.isInPlaceCopy = true }
             walk.copies.record(copy)
             copyGeometry(from: presentation, geometry: geometry, source: source, to: copy)
             // A transform layer renders none of its own style, contents, effects or mask, and warns when they're set.
@@ -778,7 +772,7 @@
         private func copyMask(of source: CALayer, to copy: MirrorNode, walk: inout Walk) {
             guard let mask = source.mask else { return }
             // A mask that renders nothing (hidden, transparent) shows nothing of the layer. The copy is hidden
-            // rather than left out, since `walk.viewCopies` may already hold it.
+            // rather than left out, since a portal hiding its source may already hold it.
             copy.mask = mirror(mask, parent: .unknown, walk: &walk)
             if copy.mask == nil { copy.isHidden = true }
         }

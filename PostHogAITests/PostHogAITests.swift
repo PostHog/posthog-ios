@@ -307,11 +307,18 @@
             _ = try await first.value
 
             let generation = try await events.wait(for: "$ai_generation")
-            #expect(generation["$ai_input_tokens"] as? Int == 5)
+            try await Task.sleep(for: .milliseconds(700))
+            let all = events.all(named: "$ai_generation")
+            // Each turn's input, tokens and output, to tell apart how the framework rejected the prompt.
+            let seen = all.map { event in
+                let input = (event["$ai_input"] as? [[String: Any]])?.compactMap { $0["content"] as? String } ?? []
+                let output = (event["$ai_output_choices"] as? [[String: Any]])?.compactMap { $0["content"] as? String } ?? []
+                return "input=\(input) tokens=\(event["$ai_input_tokens"] ?? "-")/\(event["$ai_output_tokens"] ?? "-") output=\(output)"
+            }
+            #expect(generation["$ai_input_tokens"] as? Int == 5, "\(seen)")
             #expect(generation["$ai_output_tokens"] as? Int == 4)
             #expect(generation["$ai_is_error"] == nil)
-            try await Task.sleep(for: .milliseconds(700))
-            #expect(events.all(named: "$ai_generation").count == 1)
+            #expect(all.count == 1, "\(seen)")
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

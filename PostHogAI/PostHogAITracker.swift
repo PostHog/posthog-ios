@@ -143,14 +143,19 @@
             // missing a tool call that's added and removed again at once.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
-                self.stateLock.withLock {
-                    self.stateVersion += 1
-                    let state = SessionState(responding: session.isResponding, entries: Array(session.transcript),
-                                             tokens: TokenCounts(session.usage), time: .now, version: self.stateVersion)
-                    self.queue.async {
-                        self.state = state
-                        self.apply(state, now: state.time)
-                    }
+                self.copy(session)
+            }
+        }
+
+        /// Copies the session's state and queues it, numbered in the order copies are taken.
+        private func copy(_ session: LanguageModelSession) {
+            stateLock.withLock {
+                stateVersion += 1
+                let state = SessionState(responding: session.isResponding, entries: Array(session.transcript),
+                                         tokens: TokenCounts(session.usage), time: .now, version: stateVersion)
+                queue.async {
+                    self.state = state
+                    self.apply(state, now: state.time)
                 }
             }
         }
@@ -167,20 +172,24 @@
 
         /// Applies a copy of the session's state. Only the latest copy, matching the session as it is
         /// now, can end a turn: what the wrapped model reports, such as calls still running, is about
-        /// the session now. An older copy only adds its entries, and a later one ends the turn. The
-        /// latest copy can say the session is responding when it stopped just as the copy was taken,
-        /// so that's read again.
+        /// the session now. An older copy only adds its entries, and a later one ends the turn.
+        ///
+        /// The session doesn't always report its last change, such as when it stops responding just
+        /// as a copy is taken. So the latest copy reads whether it's responding again, and if the
+        /// session has stopped but moved on from the copy, it's copied again.
         private func apply(_ state: SessionState, now: ContinuousClock.Instant, force: Bool = false) {
-            var responding = true
-            if stateLock.withLock({ stateVersion }) == state.version {
-                if let session {
-                    let unchanged = session.transcript.count == state.entries.count && TokenCounts(session.usage) == state.tokens
-                    responding = unchanged ? session.isResponding : true
-                } else {
-                    responding = state.responding
-                }
+            guard stateLock.withLock({ stateVersion }) == state.version else {
+                update(responding: true, entries: state.entries, tokens: state.tokens, now: now)
+                return
             }
-            update(responding: responding, entries: state.entries, tokens: state.tokens, now: now, force: force)
+            guard let session else {
+                update(responding: state.responding, entries: state.entries, tokens: state.tokens, now: now, force: force)
+                return
+            }
+            let unchanged = session.transcript.count == state.entries.count && TokenCounts(session.usage) == state.tokens
+            let responding = session.isResponding
+            update(responding: unchanged ? responding : true, entries: state.entries, tokens: state.tokens, now: now, force: force)
+            if !unchanged, !responding { copy(session) }
         }
 
         // MARK: - Called by the wrapped model

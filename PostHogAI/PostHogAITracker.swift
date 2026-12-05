@@ -121,22 +121,37 @@
             }
             self.session = session
             // Called after each change, possibly on several threads at once. Reading the properties
-            // here is what keeps them observed; the state itself is read again on the queue, so
-            // updates are applied in order and the last change of a turn is never missed.
+            // here is what keeps them observed. The state is read again on the queue, so updates are
+            // applied in order and the last change of a turn is never missed. The transcript is also
+            // copied here: a tool that fails at once is added and removed again before the queue reads
+            // it, and this copy is the only place its call is seen.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
-                _ = (session.isResponding, session.transcript.count, session.usage)
-                self.scheduleUpdate()
+                _ = (session.isResponding, session.usage)
+                self.scheduleUpdate(seen: Array(session.transcript))
             }
         }
 
-        private func scheduleUpdate(after delay: DispatchTimeInterval? = nil, force: Bool = false) {
+        private func scheduleUpdate(seen: [Transcript.Entry]? = nil, after delay: DispatchTimeInterval? = nil, force: Bool = false) {
             let work = { [weak self] in
                 guard let self, let session = self.session else { return }
+                let tokens = TokenCounts(session.usage)
+                if let seen, self.addsToCurrentTurn(seen) {
+                    // Only adds entries: the turn can't end on a copy that may already be out of date.
+                    self.update(responding: true, entries: seen, tokens: tokens, now: .now)
+                }
                 self.update(responding: session.isResponding, entries: Array(session.transcript),
-                            tokens: TokenCounts(session.usage), now: .now, force: force)
+                            tokens: tokens, now: .now, force: force)
             }
             if let delay { queue.asyncAfter(deadline: .now() + delay, execute: work) } else { queue.async(execute: work) }
+        }
+
+        /// Whether a copy of the transcript taken when a change was reported has entries the queue
+        /// hasn't seen yet. Copies can arrive out of order, so an older one is ignored.
+        private func addsToCurrentTurn(_ entries: [Transcript.Entry]) -> Bool {
+            guard entries.count > scanned else { return false }
+            if let turn, turn.promptIndex < entries.count, entries[turn.promptIndex].id != turn.promptId { return false }
+            return true
         }
 
         // MARK: - Called by the wrapped model

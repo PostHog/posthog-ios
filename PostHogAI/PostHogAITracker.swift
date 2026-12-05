@@ -115,9 +115,10 @@
             let traceId = UUID().uuidString
             let spanId = UUID().uuidString
             let start = ContinuousClock.now
-            /// The user when the turn started, so its events stay theirs if the app resets or
-            /// identifies another user before the turn ends. `nil` means the current user.
-            var distinctId: String?
+            /// The user when the turn started, and whether they had opted out. If either has changed
+            /// when the turn ends, its events are dropped: they'd mix two users' data, or send data
+            /// from while the user was opted out. `nil` when the turn's start wasn't seen.
+            var startedAs: (distinctId: String, optedOut: Bool)?
         }
 
         init(model: some LanguageModel, postHog: PostHogSDK, privacyMode: Bool, properties: [String: Any]?,
@@ -234,10 +235,10 @@
         }
 
         func turnStarted(promptId: String) {
-            let distinctId = postHog.getDistinctId()
+            let startedAs = (distinctId: postHog.getDistinctId(), optedOut: postHog.isOptOut())
             lock.withLock {
                 guard turnSpans[promptId] == nil else { return }
-                turnSpans[promptId] = TurnSpan(distinctId: distinctId.isEmpty ? nil : distinctId)
+                turnSpans[promptId] = TurnSpan(startedAs: startedAs)
             }
         }
 
@@ -381,7 +382,7 @@
                 props["$ai_is_error"] = true
                 if let error { props["$ai_error"] = describe(error) }
             }
-            capture(props, as: span.distinctId)
+            capture(props, of: span)
         }
 
         /// Captures each tool call in a turn's entries as an `$ai_span` event, timed from when the call
@@ -416,8 +417,7 @@
                         props["$ai_is_error"] = true
                         anyFailed = true
                     }
-                    postHog.captureAi("$ai_span", distinctId: span.distinctId,
-                                      properties: props.merging(properties) { _, theirs in theirs })
+                    capture(props, of: span, as: "$ai_span")
                 }
             }
             return anyFailed
@@ -439,7 +439,7 @@
                                              tokens: takeTurnTokens(tokens))
             props["$ai_is_error"] = true
             if let error { props["$ai_error"] = describe(error) }
-            capture(props, as: span?.distinctId)
+            capture(props, of: span ?? TurnSpan())
         }
 
         /// The tokens used since the last captured turn. Session usage is cumulative and covers every
@@ -472,8 +472,13 @@
             return props
         }
 
-        private func capture(_ props: [String: Any], as distinctId: String?) {
-            postHog.captureAi("$ai_generation", distinctId: distinctId, properties: props.merging(properties) { _, theirs in theirs })
+        private func capture(_ props: [String: Any], of span: TurnSpan, as event: String = "$ai_generation") {
+            if let startedAs = span.startedAs,
+               startedAs.optedOut || startedAs.distinctId != postHog.getDistinctId()
+            {
+                return
+            }
+            postHog.captureAi(event, properties: props.merging(properties) { _, theirs in theirs })
         }
 
         private func describe(_ error: Error) -> String {

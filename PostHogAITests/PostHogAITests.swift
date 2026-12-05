@@ -450,23 +450,34 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("A turn's events go to the user who started it, even if another user is identified mid-turn")
+        @Test("A turn's events are dropped if another user is identified or the user opts in mid-turn")
         func userChangesMidTurn() async throws {
-            let (sdk, events) = makeSDK()
-            defer { sdk.close() }
-            sdk.identify("user-a")
-            let session = LanguageModelSession(model: FakeModel(), tools: [SlowTemperature()], postHog: sdk)
+            for change in ["identify", "optIn"] {
+                let (sdk, events) = makeSDK()
+                defer { sdk.close() }
+                sdk.reset()
+                sdk.identify("user-a")
+                if change == "optIn" { sdk.optOut() }
+                let session = LanguageModelSession(model: FakeModel(), tools: [SlowTemperature()], postHog: sdk)
 
-            let turn = Task { try await session.respond(to: "Temperature in Lisbon?") }
-            try await Task.sleep(for: .milliseconds(120))
-            sdk.reset()
-            sdk.identify("user-b")
-            _ = try await turn.value
+                let turn = Task { try await session.respond(to: "Temperature in Lisbon?") }
+                try await Task.sleep(for: .milliseconds(120))
+                if change == "optIn" {
+                    sdk.optIn()
+                } else {
+                    sdk.reset()
+                    sdk.identify("user-b")
+                }
+                _ = try await turn.value
+                _ = try await session.respond(to: "And in Porto?")
 
-            _ = try await events.wait(for: "$ai_generation")
-            let ids = events.recorder.all.filter { $0.event.hasPrefix("$ai_") }.map(\.distinctId)
-            #expect(ids.count == 2)
-            #expect(ids.allSatisfy { $0 == "user-a" })
+                // The next turn is captured, the changed one isn't.
+                let generation = try await events.wait(for: "$ai_generation")
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(events.all(named: "$ai_generation").count == 1, "\(change)")
+                #expect(events.all(named: "$ai_span").isEmpty, "\(change)")
+                #expect((generation["$ai_input"] as? [[String: Any]])?.last?["content"] as? String == "And in Porto?")
+            }
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

@@ -36,9 +36,10 @@
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window layer's `containsAppDefinedLayer` when the walk ran.
             let containsAppDefinedLayer: Bool
-            /// nil when `build` had no `maskableLayerClass`. Holds live layers, so it's let go on main, by
-            /// `releaseLayerCandidates`, `freeze` or `release`.
+            /// nil when `build` had no `maskableLayerClass`. It and `viewRecords`, the views the walk met, hold live layers
+            /// and views, so they're let go on main, by `releaseMaskWalkRecords`, `freeze` or `release`.
             private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
+            private(set) var viewRecords: [PostHogReplayIntegration.ViewRecord]?
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
             var rootCopy: MirrorNode? { stageLock.withLock { stage == .built ? rootNode : nil } }
             /// Held through the render, so a `release` on main waits for one in flight.
@@ -64,11 +65,12 @@
                 copies = walk.copies
                 containsAppDefinedLayer = walk.containsAppDefinedLayer
                 layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
+                viewRecords = walk.candidates.views
             }
 
             /// Main thread.
-            func releaseLayerCandidates() {
-                layerCandidates = nil
+            func releaseMaskWalkRecords() {
+                (layerCandidates, viewRecords) = (nil, nil)
             }
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
@@ -83,7 +85,7 @@
                     return true
                 }
                 guard sealed else { return }
-                layerCandidates = nil
+                releaseMaskWalkRecords()
                 copies.dropSources()
                 portalSources = []
                 // They hold no layers now, so they're freed off main, after the make.
@@ -160,7 +162,7 @@
                     return stage
                 }
                 guard previous != .released else { return }
-                layerCandidates = nil
+                releaseMaskWalkRecords()
                 copies = .init()
                 // Only `freeze` queues making layers.
                 guard previous != .built else { return }
@@ -292,14 +294,14 @@
                 if !containsAppDefinedLayer, layer.containsAppDefinedLayer { containsAppDefinedLayer = true }
             }
 
-            /// What `findMaskableLayers` visits under each view's layer the walk mirrors.
+            /// What `findMaskableLayers` visits under each view's layer the walk mirrors, and the views the walk meets.
             var candidates: PostHogLayerCandidateRecorder
 
             init(scale: CGFloat, root: CALayer, maskableLayerClass: ((AnyClass) -> Bool)?) {
                 self.scale = scale
                 self.root = root
                 self.maskableLayerClass = maskableLayerClass
-                candidates = PostHogLayerCandidateRecorder(isRecording: maskableLayerClass != nil)
+                candidates = PostHogLayerCandidateRecorder(recordsCandidates: maskableLayerClass != nil)
             }
         }
 

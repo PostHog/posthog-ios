@@ -248,17 +248,7 @@
                     force: Bool = false)
         {
             let ids = entries.map(\.id)
-            let kept = zip(seenIds, ids).prefix { $0.0 == $0.1 }.count
-            if kept < seenIds.count {
-                if turn != nil {
-                    // The framework removed a failed turn's entries, or only a rejected prompt.
-                    if !seenIds[kept...].allSatisfy(rejectedPrompts.contains) { turn?.failed = true }
-                    scanned = kept
-                } else {
-                    // Between turns, the app replaced the transcript: what it holds now isn't new turns.
-                    scanned = ids.count
-                }
-            }
+            noteChangedEntries(ids)
             let added = scanned < entries.count
             for index in scanned ..< entries.count {
                 let entry = entries[index]
@@ -283,30 +273,7 @@
             if added, !responding, turn?.awaitsResponse == true { turn?.respondingUnreliable = true }
 
             guard !responding, lock.withLock({ callsInFlight }) == 0 else { return }
-            if let current = turn, !current.failed, current.awaitsResponse, !force,
-               lock.withLock({ lastError == nil })
-            {
-                // The turn may still be running a tool or about to call the model again: the session
-                // reports it isn't responding then if it rejects a second prompt. A tool that failed
-                // while the app keeps the transcript on errors looks the same, so wait a little.
-                deferFinish(after: .seconds(2))
-                return
-            }
-            if let current = turn, current.respondingUnreliable, !force {
-                // The session said it wasn't responding while the turn went on, so it can say so
-                // before the turn's last usage arrives. Finish once its state settles.
-                deferFinish(after: .milliseconds(500))
-                return
-            }
-            if let current = turn, tokens == tokenBaseline, !force,
-               lock.withLock({ lastError == nil && turnSpans[current.promptId] != nil })
-            {
-                // The model ran without error, but its usage hasn't reached the session yet, as when
-                // the session rejects a second prompt mid-turn and reports it isn't responding.
-                // Wait for the next change, or finish without tokens if none comes.
-                deferFinish(after: .milliseconds(500))
-                return
-            }
+            if !force, deferFinishIfUnsettled(tokens: tokens) { return }
             if let current = turn {
                 finish(current, entries: current.entries, tokens: tokens, now: now)
                 turn = nil
@@ -314,6 +281,49 @@
                 finishUnseenTurn(tokens: tokens, now: now)
             }
             lock.withLock { activeSession = nil }
+        }
+
+        /// Handles entries removed or replaced since the last scan.
+        private func noteChangedEntries(_ ids: [String]) {
+            let kept = zip(seenIds, ids).prefix { $0.0 == $0.1 }.count
+            guard kept < seenIds.count else { return }
+            if turn != nil {
+                // The framework removed a failed turn's entries, or only a rejected prompt.
+                if !seenIds[kept...].allSatisfy(rejectedPrompts.contains) { turn?.failed = true }
+                scanned = kept
+            } else {
+                // Between turns, the app replaced the transcript: what it holds now isn't new turns.
+                scanned = ids.count
+            }
+        }
+
+        /// Defers finishing the turn when it may not be over, or its usage may not have arrived.
+        private func deferFinishIfUnsettled(tokens: TokenCounts) -> Bool {
+            if let current = turn, !current.failed, current.awaitsResponse,
+               lock.withLock({ lastError == nil })
+            {
+                // The turn may still be running a tool or about to call the model again: the session
+                // reports it isn't responding then if it rejects a second prompt. A tool that failed
+                // while the app keeps the transcript on errors looks the same, so wait a little.
+                deferFinish(after: .seconds(2))
+                return true
+            }
+            if let current = turn, current.respondingUnreliable {
+                // The session said it wasn't responding while the turn went on, so it can say so
+                // before the turn's last usage arrives. Finish once its state settles.
+                deferFinish(after: .milliseconds(500))
+                return true
+            }
+            if let current = turn, tokens == tokenBaseline,
+               lock.withLock({ lastError == nil && turnSpans[current.promptId] != nil })
+            {
+                // The model ran without error, but its usage hasn't reached the session yet, as when
+                // the session rejects a second prompt mid-turn and reports it isn't responding.
+                // Wait for the next change, or finish without tokens if none comes.
+                deferFinish(after: .milliseconds(500))
+                return true
+            }
+            return false
         }
 
         /// Whether a prompt was sent before the running turn answered, so the session rejects it.

@@ -375,11 +375,18 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("In privacy mode, an error is named by its type and case but not its values or description",
+        @Test("In privacy mode, an error is named by its type and case, or its domain and code, but not its values or description",
               arguments: [
                   (Leaky.rejected(prompt: "my secret") as Error, "Leaky.rejected"),
                   (Leaky.timedOut as Error, "Leaky"),
                   (LeakyStruct(prompt: "my secret") as Error, "LeakyStruct"),
+                  (NSError(domain: "Outer", code: -1, userInfo: [
+                      NSLocalizedDescriptionKey: "my secret",
+                      NSMultipleUnderlyingErrorsKey: [NSError(domain: "Middle", code: 1001, userInfo: [
+                          NSUnderlyingErrorKey: NSError(domain: "Inner", code: 64, userInfo: [NSLocalizedDescriptionKey: "my secret"]),
+                      ])],
+                  ]) as Error, "Outer -1 (Inner 64)"),
+                  (NSError(domain: "Outer", code: 7, userInfo: [NSLocalizedDescriptionKey: "my secret"]) as Error, "Outer 7"),
               ])
         func privateErrorSummary(error: Error, expected: String) {
             #expect(PostHogAITracker.privateErrorSummary(error) == expected)

@@ -402,8 +402,21 @@
 
         /// Names an error without its description or associated values, which can echo the prompt:
         /// the type, plus the enum case when it has a payload, such as
-        /// `GenerationError.exceededContextWindowSize`.
+        /// `GenerationError.exceededContextWindowSize`. An `NSError`, as the framework raises when
+        /// the model fails to load, is named by its domain and code, and those of the error at the
+        /// bottom of its underlying errors, which say what failed.
         static func privateErrorSummary(_ error: Error) -> String {
+            if Swift.type(of: error) is NSError.Type {
+                let outer = error as NSError
+                var inner = outer
+                while let next = (inner.userInfo[NSUnderlyingErrorKey] as? NSError)
+                    ?? (inner.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError])?.first
+                {
+                    inner = next
+                }
+                let summary = "\(outer.domain) \(outer.code)"
+                return inner === outer ? summary : "\(summary) (\(inner.domain) \(inner.code))"
+            }
             let type = String(describing: Swift.type(of: error))
             let mirror = Mirror(reflecting: error)
             if mirror.displayStyle == .enum, let caseName = mirror.children.first?.label {

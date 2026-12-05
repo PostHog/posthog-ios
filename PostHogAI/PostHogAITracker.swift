@@ -52,9 +52,12 @@
         // Only used on `queue`.
         private let queue = DispatchQueue(label: "com.posthog.ai.session")
         private var scanned = 0
+        /// The IDs of the entries scanned so far, to tell entries removed or replaced from new ones.
+        private var seenIds: [String] = []
         private var tokenBaseline = TokenCounts()
         private var turn: Turn?
-        private var finishDeferred = false
+        /// Counts deferred finishes, so only the latest one runs, and finishing a turn cancels it.
+        private var deferral = 0
         /// The session's state as of its most recent change.
         private var state: SessionState?
         /// Prompts the session rejected because a turn was still running. Some framework versions
@@ -79,9 +82,18 @@
             /// failed turn's entries.
             var entries: [Transcript.Entry]
             var failed = false
+            /// Whether entries arrived while the session said it wasn't responding.
+            var respondingUnreliable = false
             /// When each tool call, by its ID, and its output were first seen in the transcript.
             var toolCallSeen: [String: ContinuousClock.Instant] = [:]
             var toolOutputSeen: [String: ContinuousClock.Instant] = [:]
+
+            /// Whether the turn hasn't answered yet: a turn ends with a response, and until then holds
+            /// only tool calls and their outputs.
+            var awaitsResponse: Bool {
+                guard promptIndex < entries.count - 1, case .response = entries[entries.count - 1] else { return true }
+                return false
+            }
 
             mutating func saw(_ entry: Transcript.Entry, at now: ContinuousClock.Instant) {
                 switch entry {
@@ -130,17 +142,18 @@
         /// not captured.
         func watch(_ session: LanguageModelSession) {
             // Read synchronously, so a prompt sent right after init counts as new.
-            let entries = session.transcript.count
+            let ids = session.transcript.map(\.id)
             let tokens = TokenCounts(session.usage)
             queue.async {
-                self.scanned = entries
+                self.scanned = ids.count
+                self.seenIds = ids
                 self.tokenBaseline = tokens
             }
             self.session = session
-            // Called after each change. Reading the properties here keeps them observed. Each change
-            // is copied as it happens and applied in order on the queue: reading the session later
-            // would skip ahead when the queue is slow, mixing up one turn's tokens with the next and
-            // missing a tool call that's added and removed again at once.
+            // Called after changes, which the framework can report together. Reading the properties
+            // here keeps them observed. Each report's state is copied and applied in order on the
+            // queue: reading the session later would skip ahead when the queue is slow, mixing up
+            // one turn's tokens with the next.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
                 self.copy(session)
@@ -162,12 +175,22 @@
 
         /// Applies the latest state again, when something the session doesn't report has changed,
         /// such as a model call returning.
-        private func scheduleUpdate(after delay: DispatchTimeInterval? = nil, force: Bool = false) {
-            let work = { [weak self] in
+        private func scheduleUpdate() {
+            queue.async { [weak self] in
                 guard let self, let state = self.state else { return }
-                self.apply(state, now: .now, force: force)
+                self.apply(state, now: .now)
             }
-            if let delay { queue.asyncAfter(deadline: .now() + delay, execute: work) } else { queue.async(execute: work) }
+        }
+
+        /// Finishes the turn after `delay` with the session's state by then, unless it finishes
+        /// first or this is deferred again.
+        private func deferFinish(after delay: DispatchTimeInterval) {
+            deferral += 1
+            let id = deferral
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, id == self.deferral, let state = self.state else { return }
+                self.apply(state, now: .now, force: true)
+            }
         }
 
         /// Applies a copy of the session's state. Only the latest copy, matching the session as it is
@@ -224,9 +247,19 @@
         func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant,
                     force: Bool = false)
         {
-            if entries.count < scanned {
-                noteRemoval(down: entries.count)
+            let ids = entries.map(\.id)
+            let kept = zip(seenIds, ids).prefix { $0.0 == $0.1 }.count
+            if kept < seenIds.count {
+                if turn != nil {
+                    // The framework removed a failed turn's entries, or only a rejected prompt.
+                    if !seenIds[kept...].allSatisfy(rejectedPrompts.contains) { turn?.failed = true }
+                    scanned = kept
+                } else {
+                    // Between turns, the app replaced the transcript: what it holds now isn't new turns.
+                    scanned = ids.count
+                }
             }
+            let added = scanned < entries.count
             for index in scanned ..< entries.count {
                 let entry = entries[index]
                 if case .prompt = entry {
@@ -245,22 +278,35 @@
                 }
             }
             scanned = entries.count
+            seenIds = ids
             if turn?.failed == false { turn?.entries = entries }
+            if added, !responding, turn?.awaitsResponse == true { turn?.respondingUnreliable = true }
 
             guard !responding, lock.withLock({ callsInFlight }) == 0 else { return }
+            if let current = turn, !current.failed, current.awaitsResponse, !force,
+               lock.withLock({ lastError == nil })
+            {
+                // The turn may still be running a tool or about to call the model again: the session
+                // reports it isn't responding then if it rejects a second prompt. A tool that failed
+                // while the app keeps the transcript on errors looks the same, so wait a little.
+                deferFinish(after: .seconds(2))
+                return
+            }
+            if let current = turn, current.respondingUnreliable, !force {
+                // The session said it wasn't responding while the turn went on, so it can say so
+                // before the turn's last usage arrives. Finish once its state settles.
+                deferFinish(after: .milliseconds(500))
+                return
+            }
             if let current = turn, tokens == tokenBaseline, !force,
                lock.withLock({ lastError == nil && turnSpans[current.promptId] != nil })
             {
                 // The model ran without error, but its usage hasn't reached the session yet, as when
                 // the session rejects a second prompt mid-turn and reports it isn't responding.
                 // Wait for the next change, or finish without tokens if none comes.
-                if !finishDeferred {
-                    finishDeferred = true
-                    scheduleUpdate(after: .milliseconds(500), force: true)
-                }
+                deferFinish(after: .milliseconds(500))
                 return
             }
-            finishDeferred = false
             if let current = turn {
                 finish(current, entries: current.entries, tokens: tokens, now: now)
                 turn = nil
@@ -270,23 +316,17 @@
             lock.withLock { activeSession = nil }
         }
 
-        /// The framework removed a failed turn's entries, or only a rejected prompt.
-        private func noteRemoval(down count: Int) {
-            let removed = turn.map { $0.entries.count == scanned ? Array($0.entries[count...]) : [] } ?? []
-            if removed.isEmpty || !removed.allSatisfy({ rejectedPrompts.contains($0.id) }) {
-                turn?.failed = true
-            }
-            scanned = count
-        }
-
-        /// Whether a prompt was sent while the running turn hadn't added anything since its own prompt,
-        /// so the session rejects it.
+        /// Whether a prompt was sent before the running turn answered, so the session rejects it.
+        /// A turn ends with a response; until then it holds only tool calls and their outputs.
         private func isRejected(promptAt index: Int, in entries: [Transcript.Entry]) -> Bool {
             guard let previous = turn, !previous.failed, previous.promptIndex < index else { return false }
-            return entries[(previous.promptIndex + 1) ..< index].allSatisfy { rejectedPrompts.contains($0.id) }
+            let added = entries[(previous.promptIndex + 1) ..< index].filter { !rejectedPrompts.contains($0.id) }
+            if case .response = added.last { return false }
+            return true
         }
 
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
+            deferral += 1
             let (seenSpan, error) = lock.withLock { () -> (TurnSpan?, Error?) in
                 let span = turnSpans.removeValue(forKey: turn.promptId)
                 let error = lastError
@@ -300,6 +340,7 @@
                 props["$ai_time_to_first_token"] = Self.seconds(max(firstOutput - start, .zero))
             }
 
+            var toolFailed = false
             if turn.promptIndex < entries.count, case let .prompt(prompt) = entries[turn.promptIndex] {
                 let added = ArraySlice(entries[(turn.promptIndex + 1)...].filter { !rejectedPrompts.contains($0.id) })
                 if let tools = Self.toolDefinitions(in: entries), !tools.isEmpty {
@@ -319,10 +360,10 @@
                     props["$ai_input"] = entries[...turn.promptIndex].compactMap(Self.message)
                     props["$ai_output_choices"] = added.compactMap(Self.message)
                 }
-                captureToolSpans(in: added, of: turn, span: span, failed: turn.failed || error != nil)
+                toolFailed = captureToolSpans(in: added, of: turn, span: span)
             }
 
-            if turn.failed || error != nil {
+            if turn.failed || error != nil || toolFailed {
                 props["$ai_is_error"] = true
                 if let error { props["$ai_error"] = describe(error) }
             }
@@ -330,10 +371,11 @@
         }
 
         /// Captures each tool call in a turn's entries as an `$ai_span` event, timed from when the call
-        /// and its output appeared in the transcript. In a failed turn, a call with no output is marked
-        /// as an error: it failed, or never ran because another call failed. The error itself only
-        /// reaches the app.
-        private func captureToolSpans(in entries: ArraySlice<Transcript.Entry>, of turn: Turn, span: TurnSpan, failed: Bool) {
+        /// and its output appeared in the transcript. A call with no output when the turn ends is
+        /// marked as an error: it failed, or never ran because another call failed. The error itself
+        /// only reaches the app. Returns whether any call is marked so.
+        private func captureToolSpans(in entries: ArraySlice<Transcript.Entry>, of turn: Turn, span: TurnSpan) -> Bool {
+            var anyFailed = false
             var outputs: [String: Transcript.ToolOutput] = [:]
             for case let .toolOutput(output) in entries {
                 outputs[output.id] = output
@@ -356,10 +398,14 @@
                         props["$ai_input_state"] = call.arguments.jsonString
                         if let output { props["$ai_output_state"] = Self.text(output.segments) }
                     }
-                    if output == nil, failed { props["$ai_is_error"] = true }
+                    if output == nil {
+                        props["$ai_is_error"] = true
+                        anyFailed = true
+                    }
                     postHog.captureAi("$ai_span", properties: props.merging(properties) { _, theirs in theirs })
                 }
             }
+            return anyFailed
         }
 
         /// Captures a turn that failed before the watcher saw its prompt, which is known from its

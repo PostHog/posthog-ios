@@ -41,8 +41,9 @@
         ///   - instructions: Instructions for the model.
         ///   - postHog: The SDK instance that captures the events, usually `.shared`.
         ///   - postHogPrivacyMode: When `true`, prompts, responses, tool arguments and tool results are
-        ///     left out, and an error is reported by its type only, because its description can
-        ///     contain the prompt. Defaults to `false`: send them only with your users' consent.
+        ///     left out, and an error is reported without its description, which can contain the
+        ///     prompt: by its type and enum case, or an `NSError` by its domain and code. Defaults to
+        ///     `false`: send them only with your users' consent.
         ///   - postHogProperties: Properties to add to every event from this session, such as
         ///     `["feature": "chat"]`. They override the built-in ones.
         ///   - postHogSessionId: The `$ai_session_id` that groups this session's turns. Defaults to a

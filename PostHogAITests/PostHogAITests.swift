@@ -357,6 +357,99 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A prompt the session rejects while a tool runs doesn't end the running turn")
+        func rejectedPromptDuringTool() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [SlowTemperature()], postHog: sdk)
+
+            let first = Task { try await session.respond(to: "Temperature in Lisbon?") }
+            try await Task.sleep(for: .milliseconds(120))
+            await #expect(throws: (any Error).self) { try await session.respond(to: "Second") }
+            _ = try await first.value
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input_tokens"] as? Int == 52)
+            #expect(generation["$ai_is_error"] == nil)
+            #expect((generation["$ai_output_choices"] as? [[String: Any]])?.last?["content"] as? String == "It is fine.")
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(events.all(named: "$ai_generation").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A tool error is captured when the app keeps the transcript on errors")
+        func toolErrorWithTranscriptKept() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk)
+            session.transcriptErrorHandlingPolicy = .preserveTranscript
+
+            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Temperature in Lisbon?")
+            }
+
+            let span = try await events.wait(for: "$ai_span", count: 1, seconds: 4)[0]
+            #expect(span["$ai_is_error"] as? Bool == true)
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Replacing the transcript between turns doesn't capture its history as turns")
+        func replacedTranscript() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
+            _ = try await session.respond(to: "Hi")
+            _ = try await events.wait(for: "$ai_generation")
+            let history = (1 ... 3).flatMap { index -> [Transcript.Entry] in
+                [.prompt(Transcript.Prompt(segments: [.text(.init(content: "Old \(index)"))])),
+                 .response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "Answer \(index)"))]))]
+            }
+
+            session.transcript = Transcript(entries: history)
+            _ = try await session.respond(to: "New")
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [5, 5])
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(events.all(named: "$ai_generation").count == 2)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Quick turns on a model that reports no tokens are each captured, and the session is released")
+        func modelWithoutTokens() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            weak var released: LanguageModelSession?
+            do {
+                let session = LanguageModelSession(model: SilentModel(), postHog: sdk)
+                released = session
+                _ = try await session.respond(to: "One")
+                try await Task.sleep(for: .milliseconds(100))
+                _ = try await session.respond(to: "Two")
+            }
+
+            _ = try await events.wait(for: "$ai_generation", count: 2)
+            try await Task.sleep(for: .milliseconds(700))
+            #expect(released == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("An error creating the model's executor is reported")
+        func executorError() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: UnloadableModel(), postHog: sdk, postHogPrivacyMode: true)
+
+            await #expect(throws: (any Error).self) { try await session.respond(to: "Hi") }
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+            #expect(generation["$ai_error"] as? String == "LoadFailed")
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()
@@ -443,13 +536,13 @@
                 recorder.all.filter { $0.event == name }.map(\.properties)
             }
 
-            func wait(for name: String, count: Int) async throws -> [[String: Any]] {
-                for _ in 0 ..< 100 {
+            func wait(for name: String, count: Int, seconds: Int = 2) async throws -> [[String: Any]] {
+                for _ in 0 ..< seconds * 50 {
                     let events = all(named: name)
                     if events.count >= count { return events }
                     try await Task.sleep(for: .milliseconds(20))
                 }
-                Issue.record("expected \(count) \(name) event(s) within 2s, got \(all(named: name).count)")
+                Issue.record("expected \(count) \(name) event(s) within \(seconds)s, got \(all(named: name).count)")
                 throw CancellationError()
             }
 
@@ -573,6 +666,66 @@
         func call(arguments _: Arguments) async throws -> String {
             "21"
         }
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct SlowTemperature: Tool {
+        let name = "getTemperature"
+        let description = "Returns the temperature in Celsius for a city."
+        @Generable struct Arguments { @Guide(description: "City name") var city: String }
+        func call(arguments _: Arguments) async throws -> String {
+            try await Task.sleep(for: .milliseconds(300))
+            return "21"
+        }
+    }
+
+    /// A model that answers slowly, without reporting any token usage.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct SilentModel: LanguageModel {
+        typealias Executor = SilentExecutor
+        var capabilities: LanguageModelCapabilities { .init([]) }
+        var executorConfiguration: SilentExecutor.Configuration { .init() }
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct SilentExecutor: LanguageModelExecutor {
+        typealias Model = SilentModel
+        struct Configuration: Hashable, Sendable {}
+        init(configuration _: Configuration) {}
+
+        nonisolated(nonsending) func respond(
+            to _: LanguageModelExecutorGenerationRequest,
+            model _: SilentModel,
+            streamingInto channel: LanguageModelExecutorGenerationChannel
+        ) async throws {
+            try await Task.sleep(for: .milliseconds(600))
+            await channel.send(.response(action: .appendText("Fine.", tokenCount: 0)))
+        }
+    }
+
+    /// A model whose executor can't be created, as when a model fails to load.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct UnloadableModel: LanguageModel {
+        typealias Executor = UnloadableExecutor
+        var capabilities: LanguageModelCapabilities { .init([]) }
+        var executorConfiguration: UnloadableExecutor.Configuration { .init() }
+    }
+
+    struct LoadFailed: Error {}
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+    struct UnloadableExecutor: LanguageModelExecutor {
+        typealias Model = UnloadableModel
+        struct Configuration: Hashable, Sendable {}
+        init(configuration _: Configuration) throws {
+            throw LoadFailed()
+        }
+
+        nonisolated(nonsending) func respond(
+            to _: LanguageModelExecutorGenerationRequest,
+            model _: UnloadableModel,
+            streamingInto _: LanguageModelExecutorGenerationChannel
+        ) async throws {}
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

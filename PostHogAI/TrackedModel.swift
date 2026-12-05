@@ -18,7 +18,9 @@
         let tracker: PostHogAITracker
 
         var capabilities: LanguageModelCapabilities { base.capabilities }
-        var executorConfiguration: TrackedExecutor<Base>.Configuration { .init(base: base.executorConfiguration) }
+        var executorConfiguration: TrackedExecutor<Base>.Configuration {
+            .init(base: base.executorConfiguration, tracker: tracker)
+        }
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
@@ -26,14 +28,30 @@
     struct TrackedExecutor<Base: LanguageModel>: LanguageModelExecutor {
         typealias Model = TrackedModel<Base>
 
+        /// The base model's configuration, plus the tracker to tell when creating the executor fails.
+        /// Equal when the base configurations are, so the framework treats it as the base would.
         struct Configuration: Hashable, Sendable {
             let base: Base.Executor.Configuration
+            let tracker: PostHogAITracker
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.base == rhs.base
+            }
+
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(base)
+            }
         }
 
         private let base: Base.Executor
 
         init(configuration: Configuration) throws {
-            base = try Base.Executor(configuration: configuration.base)
+            do {
+                base = try Base.Executor(configuration: configuration.base)
+            } catch {
+                configuration.tracker.recordError(error)
+                throw error
+            }
         }
 
         func prewarm(model: TrackedModel<Base>, transcript: Transcript) {

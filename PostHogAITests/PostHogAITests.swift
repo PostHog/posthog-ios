@@ -275,20 +275,23 @@
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
             do {
-                let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
+                let session = LanguageModelSession(model: StreamModel(), postHog: sdk, postHogProperties: ["n": 1])
                 for try await _ in session.streamResponse(to: "Hi") {}
             }
             do {
-                let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: true)
+                let session = LanguageModelSession(model: ThrowingModel(), postHog: sdk, postHogPrivacyMode: true,
+                                                   postHogProperties: ["n": 2])
                 _ = try? await session.respond(to: "Hi")
             }
             do {
                 let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk,
-                                                   postHogPrivacyMode: true)
+                                                   postHogPrivacyMode: true, postHogProperties: ["n": 3])
                 _ = try? await session.respond(to: "Temperature in Lisbon?")
             }
 
+            // Each session sends its events on its own, so they can arrive in any order.
             let generations = try await events.wait(for: "$ai_generation", count: 3)
+                .sorted { ($0["n"] as? Int ?? 0) < ($1["n"] as? Int ?? 0) }
             #expect(generations.map { $0["$ai_error"] as? String } == [nil, "ProviderRefused", nil])
             #expect(generations.map { $0["$ai_is_error"] as? Bool } == [nil, true, true])
             #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [5, 0, 40])

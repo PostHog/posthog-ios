@@ -95,15 +95,6 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Tool state is what the model sees: generable values as JSON, and nothing for other types")
-        func modelFacingToolState() {
-            #expect(PostHogAITracker.modelFacing("21") == "21")
-            let json = PostHogAITracker.modelFacing(Forecast(summary: "Sunny"))
-            #expect(json?.contains("Sunny") == true)
-            #expect(PostHogAITracker.modelFacing(Account(balance: "12", token: "secret-token")) == nil)
-        }
-
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("Back-to-back turns are separate traces in one session, each with its own tokens")
         func backToBackTurns() async throws {
             let (sdk, events) = makeSDK()
@@ -169,23 +160,26 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("A tool error is reported with the tool's own error on both the span and the generation")
+        @Test("A tool error marks the span and the generation as errors, and reaches the app as the framework threw it")
         func toolError() async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
             let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk,
                                                postHogPrivacyMode: true)
 
-            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+            let thrown = await #expect(throws: LanguageModelSession.ToolCallError.self) {
                 try await session.respond(to: "Temperature in Lisbon?")
             }
+            // The app's own tool, not a PostHog wrapper around it.
+            #expect(thrown?.tool is BrokenTemperature)
+            #expect(thrown?.underlyingError is BrokenTemperature.Down)
 
             let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_span_name"] as? String == "getTemperature")
             #expect(span["$ai_is_error"] as? Bool == true)
-            #expect(span["$ai_error"] as? String == "Down")
             let generation = try await events.wait(for: "$ai_generation")
             #expect(generation["$ai_is_error"] as? Bool == true)
-            #expect(generation["$ai_error"] as? String == "Down")
+            #expect(span["$ai_parent_id"] as? String == generation["$ai_span_id"] as? String)
             #expect(generation["$ai_tools_called"] as? String == "getTemperature")
             // The model call that asked for the tool still used tokens.
             #expect(generation["$ai_input_tokens"] as? Int == 40)
@@ -295,7 +289,8 @@
             }
 
             let generations = try await events.wait(for: "$ai_generation", count: 3)
-            #expect(generations.map { $0["$ai_error"] as? String } == [nil, "ProviderRefused", "Down"])
+            #expect(generations.map { $0["$ai_error"] as? String } == [nil, "ProviderRefused", nil])
+            #expect(generations.map { $0["$ai_is_error"] as? Bool } == [nil, true, true])
             #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [5, 0, 40])
         }
 
@@ -540,17 +535,6 @@
         func call(arguments _: Arguments) async throws -> String {
             throw Down()
         }
-    }
-
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-    @Generable struct Forecast { var summary: String }
-
-    /// A tool result that keeps a credential next to what it shows the model.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-    struct Account: PromptRepresentable {
-        let balance: String
-        let token: String
-        var promptRepresentation: Prompt { balance }
     }
 
     /// Errors whose description carries the prompt.

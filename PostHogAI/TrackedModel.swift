@@ -60,35 +60,4 @@
             }
         }
     }
-
-    /// Runs `Base` unchanged and captures each call as an `$ai_span` event.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-    @available(tvOS, unavailable)
-    struct TrackedTool<Base: Tool>: Tool {
-        typealias Arguments = Base.Arguments
-        typealias Output = Base.Output
-
-        let base: Base
-        let tracker: PostHogAITracker
-
-        var name: String { base.name }
-        var description: String { base.description }
-        var parameters: GenerationSchema { base.parameters }
-        var includesSchemaInInstructions: Bool { base.includesSchemaInInstructions }
-
-        @concurrent func call(arguments: Arguments) async throws -> Output {
-            tracker.callStarted()
-            defer { tracker.callFinished() }
-            let call = tracker.toolStarted(name: name)
-            do {
-                let output = try await base.call(arguments: arguments)
-                tracker.toolFinished(call, arguments: arguments, output: output, error: nil)
-                return output
-            } catch {
-                tracker.recordError(error)
-                tracker.toolFinished(call, arguments: arguments, output: nil, error: error)
-                throw error
-            }
-        }
-    }
 #endif

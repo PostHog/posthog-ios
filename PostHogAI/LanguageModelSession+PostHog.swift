@@ -25,7 +25,9 @@
         /// Each turn, from a prompt to the model's answer, is sent as one `$ai_generation` event with
         /// the turn's tokens (including every model call in a tool loop), latency, time to first token,
         /// the tools it called and, when it fails, the error. Each tool call is also sent as an
-        /// `$ai_span` event with its own latency and error. Each turn is its own trace, and all of a
+        /// `$ai_span` event with its arguments, result and latency, and marked as an error when it
+        /// fails; the tool's error itself is thrown to your app unchanged. Tools are passed to the
+        /// session as they are, so a `ToolCallError` names your own tool. Each turn is its own trace, and all of a
         /// session's events share one `$ai_session_id`, so a conversation shows as one session in
         /// LLM analytics. Events are sent with
         /// `PostHogSDK.captureAi`, so they go through your `beforeSend` hooks.
@@ -65,7 +67,7 @@
             let tracker = PostHogAITracker(model: model, postHog: postHog, privacyMode: postHogPrivacyMode,
                                            properties: postHogProperties, sessionId: postHogSessionId,
                                            modelOverride: postHogModelOverride, providerOverride: postHogProviderOverride)
-            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tracker.track(tools), instructions: instructions)
+            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tools, instructions: instructions)
             tracker.watch(self)
         }
 
@@ -89,7 +91,7 @@
             let tracker = PostHogAITracker(model: model, postHog: postHog, privacyMode: postHogPrivacyMode,
                                            properties: postHogProperties, sessionId: postHogSessionId,
                                            modelOverride: postHogModelOverride, providerOverride: postHogProviderOverride)
-            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tracker.track(tools), instructions: instructions)
+            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tools, instructions: instructions)
             tracker.watch(self)
         }
 
@@ -113,7 +115,7 @@
             let tracker = PostHogAITracker(model: model, postHog: postHog, privacyMode: postHogPrivacyMode,
                                            properties: postHogProperties, sessionId: postHogSessionId,
                                            modelOverride: postHogModelOverride, providerOverride: postHogProviderOverride)
-            try self.init(model: TrackedModel(base: model, tracker: tracker), tools: tracker.track(tools), instructions: instructions)
+            try self.init(model: TrackedModel(base: model, tracker: tracker), tools: tools, instructions: instructions)
             tracker.watch(self)
         }
 
@@ -136,7 +138,7 @@
             let tracker = PostHogAITracker(model: model, postHog: postHog, privacyMode: postHogPrivacyMode,
                                            properties: postHogProperties, sessionId: postHogSessionId,
                                            modelOverride: postHogModelOverride, providerOverride: postHogProviderOverride)
-            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tracker.track(tools), transcript: transcript)
+            self.init(model: TrackedModel(base: model, tracker: tracker), tools: tools, transcript: transcript)
             tracker.watch(self)
         }
     }

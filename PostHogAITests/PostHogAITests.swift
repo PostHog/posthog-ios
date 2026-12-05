@@ -325,6 +325,38 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A rejected prompt that the framework adds to the transcript and removes again isn't a turn")
+        func rejectedPromptInTranscript() async throws {
+            // What macOS 27.0 does: the rejected prompt is appended while the first turn runs, then removed.
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            func prompt(_ text: String) -> Transcript.Entry {
+                .prompt(Transcript.Prompt(segments: [.text(.init(content: text))]))
+            }
+            let first = prompt("Hi")
+            let second = prompt("Second")
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "It is fine."))]))
+            var tokens = PostHogAITracker.TokenCounts()
+            tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
+            tracker.update(responding: true, entries: [first, second], tokens: tokens, now: .now)
+            tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
+            tokens.input = 5
+            tokens.output = 4
+            tracker.update(responding: false, entries: [first, answer], tokens: tokens, now: .now)
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_input_tokens"] as? Int == 5)
+            #expect(generation["$ai_output_tokens"] as? Int == 4)
+            #expect(generation["$ai_is_error"] == nil)
+            #expect((generation["$ai_input"] as? [[String: Any]])?.compactMap { $0["content"] as? String } == ["Hi"])
+            #expect((generation["$ai_output_choices"] as? [[String: Any]])?.compactMap { $0["content"] as? String } == ["It is fine."])
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(events.all(named: "$ai_generation").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()

@@ -45,6 +45,9 @@
         private weak var session: LanguageModelSession?
 
         private var observation: ObservationTracking.Token?
+        /// Keeps each copy of the session's state queued in the order it was read, and numbers it.
+        private let stateLock = NSLock()
+        private var stateVersion = 0
 
         // Only used on `queue`.
         private let queue = DispatchQueue(label: "com.posthog.ai.session")
@@ -52,6 +55,20 @@
         private var tokenBaseline = TokenCounts()
         private var turn: Turn?
         private var finishDeferred = false
+        /// The session's state as of its most recent change.
+        private var state: SessionState?
+        /// Prompts the session rejected because a turn was still running. Some framework versions
+        /// add one to the transcript before removing it again.
+        private var rejectedPrompts: Set<String> = []
+
+        /// A copy of the session's state, taken when it changed.
+        private struct SessionState {
+            let responding: Bool
+            let entries: [Transcript.Entry]
+            let tokens: TokenCounts
+            let time: ContinuousClock.Instant
+            let version: Int
+        }
 
         private struct Turn {
             let promptIndex: Int
@@ -120,38 +137,50 @@
                 self.tokenBaseline = tokens
             }
             self.session = session
-            // Called after each change, possibly on several threads at once. Reading the properties
-            // here is what keeps them observed. The state is read again on the queue, so updates are
-            // applied in order and the last change of a turn is never missed. The transcript is also
-            // copied here: a tool that fails at once is added and removed again before the queue reads
-            // it, and this copy is the only place its call is seen.
+            // Called after each change. Reading the properties here keeps them observed. Each change
+            // is copied as it happens and applied in order on the queue: reading the session later
+            // would skip ahead when the queue is slow, mixing up one turn's tokens with the next and
+            // missing a tool call that's added and removed again at once.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
-                _ = (session.isResponding, session.usage)
-                self.scheduleUpdate(seen: Array(session.transcript))
+                self.stateLock.withLock {
+                    self.stateVersion += 1
+                    let state = SessionState(responding: session.isResponding, entries: Array(session.transcript),
+                                             tokens: TokenCounts(session.usage), time: .now, version: self.stateVersion)
+                    self.queue.async {
+                        self.state = state
+                        self.apply(state, now: state.time)
+                    }
+                }
             }
         }
 
-        private func scheduleUpdate(seen: [Transcript.Entry]? = nil, after delay: DispatchTimeInterval? = nil, force: Bool = false) {
+        /// Applies the latest state again, when something the session doesn't report has changed,
+        /// such as a model call returning.
+        private func scheduleUpdate(after delay: DispatchTimeInterval? = nil, force: Bool = false) {
             let work = { [weak self] in
-                guard let self, let session = self.session else { return }
-                let tokens = TokenCounts(session.usage)
-                if let seen, self.addsToCurrentTurn(seen) {
-                    // Only adds entries: the turn can't end on a copy that may already be out of date.
-                    self.update(responding: true, entries: seen, tokens: tokens, now: .now)
-                }
-                self.update(responding: session.isResponding, entries: Array(session.transcript),
-                            tokens: tokens, now: .now, force: force)
+                guard let self, let state = self.state else { return }
+                self.apply(state, now: .now, force: force)
             }
             if let delay { queue.asyncAfter(deadline: .now() + delay, execute: work) } else { queue.async(execute: work) }
         }
 
-        /// Whether a copy of the transcript taken when a change was reported has entries the queue
-        /// hasn't seen yet. Copies can arrive out of order, so an older one is ignored.
-        private func addsToCurrentTurn(_ entries: [Transcript.Entry]) -> Bool {
-            guard entries.count > scanned else { return false }
-            if let turn, turn.promptIndex < entries.count, entries[turn.promptIndex].id != turn.promptId { return false }
-            return true
+        /// Applies a copy of the session's state. Only the latest copy, matching the session as it is
+        /// now, can end a turn: what the wrapped model reports, such as calls still running, is about
+        /// the session now. An older copy only adds its entries, and a later one ends the turn. The
+        /// latest copy can say the session is responding when it stopped just as the copy was taken,
+        /// so that's read again.
+        private func apply(_ state: SessionState, now: ContinuousClock.Instant, force: Bool = false) {
+            var responding = true
+            if stateLock.withLock({ stateVersion }) == state.version {
+                if let session {
+                    let unchanged = session.transcript.count == state.entries.count && TokenCounts(session.usage) == state.tokens
+                    responding = unchanged ? session.isResponding : true
+                } else {
+                    responding = state.responding
+                }
+            }
+            update(responding: responding, entries: state.entries, tokens: state.tokens, now: now, force: force)
         }
 
         // MARK: - Called by the wrapped model
@@ -182,17 +211,20 @@
 
         // MARK: - Watching the session
 
-        private func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant,
-                            force: Bool = false)
+        /// Applies the session's state. Internal so tests can replay a framework's exact sequence.
+        func update(responding: Bool, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant,
+                    force: Bool = false)
         {
             if entries.count < scanned {
-                // The framework removed a failed turn's entries.
-                turn?.failed = true
-                scanned = entries.count
+                noteRemoval(down: entries.count)
             }
             for index in scanned ..< entries.count {
                 let entry = entries[index]
                 if case .prompt = entry {
+                    if isRejected(promptAt: index, in: entries) {
+                        rejectedPrompts.insert(entry.id)
+                        continue
+                    }
                     // A new prompt ends the previous turn, even if the session never stopped responding
                     // in between.
                     if let previous = turn {
@@ -229,6 +261,22 @@
             lock.withLock { activeSession = nil }
         }
 
+        /// The framework removed a failed turn's entries, or only a rejected prompt.
+        private func noteRemoval(down count: Int) {
+            let removed = turn.map { $0.entries.count == scanned ? Array($0.entries[count...]) : [] } ?? []
+            if removed.isEmpty || !removed.allSatisfy({ rejectedPrompts.contains($0.id) }) {
+                turn?.failed = true
+            }
+            scanned = count
+        }
+
+        /// Whether a prompt was sent while the running turn hadn't added anything since its own prompt,
+        /// so the session rejects it.
+        private func isRejected(promptAt index: Int, in entries: [Transcript.Entry]) -> Bool {
+            guard let previous = turn, !previous.failed, previous.promptIndex < index else { return false }
+            return entries[(previous.promptIndex + 1) ..< index].allSatisfy { rejectedPrompts.contains($0.id) }
+        }
+
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
             let (seenSpan, error) = lock.withLock { () -> (TurnSpan?, Error?) in
                 let span = turnSpans.removeValue(forKey: turn.promptId)
@@ -244,7 +292,7 @@
             }
 
             if turn.promptIndex < entries.count, case let .prompt(prompt) = entries[turn.promptIndex] {
-                let added = entries[(turn.promptIndex + 1)...]
+                let added = ArraySlice(entries[(turn.promptIndex + 1)...].filter { !rejectedPrompts.contains($0.id) })
                 if let tools = Self.toolDefinitions(in: entries), !tools.isEmpty {
                     props["$ai_tools"] = tools.map(Self.tool)
                 }

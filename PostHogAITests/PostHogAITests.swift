@@ -450,6 +450,26 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A turn's events go to the user who started it, even if another user is identified mid-turn")
+        func userChangesMidTurn() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            sdk.identify("user-a")
+            let session = LanguageModelSession(model: FakeModel(), tools: [SlowTemperature()], postHog: sdk)
+
+            let turn = Task { try await session.respond(to: "Temperature in Lisbon?") }
+            try await Task.sleep(for: .milliseconds(120))
+            sdk.reset()
+            sdk.identify("user-b")
+            _ = try await turn.value
+
+            _ = try await events.wait(for: "$ai_generation")
+            let ids = events.recorder.all.filter { $0.event.hasPrefix("$ai_") }.map(\.distinctId)
+            #expect(ids.count == 2)
+            #expect(ids.allSatisfy { $0 == "user-a" })
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()

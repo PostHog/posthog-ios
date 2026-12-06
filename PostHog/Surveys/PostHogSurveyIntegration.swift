@@ -43,6 +43,13 @@
         var surveyFeatureFlagsUnavailable = false
         #if os(iOS)
             var hasActiveSurveyWindow: () -> Bool = { UIApplication.getCurrentWindow() != nil }
+            let surveyMatchingLock = NSLock()
+            var surveyMatchingInFlight = false
+            var surveyMatchingRerun = false
+            /// Runs a matching pass off the main thread. Tests replace it to run or hold passes.
+            var runSurveyMatchingPass: (@escaping () -> Void) -> Void = { [queue = DispatchQueue(label: "com.posthog.surveys.matching", qos: .utility)] in
+                queue.async(execute: $0)
+            }
         #endif
 
         private var didBecomeActiveToken: RegistrationToken?
@@ -135,10 +142,11 @@
             getSurveys(forceReload: forceReload) { [weak self] surveys in
                 guard let self else { return }
 
+                let state = self.readSurveyMatchingState(for: surveys)
                 let matchingSurveys = surveys
                     .lazy
                     .filter { // 1. unseen surveys,
-                        self.hasProgress($0) || !self.getSurveySeen(survey: $0)
+                        state.hasProgress($0) || !self.getSurveySeen(survey: $0, in: state)
                     }
                     .filter(\.isActive) // 2. that are active,
                     .filter { survey in // 3. and match display conditions,
@@ -149,14 +157,14 @@
                             !self.hasWebOnlyConditions(survey: survey)
                     }
                     .filter { survey in // 3.5. wait period has passed
-                        self.hasWaitPeriodPassed(survey: survey)
+                        self.hasWaitPeriodPassed(survey: survey, lastSeenDate: state.lastSeenDate)
                     }
                     .filter { survey in // 4. and match linked flags
                         let allKeys: [String?] = [
                             [survey.linkedFlagKey],
                             [survey.targetingFlagKey],
                             // we check internal targeting flags only if this survey cannot be activated repeatedly
-                            [survey.canActivateRepeatedly || self.hasProgress(survey) ? nil : survey.internalTargetingFlagKey],
+                            [survey.canActivateRepeatedly || state.hasProgress(survey) ? nil : survey.internalTargetingFlagKey],
                             survey.featureFlagKeys?.compactMap { kvp in
                                 kvp.key.isEmpty ? nil : kvp.value
                             } ?? [],
@@ -174,7 +182,21 @@
                         survey.hasEvents ? self.isSurveyEventActivated(survey: survey) : true
                     }
 
-                callback(Array(matchingSurveys).sorted { self.hasProgress($0) && !self.hasProgress($1) })
+                callback(Array(matchingSurveys).sorted { state.hasProgress($0) && !state.hasProgress($1) })
+            }
+        }
+
+        /// Reads the survey state a matching pass needs under one survey state lock. The lock is released
+        /// before the filter runs, because evaluating feature flags can call user code.
+        private func readSurveyMatchingState(for surveys: [PostHogSurvey]) -> SurveyMatchingState {
+            guard let storage, !surveys.isEmpty else { return SurveyMatchingState() }
+            let resumable = supportsSurveyResume
+            return storage.withSurveyState { generation in
+                SurveyMatchingState(
+                    seen: storage.getDictionary(forKey: .surveySeen) ?? [:],
+                    progressKeys: resumable ? progressStore?.validProgressKeysLocked(for: surveys, generation: generation) ?? [] : [],
+                    lastSeenDate: storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date)
+                )
             }
         }
 
@@ -262,40 +284,45 @@
                     DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
                     return
                 }
-                guard hasActiveSurveyWindow(), canShowNextSurvey() else { return }
+                guard hasActiveSurveyWindow(), canShowNextSurvey(), beginSurveyMatchingPass() else { return }
 
                 let refreshGeneration = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
-                getActiveMatchingSurveys { activeSurveys in
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self,
-                              self.freshFeatureFlagsLock.withLock({ self.surveyRefreshGeneration == refreshGeneration }),
-                              self.hasActiveSurveyWindow(),
-                              self.canShowNextSurvey(),
-                              let survey = activeSurveys.first(where: { candidate in
-                                  self.canRenderSurvey(survey: candidate) &&
-                                      (!candidate.hasEvents || self.isSurveyEventActivated(survey: candidate))
-                              })
-                        else { return }
+                runSurveyMatchingPass { [weak self] in
+                    guard let self else { return }
+                    // The callback can run later or never (first load), so the pass ends when this block returns.
+                    defer { self.endSurveyMatchingPass() }
+                    self.getActiveMatchingSurveys { activeSurveys in
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self,
+                                  self.freshFeatureFlagsLock.withLock({ self.surveyRefreshGeneration == refreshGeneration }),
+                                  self.hasActiveSurveyWindow(),
+                                  self.canShowNextSurvey(),
+                                  let survey = activeSurveys.first(where: { candidate in
+                                      self.canRenderSurvey(survey: candidate) &&
+                                          (!candidate.hasEvents || self.isSurveyEventActivated(survey: candidate))
+                                  })
+                            else { return }
 
-                        let language = self.resolveDisplayLanguage()
-                        let translations = resolveSurveyTranslations(survey: survey, targetLanguage: language)
-                        guard self.setActiveSurvey(
-                            survey: survey, language: translations.matchedKey, questionTranslations: translations.questions,
-                            requireEventActivation: true
-                        ) else { return }
+                            let language = self.resolveDisplayLanguage()
+                            let translations = resolveSurveyTranslations(survey: survey, targetLanguage: language)
+                            guard self.setActiveSurvey(
+                                survey: survey, language: translations.matchedKey, questionTranslations: translations.questions,
+                                requireEventActivation: true
+                            ) else { return }
 
-                        let callbacks = self.makeSurveyCallbacks()
-                        // render the survey
-                        self.postHog?.config.surveysConfig.surveysDelegate.renderSurvey(
-                            survey.toDisplaySurvey(
-                                surveyTranslation: translations.survey,
-                                questionTranslations: translations.questions,
-                                initialQuestionIndex: self.activeSurveyLock.withLock { self.activeSurveyQuestionIndex }
-                            ),
-                            onSurveyShown: callbacks.shown,
-                            onSurveyResponse: callbacks.response,
-                            onSurveyClosed: callbacks.closed
-                        )
+                            let callbacks = self.makeSurveyCallbacks()
+                            // render the survey
+                            self.postHog?.config.surveysConfig.surveysDelegate.renderSurvey(
+                                survey.toDisplaySurvey(
+                                    surveyTranslation: translations.survey,
+                                    questionTranslations: translations.questions,
+                                    initialQuestionIndex: self.activeSurveyLock.withLock { self.activeSurveyQuestionIndex }
+                                ),
+                                onSurveyShown: callbacks.shown,
+                                onSurveyResponse: callbacks.response,
+                                onSurveyClosed: callbacks.closed
+                            )
+                        }
                     }
                 }
             #endif
@@ -344,18 +371,16 @@
             return surveySeenKey
         }
 
-        /// Checks storage for seenSurvey_ key and returns its value
+        /// Returns the seenSurvey_ value for a survey from the pass's state
         ///
         /// Note: if the survey can be repeatedly activated by its events, or if the key is missing, this value will default to false
-        private func getSurveySeen(survey: PostHogSurvey) -> Bool {
+        private func getSurveySeen(survey: PostHogSurvey, in state: SurveyMatchingState) -> Bool {
             if survey.canActivateRepeatedly {
                 // if this survey can activate repeatedly, we override this return value
                 return false
             }
 
-            let key = getSurveySeenKey(survey)
-            let surveysSeen = getSeenSurveyKeys()
-            return surveysSeen[key] as? Bool ?? false
+            return state.seen[getSurveySeenKey(survey)] as? Bool ?? false
         }
 
         /// Mark a survey as seen
@@ -367,11 +392,6 @@
                 storage?.setDictionary(forKey: .surveySeen, contents: seenKeys)
                 // The wait period runs from the show (see `handleSurveyShown`), so submit and dismiss don't move it.
             }
-        }
-
-        /// Returns the current survey seen list from disk, including changes made by reset.
-        private func getSeenSurveyKeys() -> [AnyHashable: Any] {
-            storage?.withSurveyState { _ in storage?.getDictionary(forKey: .surveySeen) ?? [:] } ?? [:]
         }
 
         /// Returns given match type or default value if nil
@@ -418,22 +438,17 @@
         }
 
         /// Checks if the wait period has passed since the last seen survey date
-        private func hasWaitPeriodPassed(survey: PostHogSurvey) -> Bool {
+        private func hasWaitPeriodPassed(survey: PostHogSurvey, lastSeenDate: Date?) -> Bool {
             guard let waitPeriodInDays = survey.conditions?.seenSurveyWaitPeriodInDays else {
                 return true
             }
-            guard let lastSeenDate = getLastSeenSurveyDate() else {
+            guard let lastSeenDate else {
                 return true
             }
             let now = Date()
             let diffSeconds = abs(now.timeIntervalSince(lastSeenDate))
             let diffDays = Int(ceil(diffSeconds / secondsPerDay))
             return diffDays > waitPeriodInDays
-        }
-
-        private func getLastSeenSurveyDate() -> Date? {
-            guard let dateString = storage?.getString(forKey: .lastSeenSurveyDate) else { return nil }
-            return toISO8601Date(dateString)
         }
 
         private func setLastSeenSurveyDate(_ date: Date) {
@@ -846,10 +861,6 @@
 
         private var supportsSurveyResume: Bool {
             config?._surveysConfig.surveysDelegate.supportsSurveyResume == true
-        }
-
-        private func hasProgress(_ survey: PostHogSurvey) -> Bool {
-            supportsSurveyResume && progressStore?.load(survey) != nil
         }
 
         private func persistActiveProgressLocked() {

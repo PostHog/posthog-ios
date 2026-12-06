@@ -45,6 +45,46 @@
         }
     }
 
+    /// Survey state read once per matching pass.
+    struct SurveyMatchingState {
+        var seen: [AnyHashable: Any] = [:]
+        var progressKeys: Set<String> = []
+        var lastSeenDate: Date?
+
+        func hasProgress(_ survey: PostHogSurvey) -> Bool {
+            progressKeys.contains(SurveyProgressStore.key(survey))
+        }
+    }
+
+    #if os(iOS)
+        extension PostHogSurveyIntegration {
+            /// Starts a matching pass, or returns false and asks the pass in flight to run once more.
+            func beginSurveyMatchingPass() -> Bool {
+                surveyMatchingLock.withLock {
+                    guard !surveyMatchingInFlight else {
+                        surveyMatchingRerun = true
+                        return false
+                    }
+                    surveyMatchingInFlight = true
+                    return true
+                }
+            }
+
+            func endSurveyMatchingPass() {
+                let rerun = surveyMatchingLock.withLock { () -> Bool in
+                    defer {
+                        surveyMatchingInFlight = false
+                        surveyMatchingRerun = false
+                    }
+                    return surveyMatchingRerun
+                }
+                // Enqueued after the pass's main-queue completion, so the rerun sees its result.
+                guard rerun else { return }
+                DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
+            }
+        }
+    #endif
+
     extension PostHogSurveyIntegration {
         func decodeAndSetSurveys(
             remoteConfig: [String: Any]?,

@@ -272,12 +272,17 @@ class PostHogStorage {
     private var surveyEpochUnavailable = false
     #if TESTING
         var testOnSurveyProgressRead: (() -> Void)?
+        var testOnSurveyStateLock: (() -> Void)?
+        var testOnRead: ((StorageKey) -> Void)?
     #endif
 
     /// The lock file survives reset so other app-group processes keep locking the same inode.
     func withSurveyState<T>(_ operation: (String) -> T) -> T {
         surveyStateLock.withLock {
             if surveyStateDepth > 0 { return operation(currentSurveyEpoch()) }
+            #if TESTING
+                testOnSurveyStateLock?()
+            #endif
             let descriptor = open(appFolderUrl.appendingPathComponent("posthog.surveyState.lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
             if descriptor >= 0 {
                 var result: Int32
@@ -402,6 +407,9 @@ class PostHogStorage {
     }
 
     private func getJson(forKey key: StorageKey) -> Any? {
+        #if TESTING
+            testOnRead?(key)
+        #endif
         guard let data = getData(forKey: key) else { return nil }
 
         do {

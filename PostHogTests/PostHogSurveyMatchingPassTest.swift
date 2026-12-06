@@ -1,0 +1,172 @@
+#if !SWIFT_PACKAGE || Surveys
+    import Foundation
+    @_spi(PostHogInternal) @testable import PostHog
+    import Testing
+
+    extension PostHogSurveyEventsTest {
+        private func matchingSurvey(_ id: String, _ properties: [String: Any] = [:]) throws -> PostHogSurvey {
+            try partialResponseSurvey(enabled: true, properties: ["id": id, "start_date": 0].merging(properties) { _, new in new })
+        }
+
+        @Test("a matching pass takes the survey state lock once and reads each state file once")
+        func matchingPassReadsStateOnce() throws {
+            let postHog = getSut()
+            defer { postHog.reset()
+                postHog.close()
+            }
+            let storage = try #require(postHog.storage)
+            let integration = try getSurveyIntegration(postHog)
+            let surveys = try ["a", "b", "c", "d"].map { try matchingSurvey($0) }
+            integration.setSurveys(surveys)
+            let lock = NSLock()
+            var outermostLocks = 0
+            var reads: [PostHogStorage.StorageKey] = []
+            storage.testOnSurveyStateLock = { lock.withLock { outermostLocks += 1 } }
+            storage.testOnRead = { key in lock.withLock { reads.append(key) } }
+            var matching: [PostHogSurvey] = []
+            integration.getActiveMatchingSurveys { matching = $0 }
+            storage.testOnSurveyStateLock = nil
+            storage.testOnRead = nil
+            #expect(matching.map(\.id) == ["a", "b", "c", "d"])
+            lock.withLock {
+                #expect(outermostLocks == 1)
+                for key in [.surveySeen, .surveyProgress, .lastSeenSurveyDate] as [PostHogStorage.StorageKey] {
+                    #expect(reads.filter { $0 == key }.count == 1, "\(key)")
+                }
+            }
+            integration.uninstall(postHog)
+        }
+
+        @Test("a matching pass keeps the seen, progress and wait period rules and drops invalid progress")
+        func matchingPassKeepsRules() throws {
+            let postHog = getSut()
+            defer { postHog.reset()
+                postHog.close()
+            }
+            let storage = try #require(postHog.storage)
+            let integration = try getSurveyIntegration(postHog)
+            let unseen = try matchingSurvey("unseen")
+            let seen = try matchingSurvey("seen")
+            let resumable = try matchingSurvey("resumable")
+            let invalid = try matchingSurvey("invalid")
+            let waiting = try matchingSurvey("waiting", ["conditions": ["seen_survey_wait_period_in_days": 30]])
+            integration.setSurveys([unseen, seen, resumable, invalid, waiting])
+
+            let store = SurveyProgressStore(storage: storage)
+            let generation = storage.withSurveyState { $0 }
+            for survey in [resumable, invalid] {
+                store.save(SurveyProgress(
+                    resetEpoch: generation, submissionId: UUID().uuidString, questionOrder: SurveyProgress.questionOrder(for: survey)
+                ), for: survey)
+            }
+            var records = try #require(storage.getDictionary(forKey: .surveyProgress))
+            var record = try #require(records["invalid/0"] as? [String: Any])
+            record["version"] = 99
+            records["invalid/0"] = record
+            storage.setDictionary(forKey: .surveyProgress, contents: records)
+            storage.setDictionary(forKey: .surveySeen, contents: ["seenSurvey_seen": true, "seenSurvey_resumable": true, "seenSurvey_invalid": true])
+            storage.setString(forKey: .lastSeenSurveyDate, contents: toISO8601String(Date()))
+
+            var matching: [PostHogSurvey] = []
+            integration.getActiveMatchingSurveys { matching = $0 }
+            #expect(matching.map(\.id) == ["resumable", "unseen"])
+            let remaining = storage.getDictionary(forKey: .surveyProgress)
+            #expect(remaining?["invalid/0"] == nil)
+            #expect(remaining?["resumable/0"] != nil)
+            integration.uninstall(postHog)
+        }
+
+        #if os(iOS)
+            @MainActor
+            private func displayingSDK() -> (PostHogSDK, PostHogSurveyIntegration, SurveyDisplayController) {
+                let postHog = getSut(installSurveys: false)
+                postHog.config._surveys = true
+                PostHogSurveyIntegration.clearInstalls()
+                let integration = PostHogSurveyIntegration()
+                postHog.addIntegration(integration)
+                integration.stop()
+                integration.hasActiveSurveyWindow = { true }
+                let controller = SurveyDisplayController()
+                let delegate = PostHogSurveysDefaultDelegate()
+                delegate.setDisplayControllerForTesting(controller)
+                postHog.config._surveysConfig.surveysDelegate = delegate
+                return (postHog, integration, controller)
+            }
+
+            @MainActor
+            private func drainMainQueue() async {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async {
+                        DispatchQueue.main.async { continuation.resume() }
+                    }
+                }
+            }
+
+            @MainActor
+            @Test("showNextSurvey returns before the matching pass reads survey state")
+            func showNextSurveyMatchesOffMain() async throws {
+                let (postHog, integration, controller) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                let storage = try #require(postHog.storage)
+                let shown = AsyncLatch()
+                postHog.config.setBeforeSend {
+                    if $0.event == "survey shown" { shown.signal() }
+                    return nil
+                }
+                integration.setSurveys([try matchingSurvey("off-main")])
+                let entered = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                var passRanOnMain: Bool?
+                storage.testOnSurveyStateLock = {
+                    storage.testOnSurveyStateLock = nil
+                    passRanOnMain = Thread.isMainThread
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+
+                integration.showNextSurvey()
+                try #require(entered.wait(timeout: .now() + 5) == .success)
+                #expect(passRanOnMain == false)
+                #expect(integration.canShowNextSurvey())
+                #expect(controller.displayedSurvey == nil)
+
+                release.signal()
+                await shown.wait(timeout: 2)
+                #expect(!integration.canShowNextSurvey())
+                #expect(controller.displayedSurvey?.id == "off-main")
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("triggers during a matching pass cause at most one more pass", arguments: [false, true])
+            func triggersDuringPassCoalesce(surveyMatches: Bool) async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys(surveyMatches ? [try matchingSurvey("coalesced")] : [])
+                var pendingPasses: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pendingPasses.append($0) }
+
+                for _ in 0 ..< 3 {
+                    integration.showNextSurvey()
+                }
+                #expect(pendingPasses.count == 1)
+
+                var passes = 0
+                while !pendingPasses.isEmpty, passes < 10 {
+                    pendingPasses.removeFirst()()
+                    passes += 1
+                    await drainMainQueue()
+                }
+                // A shown survey makes the extra pass stop at its main-thread guard.
+                #expect(passes == (surveyMatches ? 1 : 2))
+                #expect(integration.canShowNextSurvey() == !surveyMatches)
+                integration.uninstall(postHog)
+            }
+        #endif
+    }
+#endif

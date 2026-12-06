@@ -59,6 +59,7 @@
         // Set while recording. Removed in `tearDownRecording()`.
         private var memoryWarningSendObserver: NSObjectProtocol?
         private var captureOpportunityToken: RegistrationToken?
+        private var frameAlignedStarter: PostHogFrameAlignedStarter?
         private let captureBackoff = PostHogReplayCaptureBackoff()
         // Confined to dispatchQueue.
         private weak var lastSentSnapshotStatus: ViewTreeSnapshotStatus?
@@ -2968,15 +2969,21 @@
             // stop() removes it unless another product still subscribes.
             // `trailing: true` is load-bearing: its `main.asyncAfter` wake supplies the next opportunity, so an
             // idle screen keeps being offered frames.
+            let starter = PostHogFrameAlignedStarter()
+            frameAlignedStarter = starter
             captureOpportunityToken = captureScheduler.onOpportunity.subscribe(throttle: interval, trailing: true) { [weak self] in
                 // called on main thread
                 guard let self, captureBackoff.shouldCapture(structure: PostHogReplayIntegration.currentStructureFingerprint) else { return }
-                snapshot()
+                // Turn 1 of a capture holds main for most of a 120 Hz frame: starting it just after a
+                // commit gives it the whole interval.
+                starter.schedule { [weak self] in self?.snapshot() }
             }
         }
 
         func stopCaptureScheduler() {
             captureOpportunityToken = nil
+            frameAlignedStarter?.cancel()
+            frameAlignedStarter = nil
         }
     }
 

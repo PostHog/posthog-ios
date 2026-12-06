@@ -397,15 +397,15 @@
             return unsafeDowncast(object, to: NSString.self)
         }
 
-        /// Calls `body` with each sublayer, read through the public getter as the array CALayer returns, without
-        /// bridging it to a Swift Array.
+        /// Calls `body` with each sublayer, read through the public getter without bridging the array to a Swift
+        /// Array. The getter returns the layer's live array, so the walk runs on a copy that holds each sublayer:
+        /// `body` may add or remove sublayers.
         func forEachSublayer(_ body: (CALayer) -> Void) {
-            guard let sublayers = perform(Self.sublayersGetter)?.takeUnretainedValue() else { return }
-            let array = unsafeBitCast(sublayers, to: CFArray.self)
-            withExtendedLifetime(array) {
-                for index in 0 ..< CFArrayGetCount(array) {
-                    body(Unmanaged<CALayer>.fromOpaque(CFArrayGetValueAtIndex(array, index)!).takeUnretainedValue())
-                }
+            guard let sublayers = perform(Self.sublayersGetter)?.takeUnretainedValue(),
+                  let array = CFArrayCreateCopy(nil, unsafeBitCast(sublayers, to: CFArray.self))
+            else { return }
+            for index in 0 ..< CFArrayGetCount(array) {
+                body(Unmanaged<CALayer>.fromOpaque(CFArrayGetValueAtIndex(array, index)!).takeUnretainedValue())
             }
         }
 

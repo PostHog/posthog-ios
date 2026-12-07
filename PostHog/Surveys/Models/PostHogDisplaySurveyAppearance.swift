@@ -25,6 +25,9 @@ import Foundation
         public let submitButtonText: String?
         /// Optional text color for the submit button as web color
         public let submitButtonTextColor: String?
+        /// Optional custom text for the skip button shown on optional questions.
+        /// Nil when not set; the built-in UI defaults to "Skip".
+        public let skipButtonText: String?
 
         // Text colors
         /// Optional primary text color as web color (for questions, close button, etc.)
@@ -81,31 +84,32 @@ import Foundation
         public let position: String?
 
         init(
-            fontFamily: String?,
-            backgroundColor: String?,
-            borderColor: String?,
-            submitButtonColor: String?,
-            submitButtonText: String?,
-            submitButtonTextColor: String?,
-            textColor: String?,
-            descriptionTextColor: String?,
-            ratingButtonColor: String?,
-            ratingButtonActiveColor: String?,
-            inputBackground: String?,
-            inputTextColor: String?,
-            placeholder: String?,
-            surveyPopupDelaySeconds: TimeInterval?,
-            displayThankYouMessage: Bool,
-            thankYouMessageHeader: String?,
-            thankYouMessageDescription: String?,
-            thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType?,
-            thankYouMessageCloseButtonText: String?,
+            fontFamily: String? = nil,
+            backgroundColor: String? = nil,
+            borderColor: String? = nil,
+            submitButtonColor: String? = nil,
+            submitButtonText: String? = nil,
+            submitButtonTextColor: String? = nil,
+            textColor: String? = nil,
+            descriptionTextColor: String? = nil,
+            ratingButtonColor: String? = nil,
+            ratingButtonActiveColor: String? = nil,
+            inputBackground: String? = nil,
+            inputTextColor: String? = nil,
+            placeholder: String? = nil,
+            surveyPopupDelaySeconds: TimeInterval? = nil,
+            displayThankYouMessage: Bool = true,
+            thankYouMessageHeader: String? = nil,
+            thankYouMessageDescription: String? = nil,
+            thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType? = nil,
+            thankYouMessageCloseButtonText: String? = nil,
             displayIntroScreen: Bool = false,
             introScreenHeader: String? = nil,
             introScreenDescription: String? = nil,
             introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = nil,
             introScreenButtonText: String? = nil,
-            position: String? = nil
+            position: String? = nil,
+            skipButtonText: String? = nil
         ) {
             self.fontFamily = fontFamily
             self.backgroundColor = backgroundColor
@@ -132,6 +136,7 @@ import Foundation
             self.introScreenDescriptionContentType = introScreenDescriptionContentType
             self.introScreenButtonText = introScreenButtonText
             self.position = position
+            self.skipButtonText = skipButtonText
             super.init()
         }
     }

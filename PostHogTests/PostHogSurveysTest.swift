@@ -2415,11 +2415,12 @@
                 introScreenDescription: String? = nil,
                 introScreenDescriptionContentType: PostHogSurveyTextContentType? = nil,
                 introScreenButtonText: String? = nil,
-                position: PostHogSurveyAppearancePosition? = nil
+                position: PostHogSurveyAppearancePosition? = nil,
+                skipButtonText: String? = nil
             ) -> PostHogSurveyAppearance {
                 PostHogSurveyAppearance(
                     position: position, fontFamily: nil, backgroundColor: nil,
-                    submitButtonColor: nil, submitButtonText: nil, submitButtonTextColor: nil,
+                    submitButtonColor: nil, submitButtonText: nil, submitButtonTextColor: nil, skipButtonText: skipButtonText,
                     textColor: nil, descriptionTextColor: nil, ratingButtonColor: nil,
                     ratingButtonActiveColor: nil, ratingButtonHoverColor: nil,
                     inputBackground: nil, inputTextColor: nil, whiteLabel: nil,
@@ -2498,6 +2499,26 @@
                 #expect(displaySurvey.appearance?.displayIntroScreen == false)
                 #expect(displaySurvey.appearance?.introScreenHeader == nil)
                 #expect(displaySurvey.appearance?.introScreenButtonText == nil)
+            }
+
+            @Test("maps skipButtonText onto the display survey appearance")
+            func mapsSkipButtonTextToDisplayAppearance() {
+                let survey = PostHogSurvey.testInstance(
+                    name: "skip-mapped",
+                    appearance: makeAppearance(delay: nil, skipButtonText: "Not now")
+                )
+
+                #expect(survey.toDisplaySurvey().appearance?.skipButtonText == "Not now")
+            }
+
+            @Test("leaves skipButtonText nil on the display appearance when missing")
+            func leavesSkipButtonTextNilWhenMissing() {
+                let survey = PostHogSurvey.testInstance(
+                    name: "skip-missing",
+                    appearance: makeAppearance(delay: nil)
+                )
+
+                #expect(survey.toDisplaySurvey().appearance?.skipButtonText == nil)
             }
 
             @Test("maps appearance.position onto the display survey")

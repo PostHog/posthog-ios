@@ -19,6 +19,7 @@ struct PostHogSurveyTranslation: Decodable {
     let introScreenHeader: String?
     let introScreenDescription: String?
     let introScreenButtonText: String?
+    let skipButtonText: String?
 }
 
 /// Localized overrides for a survey question.

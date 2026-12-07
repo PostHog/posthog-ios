@@ -395,6 +395,26 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A prompt sent right after a kept tool error is its own turn")
+        func promptAfterKeptToolError() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = LanguageModelSession(model: FakeModel(), tools: [BrokenTemperature()], postHog: sdk)
+            session.transcriptErrorHandlingPolicy = .preserveTranscript
+
+            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Temperature in Lisbon?")
+            }
+            _ = try await session.respond(to: "Second")
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [40, 12])
+            #expect(generations.map { $0["$ai_is_error"] as? Bool } == [true, nil])
+            let lastInput = generations.map { ($0["$ai_input"] as? [[String: Any]])?.last?["content"] as? String }
+            #expect(lastInput == ["Temperature in Lisbon?", "Second"])
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("Replacing the transcript between turns doesn't capture its history as turns")
         func replacedTranscript() async throws {
             let (sdk, events) = makeSDK()
@@ -634,8 +654,10 @@
             model _: FakeModel,
             streamingInto channel: LanguageModelExecutorGenerationChannel
         ) async throws {
+            // Calls the tool once, for the session's first prompt.
             let hasToolOutput = request.transcript.contains { if case .toolOutput = $0 { true } else { false } }
-            if !request.enabledToolDefinitions.isEmpty, !hasToolOutput {
+            let prompts = request.transcript.count { if case .prompt = $0 { true } else { false } }
+            if !request.enabledToolDefinitions.isEmpty, !hasToolOutput, prompts == 1 {
                 await channel.send(.toolCalls(action: .toolCall(id: "call-1", name: "getTemperature",
                                                                 action: .appendArguments(#"{"city":"Lisbon"}"#, tokenCount: 6))))
                 await channel.send(.toolCalls(action: .updateUsage(input: .init(totalTokenCount: 40, cachedTokenCount: 0),

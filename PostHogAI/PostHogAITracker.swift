@@ -63,6 +63,9 @@
         /// Prompts the session rejected because a turn was still running. Some framework versions
         /// add one to the transcript before removing it again.
         private var rejectedPrompts: Set<String> = []
+        /// The session's token counts when each prompt was taken as rejected, to finish the
+        /// previous turn with if the model is called for that prompt after all.
+        private var tokensAtRejection: [String: TokenCounts] = [:]
 
         /// A copy of the session's state, taken when it changed.
         private struct SessionState {
@@ -255,17 +258,20 @@
         {
             let ids = entries.map(\.id)
             noteChangedEntries(ids)
+            reclaimAcceptedPrompt(in: entries)
             let added = scanned < entries.count
             for index in scanned ..< entries.count {
                 let entry = entries[index]
                 if case .prompt = entry {
                     if isRejected(promptAt: index, in: entries) {
                         rejectedPrompts.insert(entry.id)
+                        tokensAtRejection[entry.id] = tokens
                         continue
                     }
                     // A new prompt ends the previous turn, even if the session never stopped responding
                     // in between.
                     if let previous = turn {
+                        let tokens = tokensAtRejection.removeValue(forKey: entry.id) ?? tokens
                         finish(previous, entries: Array(entries[..<index]), tokens: tokens, now: now)
                     }
                     turn = Turn(promptIndex: index, promptId: entry.id, observedStart: now, entries: entries)
@@ -332,10 +338,25 @@
             return false
         }
 
+        /// A prompt taken as rejected that the model was called for after all, as when it was sent
+        /// right after a tool error the app kept in the transcript, is a new turn: scans again from it.
+        private func reclaimAcceptedPrompt(in entries: [Transcript.Entry]) {
+            guard turn != nil,
+                  let index = entries[..<scanned].firstIndex(where: { entry in
+                      rejectedPrompts.contains(entry.id) && lock.withLock { turnSpans[entry.id] != nil }
+                  })
+            else { return }
+            rejectedPrompts.remove(entries[index].id)
+            scanned = index
+        }
+
         /// Whether a prompt was sent before the running turn answered, so the session rejects it.
-        /// A turn ends with a response; until then it holds only tool calls and their outputs.
+        /// A turn ends with a response; until then it holds only tool calls and their outputs. A
+        /// prompt the model was called for wasn't rejected.
         private func isRejected(promptAt index: Int, in entries: [Transcript.Entry]) -> Bool {
-            guard let previous = turn, !previous.failed, previous.promptIndex < index else { return false }
+            guard let previous = turn, !previous.failed, previous.promptIndex < index,
+                  lock.withLock({ turnSpans[entries[index].id] == nil })
+            else { return false }
             let added = entries[(previous.promptIndex + 1) ..< index].filter { !rejectedPrompts.contains($0.id) }
             if case .response = added.last { return false }
             return true
@@ -343,6 +364,7 @@
 
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {
             deferral += 1
+            tokensAtRejection.removeAll()
             let (seenSpan, error) = lock.withLock { () -> (TurnSpan?, Error?) in
                 let span = turnSpans.removeValue(forKey: turn.promptId)
                 let error = lastError

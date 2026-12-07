@@ -334,11 +334,26 @@
             string.range(of: token, options: .caseInsensitive) != nil
         }
 
-        /// Checks a native Swift string and a bridged `NSString`, which take different storage paths.
+        /// Checks a native Swift string and bridged `NSString`s, which take different storage paths. One built from
+        /// UTF-16 units has no contiguous UTF-8 when it isn't ASCII, so it takes the UTF-16 copy.
         private func agrees(_ string: String, _ token: String) -> Bool {
-            [string, NSString(string: string) as String].allSatisfy {
+            [string, NSString(string: string) as String, Self.utf16Backed(string)].allSatisfy {
                 AccessibilityTokenScan.contains($0, token: token) == Self.reference($0, token)
             }
+        }
+
+        private static func utf16Backed(_ string: String) -> String {
+            let units = Array(string.utf16)
+            return NSString(characters: units, length: units.count) as String
+        }
+
+        @Test("a non-ASCII label bridged from UTF-16 units takes the UTF-16 copy and still finds its token")
+        func utf16BackedLabel() {
+            let label = Self.utf16Backed("Кнопка ph-NO-mask в списке")
+            #expect(label.utf8.withContiguousStorageIfAvailable { _ in true } == nil)
+            #expect(AccessibilityTokenScan.contains(label, token: "ph-no-mask"))
+            #expect(!AccessibilityTokenScan.contains(label, token: "ph-no-capture"))
+            #expect(!AccessibilityTokenScan.contains(Self.utf16Backed(""), token: "ph-no-mask"))
         }
 
         private func mismatches(inserting values: some Sequence<UInt32>, everyPosition: Bool) -> [String] {

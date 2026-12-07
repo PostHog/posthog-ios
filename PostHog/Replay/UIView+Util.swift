@@ -574,9 +574,15 @@
             if let answer = string.utf8.withContiguousStorageIfAvailable({ contains($0, in: string, token: token) }) {
                 return answer
             }
-            // Bridged non-ASCII NSStrings: one bulk UTF-16 copy is cheaper than transcoding to UTF-8.
-            let scan = { (units: UnsafeBufferPointer<UInt16>) in contains(units, in: string, token: token) }
-            return string.utf16.withContiguousStorageIfAvailable(scan) ?? Array(string.utf16).withUnsafeBufferPointer(scan)
+            // Bridged non-ASCII NSStrings: one bulk UTF-16 copy is cheaper than transcoding to UTF-8. String.utf16 has no
+            // contiguous storage here and copies one unit per call, so the copy goes through NSString.
+            let bridged = string as NSString
+            let length = bridged.length
+            guard length > 0 else { return false }
+            return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: length) { units in
+                bridged.getCharacters(units.baseAddress!, range: NSRange(location: 0, length: length))
+                return contains(UnsafeBufferPointer(units), in: string, token: token)
+            }
         }
 
         /// Whether Foundation's case-insensitive search can fold this non-ASCII scalar to ASCII letters.

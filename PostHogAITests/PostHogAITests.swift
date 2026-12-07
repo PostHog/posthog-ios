@@ -415,13 +415,16 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
-        @Test("Replacing the transcript between turns doesn't capture its history as turns")
-        func replacedTranscript() async throws {
+        @Test("Replacing the transcript, before or between turns, doesn't capture its history as turns",
+              arguments: [false, true])
+        func replacedTranscript(firstTurn: Bool) async throws {
             let (sdk, events) = makeSDK()
             defer { sdk.close() }
             let session = LanguageModelSession(model: StreamModel(), postHog: sdk)
-            _ = try await session.respond(to: "Hi")
-            _ = try await events.wait(for: "$ai_generation")
+            if firstTurn {
+                _ = try await session.respond(to: "Hi")
+                _ = try await events.wait(for: "$ai_generation")
+            }
             let history = (1 ... 3).flatMap { index -> [Transcript.Entry] in
                 [.prompt(Transcript.Prompt(segments: [.text(.init(content: "Old \(index)"))])),
                  .response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "Answer \(index)"))]))]
@@ -430,10 +433,11 @@
             session.transcript = Transcript(entries: history)
             _ = try await session.respond(to: "New")
 
-            let generations = try await events.wait(for: "$ai_generation", count: 2)
-            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [5, 5])
+            let count = firstTurn ? 2 : 1
+            let generations = try await events.wait(for: "$ai_generation", count: count)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == Array(repeating: 5, count: count))
             try await Task.sleep(for: .milliseconds(300))
-            #expect(events.all(named: "$ai_generation").count == 2)
+            #expect(events.all(named: "$ai_generation").count == count)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)

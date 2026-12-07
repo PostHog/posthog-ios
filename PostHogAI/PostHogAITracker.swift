@@ -268,11 +268,7 @@
             for index in scanned ..< entries.count {
                 let entry = entries[index]
                 if case .prompt = entry {
-                    if isRejected(promptAt: index, in: entries) {
-                        rejectedPrompts.insert(entry.id)
-                        tokensAtRejection[entry.id] = tokens
-                        continue
-                    }
+                    if skipsPrompt(at: index, in: entries, tokens: tokens) { continue }
                     // A new prompt ends the previous turn, even if the session never stopped responding
                     // in between.
                     if let previous = turn {
@@ -343,6 +339,22 @@
                 return true
             }
             return false
+        }
+
+        /// Whether a prompt isn't a new turn: it was restored from history, or rejected.
+        private func skipsPrompt(at index: Int, in entries: [Transcript.Entry], tokens: TokenCounts) -> Bool {
+            if isRestored(promptAt: index, in: entries) { return true }
+            guard isRejected(promptAt: index, in: entries) else { return false }
+            rejectedPrompts.insert(entries[index].id)
+            tokensAtRejection[entries[index].id] = tokens
+            return true
+        }
+
+        /// Whether a prompt came from history the app put in the transcript, not from a call to
+        /// respond: it's already answered, but the model was never called for it.
+        private func isRestored(promptAt index: Int, in entries: [Transcript.Entry]) -> Bool {
+            guard turn == nil, lock.withLock({ turnSpans[entries[index].id] == nil }) else { return false }
+            return entries[(index + 1)...].contains { if case .response = $0 { true } else { false } }
         }
 
         /// A prompt taken as rejected that the model was called for after all, as when it was sent

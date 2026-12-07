@@ -49,7 +49,7 @@
             do {
                 base = try Base.Executor(configuration: configuration.base)
             } catch {
-                configuration.tracker.recordError(error)
+                configuration.tracker.recordError(error, promptId: nil)
                 throw error
             }
         }
@@ -73,7 +73,8 @@
             do {
                 try await base.respond(to: request, model: model.base, streamingInto: channel)
             } catch {
-                model.tracker.recordError(error)
+                let prompt = request.transcript.last { if case .prompt = $0 { true } else { false } }
+                model.tracker.recordError(error, promptId: prompt?.id)
                 throw error
             }
         }

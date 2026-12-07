@@ -518,6 +518,27 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A turn doesn't take a later turn's error")
+        func errorFromLaterTurn() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            let first = Transcript.Entry.prompt(Transcript.Prompt(segments: [.text(.init(content: "Hi"))]))
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "It is fine."))]))
+            var tokens = PostHogAITracker.TokenCounts()
+            tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
+            // The next turn fails before the tracker has caught up with this one.
+            tracker.recordError(ProviderRefused(), promptId: "later-prompt")
+            tokens.input = 5
+            tracker.update(responding: false, entries: [first, answer], tokens: tokens, now: .now)
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] == nil)
+            #expect(generation["$ai_error"] == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()

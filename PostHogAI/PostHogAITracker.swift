@@ -33,7 +33,10 @@
         // Shared with the wrapped model and tools, which run on the framework's threads.
         private let lock = NSLock()
         private var turnSpans: [String: TurnSpan] = [:]
-        private var lastError: Error?
+        /// Model errors by the prompt of the turn they ended, so a turn can't take another's.
+        private var errors: [String: Error] = [:]
+        /// An error from before a model call knew its prompt, such as when creating the executor.
+        private var unattributedError: Error?
         /// Model calls that haven't returned yet. A turn isn't over while one is running,
         /// even if the session briefly reports it isn't responding.
         private var callsInFlight = 0
@@ -246,8 +249,10 @@
             }
         }
 
-        func recordError(_ error: Error) {
-            lock.withLock { lastError = error }
+        func recordError(_ error: Error, promptId: String?) {
+            lock.withLock {
+                if let promptId { errors[promptId] = error } else { unattributedError = error }
+            }
         }
 
         // MARK: - Watching the session
@@ -312,7 +317,7 @@
         /// Defers finishing the turn when it may not be over, or its usage may not have arrived.
         private func deferFinishIfUnsettled(tokens: TokenCounts) -> Bool {
             if let current = turn, !current.failed, current.awaitsResponse,
-               lock.withLock({ lastError == nil })
+               lock.withLock({ errors[current.promptId] == nil && unattributedError == nil })
             {
                 // The turn may still be running a tool or about to call the model again: the session
                 // reports it isn't responding then if it rejects a second prompt. A tool that failed
@@ -327,7 +332,9 @@
                 return true
             }
             if let current = turn, tokens == tokenBaseline,
-               lock.withLock({ lastError == nil && turnSpans[current.promptId] != nil })
+               lock.withLock({
+                   errors[current.promptId] == nil && unattributedError == nil && turnSpans[current.promptId] != nil
+               })
             {
                 // The model ran without error, but its usage hasn't reached the session yet, as when
                 // the session rejects a second prompt mid-turn and reports it isn't responding.
@@ -367,8 +374,8 @@
             tokensAtRejection.removeAll()
             let (seenSpan, error) = lock.withLock { () -> (TurnSpan?, Error?) in
                 let span = turnSpans.removeValue(forKey: turn.promptId)
-                let error = lastError
-                lastError = nil
+                let error = errors.removeValue(forKey: turn.promptId) ?? unattributedError
+                unattributedError = nil
                 return (span, error)
             }
             let start = seenSpan?.start ?? turn.observedStart
@@ -451,9 +458,10 @@
         private func finishUnseenTurn(tokens: TokenCounts, now: ContinuousClock.Instant) {
             let (spans, error) = lock.withLock { () -> ([TurnSpan], Error?) in
                 let spans = Array(turnSpans.values)
-                let error = lastError
+                let error = errors.values.first ?? unattributedError
                 turnSpans.removeAll()
-                lastError = nil
+                errors.removeAll()
+                unattributedError = nil
                 return (spans, error)
             }
             guard tokens != tokenBaseline || !spans.isEmpty || error != nil else { return }

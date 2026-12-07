@@ -3294,6 +3294,7 @@
 
             #if TESTING
                 static var gpuEncodeQueueForTesting: DispatchQueue { gpuEncodeQueue }
+                static var backgroundGenerationForTesting: Int { backgroundGenerationLock.withLock { backgroundGeneration } }
                 /// Called on the encode queue before each encode; false fails it as a render failure would.
                 static var beforeEncodeForTesting: (() -> Bool)?
             #endif

@@ -112,8 +112,16 @@
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
         /// Keeps the GPU encode queue busy for a moment, so an encode queued now waits behind it.
+        /// Holds the encode queue until the next `drainGPUEncodes`, so work queued behind it runs after the drain. A fixed sleep
+        /// let a slow runner reach the drain only after the queued encode had already run.
         private func holdEncodeQueue() {
-            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { Thread.sleep(forTimeInterval: 0.2) }
+            let generation = PostHogReplayIntegration.backgroundGenerationForTesting
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async {
+                let deadline = Date().addingTimeInterval(5)
+                while PostHogReplayIntegration.backgroundGenerationForTesting == generation, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+            }
         }
 
         /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.

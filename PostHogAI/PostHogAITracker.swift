@@ -117,7 +117,8 @@
             let start = ContinuousClock.now
             /// The user when the turn started, and whether they had opted out. If either has changed
             /// when the turn ends, its events are dropped: they'd mix two users' data, or send data
-            /// from while the user was opted out. `nil` when the turn's start wasn't seen.
+            /// from while the user was opted out. An opt-out and opt-in again within one turn isn't
+            /// seen, and the turn is sent. `nil` when the turn's start wasn't seen.
             var startedAs: (distinctId: String, optedOut: Bool)?
         }
 

@@ -1875,5 +1875,29 @@
 
             #expect(sut.isSessionReplayActive())
         }
+
+        @Test("a remote config after the flags load still stops linked-flag replay")
+        func remoteConfigAfterFlagsStopsLinkedFlagReplay() async throws {
+            server.returnReplayWithVariant = true
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.isSessionReplayActive() && sut.remoteConfig?.getRemoteConfig() != nil }
+            let integration = try #require(sut.getReplayIntegration())
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.onFeatureFlagsLoaded.invoke(nil)
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            #expect(integration.isActive() == false)
+        }
     }
 #endif

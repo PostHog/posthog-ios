@@ -821,9 +821,9 @@
         private func getSurveyResponseValue(for response: PostHogSurveyResponse) -> Any? {
             switch response.type {
             case .link: response.linkClicked == true ? "link clicked" : nil
-            case .multipleChoice: response.selectedOptions
-            case .singleChoice: response.selectedOptions?.first
-            case .openEnded: response.textValue
+            case .multipleChoice: response.selectedOptions.flatMap { $0.isEmpty ? nil : $0 }
+            case .singleChoice: response.selectedOptions?.first.nilIfBlank
+            case .openEnded: response.textValue.nilIfBlank
             case .rating: response.ratingValue.map { "\($0)" }
             }
         }

@@ -235,13 +235,13 @@
         private func response(for selectedChoices: Set<Int>) -> String? {
             guard let index = selectedChoices.first, question.choices.indices.contains(index) else { return nil }
             if index == openChoiceIndex(for: question) {
-                return openChoiceInput.trimmingCharacters(in: .whitespaces)
+                return openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             return question.choices[index]
         }
 
         private var canSubmit: Bool {
-            selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {
@@ -289,13 +289,13 @@
             let openIndex = openChoiceIndex(for: question)
             let resp = selectedChoices.sorted().compactMap { index -> String? in
                 guard index < question.choices.count else { return nil }
-                return index == openIndex ? openChoiceInput : question.choices[index]
+                return index == openIndex ? openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines) : question.choices[index]
             }
             return resp.isEmpty ? nil : resp
         }
 
         private var canSubmit: Bool {
-            !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {

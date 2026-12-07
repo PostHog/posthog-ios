@@ -1246,6 +1246,43 @@
             #expect(questions?[2]["response"] == nil)
         }
 
+        @Test("survey dismissed event treats blank text and empty choices as unanswered")
+        func surveyDismissedEventTreatsBlankAnswersAsUnanswered() async throws {
+            let postHog = getSut()
+            defer {
+                postHog.close()
+                postHog.reset()
+            }
+
+            let integration = try getSurveyIntegration(postHog)
+
+            let survey = getTestSurvey(
+                id: "dismissed-blank-survey",
+                name: "Dismissed Blank Survey",
+                questions: defaultQuestions
+            )
+
+            let responses: [String: PostHogSurveyResponse] = [
+                integration.testGetResponseKey(questionId: "qID1"): .openEnded("   "),
+                integration.testGetResponseKey(questionId: "qID2"): .singleChoice(""),
+                integration.testGetResponseKey(questionId: "qID3"): .multipleChoice([]),
+                "$survey_response": .openEnded(""),
+            ]
+
+            integration.testSendSurveyDismissedEvent(survey: survey, responses: responses)
+
+            let events = try await getServerEvents(server)
+
+            #expect(events.count == 1)
+            let event = events[0]
+
+            #expect(event.properties["$survey_partially_completed"] as? Bool == false)
+            #expect(event.properties["$survey_response"] == nil)
+            #expect(event.properties[integration.testGetResponseKey(questionId: "qID1")] == nil)
+            #expect(event.properties[integration.testGetResponseKey(questionId: "qID2")] == nil)
+            #expect(event.properties[integration.testGetResponseKey(questionId: "qID3")] == nil)
+        }
+
         @Test("survey dismissed event with iteration has correct interaction property")
         func surveyDismissedEventWithIterationHasCorrectInteractionProperty() async throws {
             let postHog = getSut()

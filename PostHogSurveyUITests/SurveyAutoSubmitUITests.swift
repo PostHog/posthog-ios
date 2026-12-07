@@ -55,6 +55,8 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         let input = app.textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         input.tap()
+        input.typeText("   ")
+        XCTAssertFalse(continueButton.isEnabled)
         input.typeText("Custom answer")
         assertAnswers("")
         XCTAssertTrue(continueButton.isEnabled)

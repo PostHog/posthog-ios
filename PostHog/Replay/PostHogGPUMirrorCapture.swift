@@ -50,9 +50,10 @@
             }
 
             /// Main thread. Commits the mirror so CARenderer sees it: host changes to layers after this don't reach the frame,
-            /// so its geometry and masks stay as walked. Contents the copies share are read when the render runs on the encode
-            /// queue, so a host redraw into them before then can show. Call after the mask walk (the commit can move host
-            /// layers) and in the same turn as `build`.
+            /// so its geometry and masks stay as walked. A copy shares its host layer's contents, which the render reads on
+            /// the encode queue. A host redraw doesn't reach the frame, as Core Animation draws it into a new backing store,
+            /// but an `IOSurface` the host writes in place before the render does. Call after the mask walk (the commit can
+            /// move host layers) and in the same turn as `build`.
             func freeze() {
                 guard stageLock.withLock({ stage == .built }) else { return }
                 CATransaction.flush()

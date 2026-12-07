@@ -31,7 +31,36 @@ class RequestInterceptor: URLProtocol {
 
     private static let condition = NSCondition()
     private static var _inFlightCount = 0
+    private static var _generation = 0
     private static let proxySession = URLSession(configuration: .default)
+
+    /// Header that tags each request with the generation of the SDK instance that sent it.
+    /// A closed SDK can still send a flush it scheduled before close(); without the tag that
+    /// request lands in the next test's mock window, where it uses up scripted responses and
+    /// adds events the test never captured. Only intercepted (capture) requests are fenced, and
+    /// the header is stripped before they are forwarded.
+    static let generationHeader = "X-Compliance-Adapter-Generation"
+
+    /// The generation the current SDK instance sends.
+    static var generation: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return _generation
+    }
+
+    /// Fails every later request from the current SDK instance. Call before close(): close()
+    /// doesn't cancel a flush the SDK already scheduled.
+    static func fenceOffCurrentSDK() {
+        condition.lock()
+        _generation += 1
+        condition.unlock()
+    }
+
+    private static func isCurrent(_ generation: Int) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return generation == _generation
+    }
 
     static var inFlightCount: Int {
         condition.lock()
@@ -39,16 +68,24 @@ class RequestInterceptor: URLProtocol {
         return _inFlightCount
     }
 
-    private static func incrementInFlight() {
+    /// Counts the request as in flight and returns its generation, or returns nil for a request
+    /// from a fenced-off SDK. Checked and counted under one lock, so a fence can't land between.
+    private static func startInFlightIfCurrent(_ request: URLRequest) -> Int? {
         condition.lock()
+        defer { condition.unlock() }
+        guard request.value(forHTTPHeaderField: generationHeader) == String(_generation) else { return nil }
         _inFlightCount += 1
         condition.broadcast()
-        condition.unlock()
+        return _generation
     }
 
-    private static func decrementInFlight() {
+    /// Uncounts a request started in `generation`. A fence is always followed by reset(), which
+    /// clears the count, so a request from an older generation isn't decremented again.
+    private static func endInFlight(generation: Int) {
         condition.lock()
-        _inFlightCount = max(0, _inFlightCount - 1)
+        if generation == _generation {
+            _inFlightCount = max(0, _inFlightCount - 1)
+        }
         condition.broadcast()
         condition.unlock()
     }
@@ -125,10 +162,17 @@ class RequestInterceptor: URLProtocol {
         let request = self.request
         print("[INTERCEPTOR] startLoading called for: \(request.url?.absoluteString ?? "nil")")
 
+        guard let generation = Self.startInFlightIfCurrent(request) else {
+            print("[INTERCEPTOR] Dropping request from a closed SDK instance: \(request.url?.absoluteString ?? "nil")")
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
+
         // Capture the request body BEFORE sending. Upload tasks may provide the body
         // as a stream rather than httpBody, so normalize it onto the proxied request.
         let requestBody = Self.extractBody(from: request)
         var proxiedRequest = request
+        proxiedRequest.setValue(nil, forHTTPHeaderField: Self.generationHeader)
         if proxiedRequest.httpBody == nil, let requestBody {
             proxiedRequest.httpBody = requestBody
         }
@@ -140,9 +184,14 @@ class RequestInterceptor: URLProtocol {
             // Decrement only after every URLProtocol client callback has fired, so the SDK
             // has fully processed the response (including any sync retry/queue hand-off)
             // before waitForFlushSettle can see in-flight = 0.
-            defer { Self.decrementInFlight() }
+            defer { Self.endInFlight(generation: generation) }
             print("[INTERCEPTOR] Task completed for: \(proxiedRequest.url?.absoluteString ?? "nil"), error: \(error?.localizedDescription ?? "none")")
             guard let self = self else { return }
+            // Sent before a reset but answered after it: don't track it as the next test's request.
+            if !Self.isCurrent(generation) {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                return
+            }
 
             if let error = error {
                 self.client?.urlProtocol(self, didFailWithError: error)
@@ -164,7 +213,6 @@ class RequestInterceptor: URLProtocol {
             }
             self.client?.urlProtocolDidFinishLoading(self)
         }
-        Self.incrementInFlight()
         task.resume()
     }
 

@@ -1,5 +1,11 @@
 ## Next
 
+## 4.2.10
+
+### Patch Changes
+
+- ce6276b: Request the remote config again when the network comes back or the app becomes active after the first request failed, so session replay starts on launches that began offline.
+
 ## 4.2.9
 
 ### Patch Changes

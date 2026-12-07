@@ -360,25 +360,20 @@
         /// A prompt taken as rejected that the model was called for after all, as when it was sent
         /// right after a tool error the app kept in the transcript, is a new turn: scans again from it.
         private func reclaimAcceptedPrompt(in entries: [Transcript.Entry]) {
-            guard turn != nil,
-                  let index = entries[..<scanned].firstIndex(where: { entry in
-                      rejectedPrompts.contains(entry.id) && lock.withLock { turnSpans[entry.id] != nil }
-                  })
-            else { return }
+            let accepted = { (entry: Transcript.Entry) in
+                self.rejectedPrompts.contains(entry.id) && self.lock.withLock { self.turnSpans[entry.id] != nil }
+            }
+            guard let index = entries[..<scanned].firstIndex(where: accepted) else { return }
             rejectedPrompts.remove(entries[index].id)
             scanned = index
         }
 
-        /// Whether a prompt was sent before the running turn answered, so the session rejects it.
-        /// A turn ends with a response; until then it holds only tool calls and their outputs. A
-        /// prompt the model was called for wasn't rejected.
+        /// Whether a prompt sent while a turn is running may be one the session rejects: until the
+        /// model is called for it, which ``reclaimAcceptedPrompt(in:)`` notices. Even after a
+        /// response, as one still streaming can be followed by a rejected prompt.
         private func isRejected(promptAt index: Int, in entries: [Transcript.Entry]) -> Bool {
-            guard let previous = turn, !previous.failed, previous.promptIndex < index,
-                  lock.withLock({ turnSpans[entries[index].id] == nil })
-            else { return false }
-            let added = entries[(previous.promptIndex + 1) ..< index].filter { !rejectedPrompts.contains($0.id) }
-            if case .response = added.last { return false }
-            return true
+            guard let previous = turn, !previous.failed, previous.promptIndex < index else { return false }
+            return lock.withLock { turnSpans[entries[index].id] == nil }
         }
 
         private func finish(_ turn: Turn, entries: [Transcript.Entry], tokens: TokenCounts, now: ContinuousClock.Instant) {

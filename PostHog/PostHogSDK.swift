@@ -128,6 +128,7 @@ let maxRetryDelay = 30.0
     let onEventContextChanged = PostHogMulticastCallback<[String: Any]>()
     private var sessionIdChangedToken: RegistrationToken?
     private var didEnterBackgroundToken: RegistrationToken?
+    private var remoteConfigRetryTokens: [RegistrationToken] = []
     private var pushRemoteConfigToken: RegistrationToken?
     /// Public `onFeatureFlags` listeners. Owned by the SDK rather than `remoteConfig`, so listeners
     /// registered before `setup()` (or across `close()`/`setup()`) keep receiving updates.
@@ -422,6 +423,21 @@ let maxRetryDelay = 30.0
                     self?.flush()
                 }
             }
+
+            // A failed `/config` is requested again when the network comes back or the app comes to
+            // the foreground, so a first launch that started offline still gets session replay.
+            remoteConfigRetryTokens = [
+                DI.main.appLifecyclePublisher.onDidBecomeActive.subscribe { [weak self] in
+                    self?.remoteConfig?.reloadRemoteConfigIfNotLoaded()
+                },
+            ]
+            #if !os(watchOS)
+                if let token = reachability?.onReachable.subscribe({ [weak self] _ in
+                    self?.remoteConfig?.reloadRemoteConfigIfNotLoaded()
+                }) {
+                    remoteConfigRetryTokens.append(token)
+                }
+            #endif
 
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: PostHogSDK.didStartNotification, object: nil)
@@ -3963,6 +3979,7 @@ let maxRetryDelay = 30.0
             context = nil
             sessionManager.endSession()
             didEnterBackgroundToken = nil
+            remoteConfigRetryTokens = []
             logger = nil
             toggleHedgeLog(false)
 

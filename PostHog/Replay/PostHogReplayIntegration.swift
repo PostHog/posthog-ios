@@ -102,6 +102,12 @@
         // after a failed attempt. Lets a buffer still awaiting after a failed first `/config` resolve from
         // a later flags reload.
         private var didResolveRemoteConfig: Bool = false
+        // For linked-flag recording, a `/config` only counts as a later one, whose flag-off is a genuine
+        // mid-session disable, once a flags load has followed a live `/config`. Until then the flag isn't
+        // fresh: a retried `/config` after a failed first one, or a surveys reload racing the first one,
+        // would otherwise stop recording that nothing restarts.
+        private var didApplyRemoteConfig: Bool = false
+        private var didLoadFlagsAfterRemoteConfig: Bool = false
 
         /**
          ### Mapping of SwiftUI Views to UIKit (up until iOS 18)
@@ -683,8 +689,10 @@
 
             // Mark the authoritative `/config` as resolved (lets the feature-flags path resolve the
             // buffer after a failed first attempt), remembering whether this was the first one.
+            let gatedOnLinkedFlag = postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false
             let wasFirstRemoteConfig = bufferingLock.withLock { () -> Bool in
-                let first = !didResolveRemoteConfig
+                let first = !didApplyRemoteConfig || (gatedOnLinkedFlag && !didLoadFlagsAfterRemoteConfig)
+                didApplyRemoteConfig = true
                 didResolveRemoteConfig = true
                 return first
             }
@@ -697,7 +705,7 @@
             // drop the whole session).
             let deferToFeatureFlags = wasFirstRemoteConfig
                 && (postHog?.config.preloadFeatureFlags ?? false)
-                && (postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false)
+                && gatedOnLinkedFlag
 
             if !deferToFeatureFlags {
                 resolveFirstRemoteConfigBuffer(flagActive: flagActive, droppedForMasking: droppedForMasking)
@@ -809,6 +817,9 @@
         /// Only acts once a `/config` attempt has completed, so it never resolves from a
         /// pre-`/config` cache. The capturer self-gates on flag-off, so no stopRecording() is needed here.
         private func resolveBufferFromFeatureFlags() {
+            bufferingLock.withLock {
+                if didApplyRemoteConfig { didLoadFlagsAfterRemoteConfig = true }
+            }
             reevaluateTriggerGroups(respectExplicitStop: true)
             // A flags reload can activate a flag-conditioned group with a lower minimum.
             releaseHeldWindowIfDue()

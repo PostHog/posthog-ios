@@ -3584,6 +3584,14 @@ let ratingButtonColor: String?
 
 Optional color for rating buttons as web color
 
+#### `PostHogDisplaySurveyAppearance.skipButtonText`
+
+```swift
+let skipButtonText: String?
+```
+
+Optional custom text for the skip button shown on optional questions. Nil when not set; the built-in UI defaults to “Skip”.
+
 #### `PostHogDisplaySurveyAppearance.submitButtonColor`
 
 ```swift

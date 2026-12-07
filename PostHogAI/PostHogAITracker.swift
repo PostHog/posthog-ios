@@ -285,7 +285,7 @@
             } else {
                 finishUnseenTurn(tokens: tokens, now: now)
             }
-            lock.withLock { activeSession = nil }
+            lock.withLock { if callsInFlight == 0 { activeSession = nil } }
         }
 
         /// Handles entries removed or replaced since the last scan.

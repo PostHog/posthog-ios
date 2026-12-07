@@ -1846,5 +1846,34 @@
             #expect(sut.remoteConfig?.isSessionReplayFlagActive() == true)
             #expect(sut.isSessionReplayActive())
         }
+
+        @Test("a second remote config before the flags load doesn't stop linked-flag replay")
+        func secondRemoteConfigBeforeFlagsKeepsLinkedFlagReplay() async {
+            server.return500 = true
+            server.returnReplayWithVariant = true
+            server.flagsResponseDelay = 0.5
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.remoteConfig?.hasRemoteConfigRetryPending == true }
+            sut.remoteConfig?.onFeatureFlagsLoaded.invoke(nil)
+
+            server.return500 = false
+            lifecycle.simulateAppDidBecomeActive()
+            await waitUntil { sut.remoteConfig?.getRemoteConfig() != nil }
+            await withCheckedContinuation { continuation in
+                sut.remoteConfig?.reloadRemoteConfig { _ in continuation.resume() }
+            }
+            await waitUntil(timeout: 3) { sut.isSessionReplayActive() }
+
+            #expect(sut.isSessionReplayActive())
+        }
     }
 #endif

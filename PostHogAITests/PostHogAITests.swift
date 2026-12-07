@@ -481,6 +481,23 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A turn is kept when an anonymous user is identified mid-turn")
+        func loginMidTurn() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            sdk.reset()
+            let session = LanguageModelSession(model: FakeModel(), tools: [SlowTemperature()], postHog: sdk)
+
+            let turn = Task { try await session.respond(to: "Temperature in Lisbon?") }
+            try await Task.sleep(for: .milliseconds(120))
+            sdk.identify("user-a")
+            _ = try await turn.value
+
+            _ = try await events.wait(for: "$ai_generation")
+            #expect(events.all(named: "$ai_span").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A session is released when the app lets go of it")
         func sessionIsReleased() async throws {
             let (sdk, _) = makeSDK()

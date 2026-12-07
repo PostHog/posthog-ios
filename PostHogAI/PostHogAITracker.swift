@@ -473,8 +473,10 @@
         }
 
         private func capture(_ props: [String: Any], of span: TurnSpan, as event: String = "$ai_generation") {
-            if let startedAs = span.startedAs,
-               startedAs.optedOut || startedAs.distinctId != postHog.getDistinctId()
+            // Identifying an anonymous user keeps their anonymous ID, so a turn that started before
+            // they logged in is still theirs. Resetting rotates it.
+            if let startedAs = span.startedAs, startedAs.optedOut
+                || (startedAs.distinctId != postHog.getDistinctId() && startedAs.distinctId != postHog.getAnonymousId())
             {
                 return
             }

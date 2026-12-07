@@ -102,6 +102,9 @@
         // after a failed attempt. Lets a buffer still awaiting after a failed first `/config` resolve from
         // a later flags reload.
         private var didResolveRemoteConfig: Bool = false
+        // True once a live `/config` has been applied. A retried `/config` after a failed first one is
+        // still the first live config, so its linked flag can't be read as a mid-session disable.
+        private var didApplyRemoteConfig: Bool = false
 
         /**
          ### Mapping of SwiftUI Views to UIKit (up until iOS 18)
@@ -684,7 +687,8 @@
             // Mark the authoritative `/config` as resolved (lets the feature-flags path resolve the
             // buffer after a failed first attempt), remembering whether this was the first one.
             let wasFirstRemoteConfig = bufferingLock.withLock { () -> Bool in
-                let first = !didResolveRemoteConfig
+                let first = !didApplyRemoteConfig
+                didApplyRemoteConfig = true
                 didResolveRemoteConfig = true
                 return first
             }

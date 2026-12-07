@@ -54,6 +54,10 @@ class PostHogRemoteConfig {
     private var loadingRemoteConfig = false
     private var remoteConfig: [String: Any]?
     private var remoteConfigDidFetch: Bool = false
+    // Retry state for a `/config` that failed, e.g. a first launch without network. Unlike
+    // `remoteConfigDidFetch`, which any finished attempt sets, these track success. Guarded by remoteConfigLock.
+    private var remoteConfigLoadedSinceSetup = false
+    private var remoteConfigRetryPending = false
     private var remoteConfigWasCached: Bool = false
     private var featureFlagPayloads: [String: Any]?
     private var requestId: String?
@@ -196,33 +200,37 @@ class PostHogRemoteConfig {
         if remoteConfigLock.withLock({
             self.remoteConfig == nil || !self.remoteConfigDidFetch
         }) {
-            dispatchQueue.async {
-                self.reloadRemoteConfig { [weak self] remoteConfig in
-                    guard let self else { return }
+            loadRemoteConfigThenFeatureFlags()
+        }
+    }
 
-                    // if there's no remote config response, skip
-                    guard let remoteConfig else {
-                        hedgeLog("Remote config response is missing, skipping loading flags")
-                        notifyFeatureFlags(nil)
-                        return
-                    }
+    private func loadRemoteConfigThenFeatureFlags() {
+        dispatchQueue.async {
+            self.reloadRemoteConfig { [weak self] remoteConfig in
+                guard let self else { return }
 
-                    // Check if the server explicitly responded with hasFeatureFlags key
-                    if let hasFeatureFlagsBoolValue = remoteConfig[self.hasFeatureFlagsKey] as? Bool, !hasFeatureFlagsBoolValue {
-                        hedgeLog("hasFeatureFlags is false, clearing flags and skipping loading flags")
-                        // Server responded with explicit hasFeatureFlags: false, meaning no active flags on the account
-                        clearFeatureFlags()
-                        // bootstrapped flags are a caller-provided base layer, not server state;
-                        // re-seed them so they stay available until a real /flags response overlays them
-                        seedBootstrapFlagsIfNeeded()
-                        // notify with the served flags (the re-seeded bootstrap base layer), not an
-                        // empty map, so onFeatureFlagsLoaded callbacks match what getFeatureFlag() returns
-                        notifyFeatureFlags(getFeatureFlags())
-                    } else if self.config.preloadFeatureFlags {
-                        // If we reach here, hasFeatureFlags is either true, nil or not a boolean value
-                        // Note: notifyFeatureFlags() will be eventually called inside preloadFeatureFlags()
-                        self.preloadFeatureFlags()
-                    }
+                // if there's no remote config response, skip
+                guard let remoteConfig else {
+                    hedgeLog("Remote config response is missing, skipping loading flags")
+                    notifyFeatureFlags(nil)
+                    return
+                }
+
+                // Check if the server explicitly responded with hasFeatureFlags key
+                if let hasFeatureFlagsBoolValue = remoteConfig[self.hasFeatureFlagsKey] as? Bool, !hasFeatureFlagsBoolValue {
+                    hedgeLog("hasFeatureFlags is false, clearing flags and skipping loading flags")
+                    // Server responded with explicit hasFeatureFlags: false, meaning no active flags on the account
+                    clearFeatureFlags()
+                    // bootstrapped flags are a caller-provided base layer, not server state;
+                    // re-seed them so they stay available until a real /flags response overlays them
+                    seedBootstrapFlagsIfNeeded()
+                    // notify with the served flags (the re-seeded bootstrap base layer), not an
+                    // empty map, so onFeatureFlagsLoaded callbacks match what getFeatureFlag() returns
+                    notifyFeatureFlags(getFeatureFlags())
+                } else if self.config.preloadFeatureFlags {
+                    // If we reach here, hasFeatureFlags is either true, nil or not a boolean value
+                    // Note: notifyFeatureFlags() will be eventually called inside preloadFeatureFlags()
+                    self.preloadFeatureFlags()
                 }
             }
         }
@@ -290,6 +298,12 @@ class PostHogRemoteConfig {
             // re-await a first `/config` it has already fetched.
             self.remoteConfigLock.withLock {
                 self.remoteConfigDidFetch = true
+                if config != nil {
+                    self.remoteConfigLoadedSinceSetup = true
+                    self.remoteConfigRetryPending = false
+                } else if !self.remoteConfigLoadedSinceSetup {
+                    self.remoteConfigRetryPending = true
+                }
             }
             self.loadingRemoteConfigLock.withLock {
                 self.loadingRemoteConfig = false
@@ -1681,3 +1695,25 @@ struct FeatureFlagsLoadResult {
         }
     }
 #endif
+
+extension PostHogRemoteConfig {
+    /// Whether a failed `/config` is waiting for `reloadRemoteConfigIfNotLoaded()` to request it again.
+    var hasRemoteConfigRetryPending: Bool {
+        remoteConfigLock.withLock { remoteConfigRetryPending }
+    }
+
+    /// Requests `/config` again if the last request failed and none has succeeded since setup, for
+    /// example a first launch that started without network, so session replay and the rest of the
+    /// remote config still load. Called when the network comes back and when the app becomes active.
+    func reloadRemoteConfigIfNotLoaded() {
+        let shouldRetry = remoteConfigLock.withLock { () -> Bool in
+            guard remoteConfigRetryPending else { return false }
+            remoteConfigRetryPending = false
+            return true
+        }
+        guard shouldRetry else { return }
+
+        hedgeLog("Remote config hasn't loaded since setup, requesting it again.")
+        loadRemoteConfigThenFeatureFlags()
+    }
+}

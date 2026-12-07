@@ -302,6 +302,57 @@ enum PostHogRemoteConfigTest {
         }
     }
 
+    // https://github.com/PostHog/posthog-android/issues/1037
+    @Suite("Test remote config retry", .resetsGlobalState)
+    class TestRemoteConfigRetry: BaseTestClass {
+        @Test("a failed remote config is requested again")
+        func failedRemoteConfigIsRequestedAgain() async {
+            server.return500 = true
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+            #expect(sut.getRemoteConfig() == nil)
+
+            server.return500 = false
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { sut.getRemoteConfig() != nil }
+
+            #expect(server.configRequestCount == 2)
+            #expect(sut.getRemoteConfig() != nil)
+        }
+
+        @Test("flags listeners hear about every retry outcome")
+        func flagsListenersHearEveryRetryOutcome() async {
+            server.return500 = true
+            server.hasFeatureFlags = false
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+            let lock = NSLock()
+            var notifications = 0
+            let token = sut.onFeatureFlagsLoaded.subscribe { _ in lock.withLock { notifications += 1 } }
+
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { lock.withLock { notifications } == 1 && sut.hasRemoteConfigRetryPending }
+            server.return500 = false
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { lock.withLock { notifications } == 2 }
+
+            #expect(lock.withLock { notifications } == 2)
+            #expect(server.configRequestCount == 3)
+            _ = token
+        }
+
+        @Test("a loaded remote config is not requested again")
+        func loadedRemoteConfigIsNotRequestedAgain() async {
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil(timeout: 0.5) { server.configRequestCount > 1 }
+
+            #expect(server.configRequestCount == 1)
+        }
+    }
+
     @Suite("Test Feature Flag Loading Race Condition")
     class TestFeatureFlagLoadingRaceCondition: BaseTestClass {
         @Test("guard prevents concurrent requests and queues pending")

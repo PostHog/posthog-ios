@@ -27,6 +27,16 @@
         override class var layerClass: AnyClass { CATransformLayer.self }
     }
 
+    /// White, with its left 80 points magenta.
+    private final class LeftSecretView: UIView {
+        override func draw(_: CGRect) {
+            UIColor.white.setFill()
+            UIRectFill(bounds)
+            UIColor.magenta.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: 80, height: bounds.height))
+        }
+    }
+
     private final class AppAnimatableLayer: CALayer {
         @objc var progress: CGFloat = 0
 
@@ -2809,6 +2819,117 @@
                 return NSStringFromClass(try #require(object_getClass(contents)))
             }
             return try #require(CFCopyTypeIDDescription(CFGetTypeID(contents)) as String?)
+        }
+
+        private func fillSurface(_ surface: IOSurface, background: UIColor, secretX: Int) {
+            surface.lock(options: [], seed: nil)
+            defer { surface.unlock(options: [], seed: nil) }
+            let context = CGContext(data: surface.baseAddress, width: surface.width, height: surface.height, bitsPerComponent: 8,
+                                    bytesPerRow: surface.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            context?.setFillColor(background.cgColor)
+            context?.fill(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
+            context?.setFillColor(UIColor.magenta.cgColor)
+            context?.fill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+        }
+
+        /// A layer at (20, 40) showing a 160x100 IOSurface, white with a magenta block at x 10.
+        private func surfaceLayer(in fixture: GPUCaptureFixture) throws -> (CALayer, IOSurface) {
+            let surface = try #require(IOSurface(properties: [.width: 160, .height: 100, .bytesPerElement: 4, .pixelFormat: 0x4247_5241]))
+            fillSurface(surface, background: .white, secretX: 10)
+            let layer = CALayer()
+            layer.frame = CGRect(x: 20, y: 40, width: 160, height: 100)
+            layer.contents = surface
+            fixture.window.layer.addSublayer(layer)
+            return (layer, surface)
+        }
+
+        /// Writes the surface in place, as a camera preview or a custom renderer would, and tells the layer.
+        private func write(_ surface: IOSurface, of layer: CALayer, background: UIColor, secretX: Int) {
+            fillSurface(surface, background: background, secretX: secretX)
+            let contentsChanged = NSSelectorFromString("setContentsChanged")
+            if layer.responds(to: contentsChanged) { layer.perform(contentsChanged) }
+        }
+
+        private func expectNoMagenta(_ pixels: Pixels, sourceLocation: SourceLocation = #_sourceLocation) {
+            let leaked = pixels.points(where: Self.isMagenta)
+            let box = leaked.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: CGSize(width: 1, height: 1))) }
+            #expect(leaked.isEmpty, "\(leaked.count) magenta pixels unmasked in \(box)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layer showing an IOSurface, partly under a postHogMask extent and written in place before the encode, uploads no sensitive pixels")
+        func partlyCoveredSurfaceWrittenBeforeEncodeLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (layer, surface) = try surfaceLayer(in: fixture)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+
+            // The secret moves right in place, its reporter with it, after turn 1 froze the mirror and before the next
+            // turn encodes it.
+            async let result = capture(fixture)
+            await Task.yield()
+            write(surface, of: layer, background: .yellow, secretX: 90)
+            reporter.frame.origin.x = 100
+            CATransaction.flush()
+            expectNoMagenta(try await Pixels(result.image))
+            #expect(fixture.mask.extentStatsForTesting.replaced == 1, "replaced whole, not covered")
+        }
+
+        @Test("A layer fully under a postHogMask extent showing an IOSurface written in place is black, before and after the write")
+        func fullyMaskedSurfaceStaysBlack() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (layer, surface) = try surfaceLayer(in: fixture)
+            let reporter = PostHogMaskReporterUIView(frame: layer.frame)
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            for secretX in [10, 90] {
+                write(surface, of: layer, background: .white, secretX: secretX)
+                let result = try await capture(fixture)
+                let pixels = try expectFullyMasked(result)
+                #expect(pixels.count(in: layer.frame, where: Self.isBlack) == 160 * 100)
+                #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+            }
+        }
+
+        @Test("A layer with image or drawn contents partly under a postHogMask extent is covered there and keeps its pixels elsewhere",
+              arguments: [false, true])
+        func partlyCoveredImageOrDrawnLayerIsCovered(drawn: Bool) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let frame = CGRect(x: 20, y: 40, width: 160, height: 100)
+            if drawn {
+                fixture.window.addSubview(LeftSecretView(frame: frame))
+            } else {
+                let layer = CALayer()
+                layer.frame = frame
+                layer.contents = try #require(PostHogGraphicsImageRenderer(size: frame.size, scale: 1).image { context in
+                    context.setFillColor(UIColor.white.cgColor)
+                    context.fill(CGRect(origin: .zero, size: frame.size))
+                    context.setFillColor(UIColor.magenta.cgColor)
+                    context.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+                }?.cgImage)
+                fixture.window.layer.addSublayer(layer)
+            }
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            expectNoMagenta(pixels)
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the layer was covered, not replaced")
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
         }
 
         @Test("Copies share image, surface, backing-store and tinted-image contents, and drop any other kind")

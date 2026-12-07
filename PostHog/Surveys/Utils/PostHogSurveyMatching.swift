@@ -50,10 +50,17 @@
         var seen: [AnyHashable: Any] = [:]
         var progressKeys: Set<String> = []
         var lastSeenDate: Date?
+        var generation: String?
 
         func hasProgress(_ survey: PostHogSurvey) -> Bool {
             progressKeys.contains(SurveyProgressStore.key(survey))
         }
+    }
+
+    /// Matching inputs read on the main thread, before a pass leaves it.
+    struct SurveyMatchingInputs {
+        var supportsResume: Bool
+        var deviceType: String?
     }
 
     #if os(iOS)
@@ -78,7 +85,7 @@
                     }
                     return surveyMatchingRerun
                 }
-                // Enqueued after the pass's main-queue completion, so the rerun sees its result.
+                // When surveys are cached, getSurveys calls back synchronously, so this lands after the pass's completion.
                 guard rerun else { return }
                 DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
             }

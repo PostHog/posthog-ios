@@ -167,6 +167,115 @@
                 #expect(integration.canShowNextSurvey() == !surveyMatches)
                 integration.uninstall(postHog)
             }
+
+            final class MainThreadCheckingDelegate: NSObject, PostHogSurveysDelegate {
+                let lock = NSLock()
+                var reads = 0
+                var offMainReads = 0
+                let rendered = AsyncLatch()
+                var supportsSurveyResume: Bool {
+                    lock.withLock {
+                        reads += 1
+                        if !Thread.isMainThread { offMainReads += 1 }
+                    }
+                    return true
+                }
+
+                func renderSurvey(
+                    _: PostHogDisplaySurvey,
+                    onSurveyShown _: @escaping OnPostHogSurveyShown,
+                    onSurveyResponse _: @escaping OnPostHogSurveyResponse,
+                    onSurveyClosed _: @escaping OnPostHogSurveyClosed
+                ) {
+                    rendered.signal()
+                }
+
+                func cleanupSurveys() {}
+            }
+
+            @MainActor
+            @Test("showNextSurvey reads the delegate's supportsSurveyResume on the main thread")
+            func delegateResumeSupportReadOnMain() async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                postHog.config.setBeforeSend { _ in nil }
+                let delegate = MainThreadCheckingDelegate()
+                postHog.config._surveysConfig.surveysDelegate = delegate
+                integration.setSurveys([try matchingSurvey("thread")])
+                integration.showNextSurvey()
+                await delegate.rendered.wait(timeout: 3)
+                let (reads, offMain) = delegate.lock.withLock { (delegate.reads, delegate.offMainReads) }
+                #expect(reads > 0)
+                #expect(offMain == 0, "supportsSurveyResume read off main \(offMain) of \(reads) times")
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("a pass chosen before reset() does not activate a survey after it")
+            func resetDuringPassBlocksActivation() async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("old-user")])
+                var pending: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pending.append($0) }
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+                pending.removeFirst()()
+                postHog.reset()
+                await drainMainQueue()
+                #expect(integration.canShowNextSurvey(), "survey chosen for the previous user was activated after reset()")
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("a survey marked seen after the pass read survey state is not activated")
+            func seenAfterPassStateBlocksActivation() async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                let storage = try #require(postHog.storage)
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("dismissed")])
+                var pending: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pending.append($0) }
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+                pending.removeFirst()()
+                storage.setDictionary(forKey: .surveySeen, contents: ["seenSurvey_dismissed": true])
+                await drainMainQueue()
+                #expect(integration.canShowNextSurvey(), "survey marked seen after the pass read survey state was activated")
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("a pass does not activate a survey after a survey refresh or once the window is gone", arguments: [true, false])
+            func completionGuardsBlockActivation(refreshAdvanced: Bool) async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("guarded")])
+                var pending: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pending.append($0) }
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+                pending.removeFirst()()
+                if refreshAdvanced {
+                    _ = integration.beginSurveyRefresh()
+                } else {
+                    integration.hasActiveSurveyWindow = { false }
+                }
+                await drainMainQueue()
+                #expect(integration.canShowNextSurvey())
+                integration.uninstall(postHog)
+            }
         #endif
     }
 #endif

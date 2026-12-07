@@ -47,7 +47,7 @@
             var surveyMatchingInFlight = false
             var surveyMatchingRerun = false
             /// Runs a matching pass off the main thread. Tests replace it to run or hold passes.
-            var runSurveyMatchingPass: (@escaping () -> Void) -> Void = { [queue = DispatchQueue(label: "com.posthog.surveys.matching", qos: .utility)] in
+            var runSurveyMatchingPass: (@escaping () -> Void) -> Void = { [queue = DispatchQueue(label: "com.posthog.surveys.matching", qos: .userInitiated)] in
                 queue.async(execute: $0)
             }
         #endif
@@ -139,10 +139,19 @@
             forceReload: Bool = false,
             callback: @escaping SurveyCallback
         ) {
+            matchActiveSurveys(forceReload: forceReload, inputs: surveyMatchingInputs) { surveys, _ in callback(surveys) }
+        }
+
+        /// Matches surveys and also reports the survey state generation the match read.
+        private func matchActiveSurveys(
+            forceReload: Bool = false,
+            inputs: SurveyMatchingInputs,
+            callback: @escaping ([PostHogSurvey], String?) -> Void
+        ) {
             getSurveys(forceReload: forceReload) { [weak self] surveys in
                 guard let self else { return }
 
-                let state = self.readSurveyMatchingState(for: surveys)
+                let state = self.readSurveyMatchingState(for: surveys, supportsResume: inputs.supportsResume)
                 let matchingSurveys = surveys
                     .lazy
                     .filter { // 1. unseen surveys,
@@ -152,7 +161,7 @@
                     .filter { survey in // 3. and match display conditions,
                         // TODO: Check screen conditions
                         // TODO: Check event conditions
-                        self.doesSurveyDeviceTypesMatch(survey: survey) &&
+                        self.doesSurveyDeviceTypesMatch(survey: survey, deviceType: inputs.deviceType) &&
                             // web-only conditions (CSS selector / URL) can never be satisfied natively
                             !self.hasWebOnlyConditions(survey: survey)
                     }
@@ -182,22 +191,26 @@
                         survey.hasEvents ? self.isSurveyEventActivated(survey: survey) : true
                     }
 
-                callback(Array(matchingSurveys).sorted { state.hasProgress($0) && !state.hasProgress($1) })
+                callback(Array(matchingSurveys).sorted { state.hasProgress($0) && !state.hasProgress($1) }, state.generation)
             }
         }
 
         /// Reads the survey state a matching pass needs under one survey state lock. The lock is released
         /// before the filter runs, because evaluating feature flags can call user code.
-        private func readSurveyMatchingState(for surveys: [PostHogSurvey]) -> SurveyMatchingState {
+        private func readSurveyMatchingState(for surveys: [PostHogSurvey], supportsResume: Bool) -> SurveyMatchingState {
             guard let storage, !surveys.isEmpty else { return SurveyMatchingState() }
-            let resumable = supportsSurveyResume
             return storage.withSurveyState { generation in
                 SurveyMatchingState(
                     seen: storage.getDictionary(forKey: .surveySeen) ?? [:],
-                    progressKeys: resumable ? progressStore?.validProgressKeysLocked(for: surveys, generation: generation) ?? [] : [],
-                    lastSeenDate: storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date)
+                    progressKeys: supportsResume ? progressStore?.validProgressKeysLocked(for: surveys, generation: generation) ?? [] : [],
+                    lastSeenDate: storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date),
+                    generation: generation
                 )
             }
+        }
+
+        private var surveyMatchingInputs: SurveyMatchingInputs {
+            SurveyMatchingInputs(supportsResume: supportsSurveyResume, deviceType: PostHogContext.deviceType)
         }
 
         private func onEvent(event: PostHogEvent) {
@@ -287,11 +300,12 @@
                 guard hasActiveSurveyWindow(), canShowNextSurvey(), beginSurveyMatchingPass() else { return }
 
                 let refreshGeneration = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
+                let inputs = surveyMatchingInputs
                 runSurveyMatchingPass { [weak self] in
                     guard let self else { return }
                     // The callback can run later or never (first load), so the pass ends when this block returns.
                     defer { self.endSurveyMatchingPass() }
-                    self.getActiveMatchingSurveys { activeSurveys in
+                    self.matchActiveSurveys(inputs: inputs) { activeSurveys, stateGeneration in
                         DispatchQueue.main.async { [weak self] in
                             guard let self,
                                   self.freshFeatureFlagsLock.withLock({ self.surveyRefreshGeneration == refreshGeneration }),
@@ -307,7 +321,7 @@
                             let translations = resolveSurveyTranslations(survey: survey, targetLanguage: language)
                             guard self.setActiveSurvey(
                                 survey: survey, language: translations.matchedKey, questionTranslations: translations.questions,
-                                requireEventActivation: true
+                                requireEventActivation: true, matchedGeneration: stateGeneration
                             ) else { return }
 
                             let callbacks = self.makeSurveyCallbacks()
@@ -400,7 +414,7 @@
         }
 
         /// Checks if a survey with a device type condition matches the current device type
-        private func doesSurveyDeviceTypesMatch(survey: PostHogSurvey) -> Bool {
+        private func doesSurveyDeviceTypesMatch(survey: PostHogSurvey, deviceType: String?) -> Bool {
             guard
                 let conditions = survey.conditions,
                 let deviceTypes = conditions.deviceTypes, deviceTypes.count > 0
@@ -409,9 +423,7 @@
                 return true
             }
 
-            guard
-                let deviceType = PostHogContext.deviceType
-            else {
+            guard let deviceType else {
                 // if we don't know the current device type, we assume it is not a match
                 return false
             }
@@ -823,15 +835,22 @@
         @discardableResult
         private func setActiveSurvey(
             survey: PostHogSurvey, language: String? = nil, questionTranslations: [PostHogSurveyQuestionTranslation?]? = nil,
-            requireEventActivation: Bool = false
+            requireEventActivation: Bool = false, matchedGeneration: String? = nil
         ) -> Bool {
             activeSurveyLock.withLock {
                 guard let storage else { return false }
                 return storage.withSurveyState { generation in
                     if activeSurvey == nil {
+                        guard matchedGeneration == nil || matchedGeneration == generation else { return false }
                         // Cancellation either clears activation before this check or observes the reserved attempt.
                         guard !requireEventActivation || !survey.hasEvents || isSurveyEventActivated(survey: survey) else { return false }
                         let saved = supportsSurveyResume ? progressStore?.load(survey) : nil
+                        // The pass read seen state earlier; the survey may have been marked seen since.
+                        if matchedGeneration != nil, saved == nil,
+                           getSurveySeen(survey: survey, in: SurveyMatchingState(seen: storage.getDictionary(forKey: .surveySeen) ?? [:]))
+                        {
+                            return false
+                        }
                         let progress = saved ?? SurveyProgress(
                             resetEpoch: generation, submissionId: UUID().uuidString,
                             questionOrder: SurveyProgress.questionOrder(for: survey)

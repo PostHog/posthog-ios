@@ -1801,7 +1801,9 @@
             server.return500 = true
             let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
             config.sessionReplay = true
-            config.surveys = false
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
             config.disableReachabilityForTesting = true
             config.disableQueueTimerForTesting = true
             PostHogReplayIntegration.clearInstalls()
@@ -1823,7 +1825,9 @@
             server.returnReplayWithVariant = true
             let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
             config.sessionReplay = true
-            config.surveys = false
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
             config.disableReachabilityForTesting = true
             config.disableQueueTimerForTesting = true
             PostHogReplayIntegration.clearInstalls()

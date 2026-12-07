@@ -35,6 +35,24 @@
         }
     }
 
+    /// Draws white with a magenta block at `secretX`, redrawing its own backing store in place on each change.
+    private final class SlidingSecretView: UIView {
+        var secretX: CGFloat = 10 {
+            didSet { setNeedsDisplay() }
+        }
+
+        var background = UIColor.white {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_: CGRect) {
+            background.setFill()
+            UIRectFill(bounds)
+            UIColor.magenta.setFill()
+            UIRectFill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+        }
+    }
+
     private final class TransformLayerView: UIView {
         override class var layerClass: AnyClass { CATransformLayer.self }
     }
@@ -2281,6 +2299,108 @@
                 #expect(red == area || green == area, "\(red) red and \(green) green of \(area) swatch pixels")
             }
             #expect(tick > 0, "main never scrolled during the captures")
+        }
+
+        /// A GPU capture during which `redraw` runs on main after turn 1 froze the mirror: while the encode is held on
+        /// its queue, or in turn 1 itself, before the next turn hands the frame off.
+        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () async throws -> Void) async throws -> Pixels {
+            let entered = DispatchSemaphore(value: 0)
+            let proceed = DispatchSemaphore(value: 0)
+            if held {
+                PostHogReplayIntegration.beforeEncodeForTesting = {
+                    entered.signal()
+                    proceed.wait()
+                    return true
+                }
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            async let result = capture(fixture)
+            if held {
+                while entered.wait(timeout: .now()) == .timedOut {
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                }
+                try await redraw()
+                // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
+                try await Task.sleep(nanoseconds: 50_000_000)
+                proceed.signal()
+            } else {
+                await Task.yield()
+                try await redraw()
+            }
+            return try await Pixels(result.image)
+        }
+
+        private func expectNoMagenta(_ pixels: Pixels, _ note: String, sourceLocation: SourceLocation = #_sourceLocation) {
+            let leaked = pixels.points(where: Self.isMagenta)
+            let box = leaked.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: CGSize(width: 1, height: 1))) }
+            let yellow = pixels.count { $0.red > 240 && $0.green > 240 && $0.blue < 30 }
+            #expect(leaked.isEmpty, "\(note): \(leaked.count) magenta pixels unmasked in \(box); \(yellow) yellow (redrawn) pixels", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layer drawn in draw(_:), partly covered for a postHogMask extent and redrawn in place before the encode, uploads no sensitive pixels past the cover",
+              arguments: [true, false], [1, 5])
+        func partlyCoveredLayerRedrawnBeforeEncodeLeaksNothing(redrawWhileEncodeHeld: Bool, redraws: Int) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            fixture.window.addSubview(paint)
+            // The left half of the drawn layer is the extent, so its copy is covered there and keeps its shared contents.
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+            #expect(before.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the layer was covered, not replaced")
+
+            // The secret moves right in place, its reporter with it, as a layout change would. The last redraw turns the
+            // background yellow, so the frame tells which contents it read.
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: redrawWhileEncodeHeld) {
+                for step in 0 ..< redraws {
+                    let last = step == redraws - 1
+                    paint.secretX = last || step.isMultiple(of: 2) ? 90 : 50
+                    paint.background = last ? .yellow : (step.isMultiple(of: 2) ? .cyan : .white)
+                    reporter.frame.origin.x = 100
+                    CATransaction.flush()
+                    if redrawWhileEncodeHeld { try await Task.sleep(nanoseconds: 20_000_000) }
+                }
+            }
+            expectNoMagenta(pixels, "draw held=\(redrawWhileEncodeHeld) redraws=\(redraws)")
+        }
+
+        @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",
+              arguments: [true, false])
+        func partlyCoveredLabelRedrawnBeforeEncodeLeaksNothing(redrawWhileEncodeHeld: Bool) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.config.maskAllTextInputs = false
+            let label = UILabel(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            label.text = "WW"
+            label.font = .boldSystemFont(ofSize: 30)
+            label.textColor = .magenta
+            label.backgroundColor = .white
+            label.textAlignment = .left
+            fixture.window.addSubview(label)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the label was covered, not replaced")
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: redrawWhileEncodeHeld) {
+                label.textAlignment = .right
+                label.backgroundColor = .yellow
+                reporter.frame.origin.x = 100
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "label held=\(redrawWhileEncodeHeld)")
         }
 
         @Test("A lens portal or its source mid-animation has its masks where the pixels are drawn", arguments: [true, false])

@@ -420,16 +420,8 @@
                 DI.main.appLifecyclePublisher = lifecycle
                 defer { DI.main.appLifecyclePublisher = previousLifecycle }
 
-                let config = PostHogConfig(projectToken: "phc_replayIdleSession")
-                config.disableReachabilityForTesting = true
-                PostHogReplayIntegration.clearInstalls()
-                let sdk = PostHogSDK.with(config)
-                let integration = PostHogReplayIntegration()
-                _ = integration.install(sdk)
-                defer {
-                    integration.uninstall(sdk)
-                    sdk.close()
-                }
+                let (sdk, integration, _) = try makeScreenshotReplaySut()
+                defer { sdk.close() }
 
                 lifecycle.simulateAppDidBecomeActive()
                 let original = try #require(sdk.sessionManager.getNextSessionId())

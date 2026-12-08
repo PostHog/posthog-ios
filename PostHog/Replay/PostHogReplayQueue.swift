@@ -27,9 +27,17 @@ class PostHogReplayQueue {
         }
     }
 
-    weak var bufferDelegate: PostHogReplayBufferDelegate? {
-        // A generation only means something to the delegate that issued it.
-        didSet { bufferLock.withLock { bufferedMaskingGeneration = nil } }
+    // Uninstall clears the delegate on another thread while flushes and adds read it, so it has its own lock;
+    // bufferLock can't guard it because the delegate is read while bufferLock is held.
+    private let delegateLock = NSLock()
+    private weak var _bufferDelegate: PostHogReplayBufferDelegate?
+    var bufferDelegate: PostHogReplayBufferDelegate? {
+        get { delegateLock.withLock { _bufferDelegate } }
+        set {
+            delegateLock.withLock { _bufferDelegate = newValue }
+            // A generation only means something to the delegate that issued it.
+            bufferLock.withLock { bufferedMaskingGeneration = nil }
+        }
     }
 
     #if TESTING

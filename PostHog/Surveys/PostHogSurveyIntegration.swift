@@ -220,19 +220,10 @@
                         self?.decodeAndSetSurveys(remoteConfig: config, callback: callback)
                     }
                 }
-            } else if let cachedConfig = remoteConfig.getRemoteConfig() {
-                // Decoding caches the surveys, so later calls don't request flags again.
-                if remoteConfig.getFeatureFlags() != nil {
-                    decodeAndSetSurveys(remoteConfig: cachedConfig, callback: callback)
-                } else {
-                    remoteConfig.reloadFeatureFlagsForSurvey { [weak self] _ in
-                        self?.decodeAndSetSurveys(remoteConfig: cachedConfig, callback: callback)
-                    }
-                }
             } else {
-                // Don't request /config here: with no network every trigger would request it again. The SDK requests
-                // it at setup and after a failed first load, and onRemoteConfigLoaded then loads the surveys.
-                callback([])
+                // Read only the cache: with no network, a request from here would repeat on every trigger. The SDK
+                // loads /config (retrying after a failed first load) and flags, and the subscribers here refresh.
+                decodeAndSetSurveys(remoteConfig: remoteConfig.getRemoteConfig(), callback: callback)
             }
         }
 

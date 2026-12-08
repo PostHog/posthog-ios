@@ -46,15 +46,15 @@
 
         /// Sends the buffered touch batch now and waits until it is captured.
         private func drainTouches(_ integration: PostHogReplayIntegration) async {
-            integration.sendPendingTouches()
+            integration.sendPendingEvents()
             await drainReplayQueue()
         }
 
         /// Runs `body` with the given touch batch delays, restoring the defaults after.
         private func withTouchBatchDelays(idle: TimeInterval, max: TimeInterval, _ body: () async throws -> Void) async rethrows {
-            let defaults = PostHogReplayIntegration.touchBatchDelays
-            PostHogReplayIntegration.touchBatchDelays = (idle: idle, max: max)
-            defer { PostHogReplayIntegration.touchBatchDelays = defaults }
+            let defaults = PostHogReplayIntegration.batchDelays
+            PostHogReplayIntegration.batchDelays = (idle: idle, max: max)
+            defer { PostHogReplayIntegration.batchDelays = defaults }
             try await body()
         }
 
@@ -345,7 +345,7 @@
                 integration.handleApplicationEvent(event: TouchEvent(), date: date, window: UIWindow())
                 change()
             }
-            integration.sendPendingTouches()
+            integration.sendPendingEvents()
             PostHogReplayIntegration.dispatchQueue.sync {}
         }
 
@@ -509,6 +509,59 @@
                 sut.stopSessionRecording()
                 await drainReplayQueue()
                 #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("A batch timer that runs before the stop's final send still sends the touches")
+        func batchTimerBeforeStopSendStillSends() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                withReplayQueueHeld {
+                    integration.sendPendingEvents()
+                    sut.stopSessionRecording()
+                }
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("Touches pending when the replay buffer is discarded are dropped")
+        func bufferDiscardDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.replayQueue?.clearBuffer()
+                integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 1, y: 1)), date: Date(), window: UIWindow())
+                await drainTouches(integration)
+                #expect(snapshots.touches.count == 2)
+                #expect(snapshots.touches.allSatisfy { $0["x"] as? Int == 1 })
+            }
+        }
+
+        @Test("Console and network records are sent in the same batch as touches")
+        func pluginRecordsAreBatched() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
+                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                await drainTouches(integration)
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.posts.first?.data.count == 4)
             }
         }
 

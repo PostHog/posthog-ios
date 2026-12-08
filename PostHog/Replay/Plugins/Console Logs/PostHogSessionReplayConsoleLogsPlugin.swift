@@ -72,25 +72,11 @@
             case .warn: "warn"
             }
 
-            var snapshotsData: [Any] = []
             let payloadData: [String: Any] = ["level": level, "payload": output.text]
             let pluginData: [String: Any] = ["plugin": "rrweb/console@1", "payload": payloadData]
+            let record: [String: Any] = ["type": 6, "data": pluginData, "timestamp": output.timestamp.toMillis()]
 
-            snapshotsData.append([
-                "type": 6,
-                "data": pluginData,
-                "timestamp": output.timestamp.toMillis(),
-            ])
-
-            postHog.capture(
-                "$snapshot",
-                properties: [
-                    "$snapshot_source": "mobile",
-                    "$snapshot_data": snapshotsData,
-                    "$session_id": sessionId,
-                ],
-                timestamp: output.timestamp
-            )
+            postHog.captureReplayEvents([record], sessionId: sessionId, date: output.timestamp)
         }
     }
 #endif

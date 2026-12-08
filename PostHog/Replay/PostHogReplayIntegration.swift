@@ -76,6 +76,8 @@
             lazy var gpuMirror = PostHogGPUMirrorCapture.shared
             /// Set while installed with GPU capture configured.
             private var memoryWarningObserver: NSObjectProtocol?
+            /// Set while installed with GPU capture configured.
+            private var willEnterForegroundObserver: NSObjectProtocol?
         #endif
 
         private let eventTriggersLock = NSLock()
@@ -254,7 +256,7 @@
                 sessionIdChangedToken = postHog.sessionManager.onSessionIdChanged.subscribe { [weak self] in
                     self?.handleSessionChanged()
                 }
-                observeMemoryWarnings(postHog)
+                observeGPUCaptureNotifications(postHog)
 
                 start()
             }
@@ -2848,18 +2850,28 @@
             }
 
             /// Any thread. GPU capture's cached renderers are freed on memory warnings, not when recording stops: a new
-            /// session would only build them again.
-            func observeMemoryWarnings(_ postHog: PostHogSDK) {
+            /// session would only build them again. Coming back to the foreground redraws the host layers whose
+            /// backing stores a capture shared, which Core Animation may have discarded while the app was suspended.
+            func observeGPUCaptureNotifications(_ postHog: PostHogSDK) {
                 guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
                 memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                                object: nil, queue: .main)
                 { [weak self] _ in
                     self?.gpuMirror?.purge()
                 }
+                willEnterForegroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                                                     object: nil, queue: .main)
+                { [weak self] _ in
+                    self?.gpuMirror?.redrawSharedBackingStores()
+                }
             }
 
-            /// Any thread. Stops observing memory warnings and frees GPU capture's cached renderers, on main.
+            /// Any thread. Stops observing memory warnings and foregrounding, and frees GPU capture's cached renderers, on main.
             func releaseGPUCapture() {
+                if let observer = willEnterForegroundObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    willEnterForegroundObserver = nil
+                }
                 guard let observer = memoryWarningObserver else { return }
                 NotificationCenter.default.removeObserver(observer)
                 memoryWarningObserver = nil
@@ -3296,7 +3308,7 @@
 
             func prewarmGPUCapture(_: PostHogSDK) {}
 
-            func observeMemoryWarnings(_: PostHogSDK) {}
+            func observeGPUCaptureNotifications(_: PostHogSDK) {}
 
             func releaseGPUCapture() {}
         }

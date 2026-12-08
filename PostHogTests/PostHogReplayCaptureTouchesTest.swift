@@ -565,6 +565,30 @@
             }
         }
 
+        @Test("A batch is sent as soon as it reaches the record limit")
+        func batchSentAtRecordLimit() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, _, snapshots) = try makeSut()
+                defer { sut.close() }
+                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
+                let limit = PostHogReplayIntegration.maxBatchRecords
+                sut.captureReplayEvents(Array(repeating: log, count: limit + 1), sessionId: session, date: Date())
+                await drainReplayQueue()
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.posts.first?.data.count == limit + 1)
+
+                for _ in 0 ..< limit - 1 {
+                    sut.captureReplayEvents([log], sessionId: session, date: Date())
+                }
+                await drainReplayQueue()
+                #expect(snapshots.posts.count == 1)
+                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                await drainReplayQueue()
+                #expect(snapshots.posts.count == 2)
+            }
+        }
+
         @Test("Touches pending at a stop are dropped if the session changes before they are sent")
         func stopThenSessionChangeDropsPendingBatch() async throws {
             try await withTouchBatchDelays(idle: 60, max: 60) {

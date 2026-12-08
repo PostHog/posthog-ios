@@ -977,6 +977,9 @@
         #else
             static let batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
         #endif
+        /// A batch is sent once it holds this many records, so a burst of logs or requests can't grow one event past
+        /// the upload size limit, where the queue drops it along with the touches in it.
+        static let maxBatchRecords = 100
 
         /// Holds records and sends them as one `$snapshot`, instead of one event per touch, log line or request.
         /// The queue writes each event to its own file, and touch-heavy use (Apple Pencil) or chatty logging would
@@ -994,6 +997,10 @@
                 pendingEventsDeadline = .now() + Self.batchDelays.max
             }
             pendingEvents.append(contentsOf: records)
+            if pendingEvents.count >= Self.maxBatchRecords {
+                sendBufferedEvents(postHog: postHog)
+                return
+            }
 
             pendingEventsSend?.cancel()
             let send = DispatchWorkItem { [weak self, weak postHog] in

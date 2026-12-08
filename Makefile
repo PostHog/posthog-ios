@@ -232,6 +232,14 @@ testLibwebpSymbolPrefixCheck:
 test: testUploadSymbols testIOSResultParser testLibwebpSymbolPrefixCheck
 	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
 
+# PostHogAI needs Swift 6.4 (Xcode 27). With an older toolchain it builds empty and no test runs,
+# so fail unless the suite actually ran.
+.PHONY: testAI
+testAI:
+	mkdir -p .build
+	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING --filter PostHogAITests 2>&1 | tee .build/ai-tests.log
+	@grep -Eq 'Test run with [1-9][0-9]* tests? .*passed' .build/ai-tests.log || { echo "No PostHogAI tests ran: they need Xcode 27 (Swift 6.4)."; exit 1; }
+
 testNoTraits:
 	set -o pipefail && swift test --no-parallel --disable-default-traits -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
 

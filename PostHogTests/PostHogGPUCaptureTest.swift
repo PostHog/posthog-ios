@@ -3316,6 +3316,22 @@
             #expect(!mirror.hasAttachedFrameForTesting)
         }
 
+        @Test("A frame whose layers a later frame replaced fails to encode instead of drawing the later frame's pixels")
+        func encodeAfterLaterFrameReplacedLayersFails() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .red)
+            await prewarm(mirror, for: window)
+
+            let first = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(first)
+            window.backgroundColor = .blue
+            let second = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(second)
+            #expect(!first.encode())
+            first.release()
+            second.release()
+        }
+
         @Test("A shape layer's dash phase and miter limit are mirrored")
         func shapeDashPhaseAndMiterLimitAreMirrored() async throws {
             let mirror = try makeMirror()

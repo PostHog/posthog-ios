@@ -110,7 +110,7 @@
             /// weren't made or nothing could be encoded.
             func encode() -> Bool {
                 stageLock.withLock {
-                    guard stage == .materialized, target.render() else { return false }
+                    guard stage == .materialized, let root, target.wrapper.sublayers?.first === root, target.render() else { return false }
                     stage = .encoded
                     return true
                 }

@@ -1,5 +1,11 @@
 ## Next
 
+## 4.4.1
+
+### Patch Changes
+
+- bd5ebaf: Fix static text and images going blank after the device is locked and unlocked when session replay uses GPU capture: host layers whose drawing a capture shared are redrawn when the app returns to the foreground.
+
 ## 4.4.0
 
 ### Minor Changes

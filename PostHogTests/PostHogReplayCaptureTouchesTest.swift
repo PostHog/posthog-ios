@@ -546,6 +546,17 @@
             }
         }
 
+        @Test("A replay queue from a later setup never shares an earlier queue's epoch")
+        func replayQueueEpochsAreUniqueAcrossSetups() throws {
+            let (first, _, _) = try makeSut()
+            let firstEpoch = first.replayQueue?.bufferEpoch
+            first.close()
+            let (second, _, _) = try makeSut()
+            defer { second.close() }
+            #expect(firstEpoch != nil)
+            #expect(second.replayQueue?.bufferEpoch != firstEpoch)
+        }
+
         @Test("Console and network records are sent in the same batch as touches")
         func pluginRecordsAreBatched() async throws {
             try await withTouchBatchDelays(idle: 60, max: 60) {

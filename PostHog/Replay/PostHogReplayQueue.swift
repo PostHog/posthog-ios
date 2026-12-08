@@ -15,7 +15,17 @@ class PostHogReplayQueue {
 
     private let bufferLock = NSLock()
     private var bufferedMaskingGeneration: Int?
-    private var clearCount = 0
+    private var epoch = PostHogReplayQueue.nextEpoch()
+
+    // Shared by every queue, so a replacement queue (after close() and setup()) never repeats an earlier epoch.
+    private static let epochLock = NSLock()
+    private static var lastEpoch = 0
+    private static func nextEpoch() -> Int {
+        epochLock.withLock {
+            lastEpoch += 1
+            return lastEpoch
+        }
+    }
 
     weak var bufferDelegate: PostHogReplayBufferDelegate? {
         // A generation only means something to the delegate that issued it.
@@ -32,9 +42,10 @@ class PostHogReplayQueue {
         bufferQueue.bufferDuration
     }
 
-    /// Changes each time the buffer is cleared, so events held elsewhere can tell their recording window was discarded.
+    /// Changes each time the buffer is cleared and differs between queues, so events held elsewhere can tell their
+    /// recording window was discarded or belongs to another setup.
     var bufferEpoch: Int {
-        bufferLock.withLock { clearCount }
+        bufferLock.withLock { epoch }
     }
 
     /// Number of events currently in the buffer.
@@ -171,7 +182,7 @@ class PostHogReplayQueue {
     func clearBuffer() {
         let removed: [String] = bufferLock.withLock {
             bufferedMaskingGeneration = nil
-            clearCount += 1
+            epoch = Self.nextEpoch()
             return bufferQueue.removeAll()
         }
         performBufferOperation { [bufferQueue] in
@@ -195,7 +206,7 @@ class PostHogReplayQueue {
         bufferLock.withLock {
             bufferQueue.clear()
             bufferedMaskingGeneration = nil
-            clearCount += 1
+            epoch = Self.nextEpoch()
         }
     }
 }

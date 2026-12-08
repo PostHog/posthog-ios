@@ -1594,6 +1594,35 @@
                     #expect(delegate.renderedSurveyIds == ["flagged_survey"])
                     _ = (sut, flagsToken)
                 }
+
+                // https://github.com/PostHog/posthog-ios/issues/1177
+                @Test("a failed load with nothing cached does not request config and flags again in a loop")
+                func failedLoadWithNothingCachedDoesNotLoop() async throws {
+                    server.return500 = true
+                    let flagsLock = NSLock()
+                    var flagsRequestCount = 0
+                    server.flagsResponseHandler = { _ in
+                        flagsLock.withLock { flagsRequestCount += 1 }
+                        return HTTPStubsResponse(jsonObject: [:], statusCode: 500, headers: nil)
+                    }
+                    let failedLoad = AsyncLatch()
+                    let flagsToken = try #require(postHog.remoteConfig?.onFeatureFlagsLoaded.subscribe { flags in
+                        if flags == nil { failedLoad.signal() }
+                    })
+                    let sut = getSut(surveys: [])
+                    sut.hasActiveSurveyWindow = { true }
+
+                    sut.showNextSurvey()
+                    await failedLoad.wait()
+                    try #require(failedLoad.isSignaled)
+                    // The loop sent hundreds of requests a second. Without it, only the explicit call above
+                    // and at most one throttled run loop opportunity load the surveys in this window.
+                    await waitUntil(timeout: 1) { flagsLock.withLock { flagsRequestCount } > 2 }
+
+                    #expect(server.configRequestCount <= 2)
+                    #expect(flagsLock.withLock { flagsRequestCount } <= 2)
+                    _ = (sut, flagsToken)
+                }
             #endif
 
             @Test("returns surveys that match device type")

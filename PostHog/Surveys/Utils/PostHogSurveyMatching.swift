@@ -127,12 +127,12 @@
                 }
             }
             featureFlagsLoadedToken = postHog?.remoteConfig?.onFeatureFlagsLoaded.subscribe { [weak self] flags in
-                guard let self else { return }
-                if flags != nil {
-                    self.freshFeatureFlagsLock.withLock {
-                        if self.surveyAwaitingFeatureFlagsGeneration == nil {
-                            self.surveyFeatureFlagsUnavailable = false
-                        }
+                // Skip failed loads: with nothing cached, showNextSurvey() requests /config and /flags
+                // again, and that failure notifies here again, so the requests repeat without a pause.
+                guard let self, flags != nil else { return }
+                self.freshFeatureFlagsLock.withLock {
+                    if self.surveyAwaitingFeatureFlagsGeneration == nil {
+                        self.surveyFeatureFlagsUnavailable = false
                     }
                 }
                 self.showNextSurvey()

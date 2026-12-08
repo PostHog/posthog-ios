@@ -1,4 +1,4 @@
-.PHONY: testSurveyUI build buildSdk buildExamples format swiftLint swiftFormat swiftLintCheck swiftFormatCheck installSwiftLint installSwiftFormat test testUploadSymbols recordEventShapeSnapshots testDowngradeCompatibility checkTestRegistration testOniOSSimulator testOnMacSimulator maskSnapshots recordMaskSnapshots gpuMaskSnapshots recordGPUMaskSnapshots gpuMaskBenchmarks checkMaskSnapshotRuntime lint bootstrap api apiCheck apiUpdate buildIOS buildSdkSpm buildSdkSpmNoTraits buildTestsSpmTraitsIOS testNoTraits
+.PHONY: testSurveyUI build buildSdk buildExamples format swiftLint swiftFormat swiftLintCheck swiftFormatCheck installSwiftLint installSwiftFormat test testUploadSymbols recordEventShapeSnapshots testDowngradeCompatibility checkTestRegistration checkLibwebpSymbolPrefix testOniOSSimulator testOnMacSimulator maskSnapshots recordMaskSnapshots gpuMaskSnapshots recordGPUMaskSnapshots gpuMaskBenchmarks checkMaskSnapshotRuntime lint bootstrap api apiCheck apiUpdate buildIOS buildSdkSpm buildSdkSpmNoTraits buildTestsSpmTraitsIOS testNoTraits
 
 build: buildSdk buildExamples
 
@@ -239,6 +239,10 @@ testDowngradeCompatibility:
 
 checkTestRegistration:
 	scripts/check-test-registration.sh
+
+# Compiles vendored libwebp for x86_64 and arm64 and fails on any exported symbol without the PH prefix.
+checkLibwebpSymbolPrefix:
+	scripts/check-libwebp-symbol-prefix.sh
 
 
 lint: swiftFormatCheck swiftLintCheck

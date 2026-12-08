@@ -109,6 +109,8 @@
             freshFeatureFlagsLock.withLock {
                 surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable
             } && postHog?.remoteConfig?.isLoadingFeatureFlags != true
+                // Checking a flag before any have loaded would capture `$feature_flag_called` with no value.
+                && postHog?.remoteConfig?.getFeatureFlags() != nil
         }
 
         func subscribeToRemoteConfigUpdates() {

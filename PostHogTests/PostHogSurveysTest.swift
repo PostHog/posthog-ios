@@ -1289,7 +1289,9 @@
                 try PostHogStorage(postHog.config).setDictionary(
                     forKey: .remoteConfig, contents: ["surveys": parseSurveys("\(activeSurvey),\(flaggedSurvey)")]
                 )
+                postHog.config.sendFeatureFlagEvent = true
                 let sut = getSut(surveys: [])
+                server.reset(batchCount: 1)
 
                 let matchedSurveys: [PostHogSurvey] = await withCheckedContinuation { continuation in
                     sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
@@ -1298,6 +1300,11 @@
                 #expect(matchedSurveys.map(\.id) == ["active_id"])
                 #expect(server.configRequestCount == 0)
                 #expect(server.flagsRequests.isEmpty)
+                postHog.capture("survey-check-complete")
+                postHog.flush()
+                let events = try await getServerEvents(server)
+                #expect(events.contains { $0.event == "survey-check-complete" })
+                #expect(!events.contains { $0.event == "$feature_flag_called" })
             }
 
             @Test("refreshes cached surveys when remote config loads")

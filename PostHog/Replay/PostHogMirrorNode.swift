@@ -689,7 +689,7 @@
     }
 
     private extension CGRect {
-        /// The bounding box of the corners `transform` maps, nil when one lands behind the eye.
+        /// The bounding box of the corners `transform` maps, nil when one lands behind the eye or off any finite position.
         func boundingBox(projectedBy transform: CATransform3D) -> CGRect? {
             if CATransform3DIsIdentity(transform) { return self }
             var minX = CGFloat.infinity, minY = CGFloat.infinity, maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
@@ -697,9 +697,10 @@
                            CGPoint(x: self.minX, y: self.maxY), CGPoint(x: self.maxX, y: self.maxY)]
             {
                 let depth = corner.x * transform.m14 + corner.y * transform.m24 + transform.m44
-                guard depth > 0 else { return nil }
+                guard depth > 0, depth.isFinite else { return nil }
                 let projectedX = (corner.x * transform.m11 + corner.y * transform.m21 + transform.m41) / depth
                 let projectedY = (corner.x * transform.m12 + corner.y * transform.m22 + transform.m42) / depth
+                guard projectedX.isFinite, projectedY.isFinite else { return nil }
                 minX = Swift.min(minX, projectedX)
                 maxX = Swift.max(maxX, projectedX)
                 minY = Swift.min(minY, projectedY)

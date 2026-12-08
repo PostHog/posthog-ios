@@ -143,5 +143,25 @@
             #expect(compared > 1000)
             #expect(worst.distance < 0.01, "\(worst.detail)")
         }
+
+        @Test("A transform whose projection isn't finite falls back to Core Animation's conversion", arguments: [
+            (transform: { var value = CATransform3DIdentity; value.m44 = .infinity; return value }(), rect: CGRect(x: 10, y: 20, width: 30, height: 40)),
+            (transform: CATransform3DMakeScale(1e200, 1e200, 1), rect: CGRect(x: 1e200, y: 1e200, width: 1e200, height: 1e200)),
+        ])
+        func nonFiniteProjectionFallsBackToCoreAnimation(transform: CATransform3D, rect: CGRect) {
+            let rootLayer = CALayer(), childLayer = CALayer(), rootNode = MirrorNode(kind: .plain), childNode = MirrorNode(kind: .plain)
+            for (layer, node) in [(rootLayer, rootNode), (childLayer, childNode)] {
+                node.bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+                layer.bounds = node.bounds
+            }
+            childNode.transform = transform
+            childLayer.transform = transform
+            rootLayer.addSublayer(childLayer)
+            rootNode.addSublayer(childNode)
+
+            let expected = childLayer.convert(rect, to: rootLayer), converted = childNode.convert(rect, to: rootNode)
+            #expect("\(converted)" == "\(expected)")
+            #expect(converted.isNull || converted.isInfinite || converted.size != .zero, "\(expected) vs \(converted)")
+        }
     }
 #endif

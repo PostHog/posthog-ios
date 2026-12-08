@@ -19,3 +19,8 @@ This file records the upstream sources and commit hashes used to pull vendored d
 - `libwebp` was slimmed down after vendoring to remove unused components (for example, animated image support paths) and keep the SDK footprint smaller.
 - `libwebp` globals are renamed to `PH…` in `vendor/libwebp/phlibwebp_prefix.h`. After re-vendoring, run `make checkLibwebpSymbolPrefix` and add a define for every symbol it reports. It compiles for x86_64 and arm64, so it also catches SSE- and NEON-only symbols that one architecture hides. CI runs it in the Build workflow.
 - Both vendored dependencies include local PostHog-prefixed/private integration changes after import, including assertion contracts that are made explicit for Clang static analyzer runs.
+- `libwebp` exports are renamed to `PH…` in `vendor/libwebp/phlibwebp_prefix.h`, so the copy does not clash with another static libwebp in the same app. The SSE2/SSE4.1 files only define symbols on x86_64, so an arm64 build alone misses them (issue #1182: `VP8YuvToRgb32_SSE41` and `VP8YuvToBgr32_SSE41` were not prefixed). When re-vendoring, run this from the repo root and check that it lists only the `phlibwebp_*_translation_unit_anchor` symbols:
+
+  ```sh
+  out=$(mktemp -d) && for f in vendor/libwebp/*.c; do xcrun clang -c -arch x86_64 -mmacosx-version-min=12.0 -O1 -Ivendor/libwebp "$f" -o "$out/$(basename "$f" .c).o"; done && nm -g -U -j "$out"/*.o | grep -v -e '^_PH' -e ':$' -e '^$' | sort -u
+  ```

@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.1
+
+### Patch Changes
+
+- 46a6e5f: Surveys no longer request feature flags themselves when remote config is cached and flags aren't, matching Android and React Native. With `preloadFeatureFlags` off, a survey integration installed after remote config loaded, for example after `optIn()`, shows flag-gated surveys only once the app loads flags, for example with `reloadFeatureFlags()`.
+
 ## 4.5.0
 
 ### Minor Changes

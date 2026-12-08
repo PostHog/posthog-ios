@@ -4052,6 +4052,21 @@
             #expect(walked.replay == walked.live)
         }
 
+        @Test("a zero-size clipping view that stops clipping after the mirror's walk is read again, so its private child is masked")
+        func zeroSizeClippingViewStopsClipping() throws {
+            let tree = makeTree()
+            tree.parent.layer.sublayerTransform = CATransform3DMakeScale(1, 1, 1.5)
+            let clipping = UIView(frame: .zero)
+            clipping.clipsToBounds = true
+            let hidden = Self.noCapture(CGRect(x: 0, y: 0, width: 50, height: 20))
+            clipping.addSubview(hidden)
+            tree.parent.addSubview(clipping)
+            let walked = try walk(tree.window, afterBuild: { clipping.clipsToBounds = false })
+            #expect(walked.live.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay == walked.live)
+        }
+
         @Test("a subview added after the mirror's walk is found by the live walk of its superview")
         func subviewAddedAfterTheWalk() throws {
             let tree = makeTree()

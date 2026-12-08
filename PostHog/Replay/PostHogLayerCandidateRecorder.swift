@@ -109,8 +109,8 @@
                 if !culled {
                     if recordsCandidates { table[ObjectIdentifier(layer)] = candidates }
                     // The mask walk also leaves out a clipping view of zero size, which the mirror keeps when it can't
-                    // place it.
-                    views[Int(record)].walk = layer.masksToBounds && !views[Int(record)].view.isVisibleForMasking() ? .skipped : .replayed
+                    // place it. It reads that view's visibility again, as clipping can change after this.
+                    views[Int(record)].walk = layer.masksToBounds && !views[Int(record)].view.isVisibleForMasking() ? .live : .replayed
                 }
                 owner = outerRecord
                 if recordsCandidates { candidates = outer }

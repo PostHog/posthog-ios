@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-src="vendor/libwebp"
+src="${1:-vendor/libwebp}"
 archs=(x86_64 arm64)
 
 [[ -d "$src" ]] || { echo "error: $src/ not found" >&2; exit 1; }
@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 for arch in "${archs[@]}"; do
     mkdir -p "$work/$arch"
-    # Same define as the PostHog target in Package.swift. The inner sh expands its own arguments.
+    # Same define as the phlibwebp target in Package.swift. The inner sh expands its own arguments.
     # shellcheck disable=SC2016
     find "$src" -name '*.c' -print0 | xargs -0 -P "$(sysctl -n hw.ncpu)" -I {} sh -c \
         'xcrun clang -c -arch "$1" -mmacosx-version-min=12.0 -O1 -DPLCR_PRIVATE -I"$2" "$3" -o "$4/$(basename "$3" .c).o"' \
@@ -28,7 +28,8 @@ for arch in "${archs[@]}"; do
         exit 1
     fi
 
-    offenders="$(nm -g -U -j "${objects[@]}" | grep -v -e '^_PH' -e '^_phlibwebp_' -e ':$' -e '^$' | sort -u || true)"
+    symbols="$(nm -g -U -j "${objects[@]}")"
+    offenders="$(grep -v -e '^_PH' -e '^_phlibwebp_' -e ':$' -e '^$' <<<"$symbols" | sort -u || true)"
     if [[ -n "$offenders" ]]; then
         echo "error: unprefixed libwebp symbols on $arch:" >&2
         while IFS= read -r symbol; do echo "  $symbol"; done <<<"$offenders" >&2

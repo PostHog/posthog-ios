@@ -225,7 +225,11 @@ testUploadSymbols:
 testIOSResultParser:
 	bash scripts/check-ios-test-result.test.sh
 
-test: testUploadSymbols testIOSResultParser
+.PHONY: testLibwebpSymbolPrefixCheck
+testLibwebpSymbolPrefixCheck:
+	bash scripts/check-libwebp-symbol-prefix.test.sh
+
+test: testUploadSymbols testIOSResultParser testLibwebpSymbolPrefixCheck
 	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
 
 testNoTraits:

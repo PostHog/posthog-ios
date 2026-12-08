@@ -9,6 +9,7 @@
         private let lock = NSLock()
         private var values: [[String: Any]] = []
         private var recordedPosts: [(sessionId: String?, data: [[String: Any]])] = []
+        private var recordedTimestamps: [Date] = []
 
         func record(_ event: PostHogEvent) {
             guard event.event == "$snapshot",
@@ -17,12 +18,18 @@
             lock.withLock {
                 values.append(contentsOf: data)
                 recordedPosts.append((event.properties["$session_id"] as? String, data))
+                recordedTimestamps.append(event.timestamp)
             }
         }
 
         /// Each `$snapshot` event with the session it was sent under, in the order they were sent.
         var posts: [(sessionId: String?, data: [[String: Any]])] {
             lock.withLock { recordedPosts }
+        }
+
+        /// Each `$snapshot` event's timestamp, in the same order as `posts`.
+        var timestamps: [Date] {
+            lock.withLock { recordedTimestamps }
         }
 
         var touches: [[String: Any]] {

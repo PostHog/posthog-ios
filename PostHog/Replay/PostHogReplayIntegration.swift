@@ -66,6 +66,12 @@
         private var installedPlugins: [PostHogSessionReplayPlugin] = []
         // Touches that began inside an explicit mask. Main thread only.
         private var suppressedTouches = Set<ObjectIdentifier>()
+        // Touch records waiting to be sent as one `$snapshot`, see `bufferTouches`. Confined to dispatchQueue.
+        private var pendingTouches: [Any] = []
+        private var pendingTouchesSessionId: String?
+        private var pendingTouchesDate: Date?
+        private var pendingTouchesDeadline: DispatchTime = .now()
+        private var pendingTouchesSend: DispatchWorkItem?
 
         private let screenshotRenderLock = NSLock()
         private var isScreenshotRenderInFlight = false
@@ -425,6 +431,7 @@
             let applicationLifecyclePublisher = DI.main.appLifecyclePublisher
             applicationBackgroundedToken = applicationLifecyclePublisher.onDidEnterBackground.subscribe { [weak self] in
                 self?.pauseAllPlugins()
+                self?.sendPendingTouches()
             }
 
             // Start listening to application foreground events and resume all plugins
@@ -471,7 +478,10 @@
                 isEnabled = false
                 return wasEnabled
             }
-            if wasEnabled { tearDownRecording() }
+            if wasEnabled {
+                tearDownRecording()
+                sendTouchesPendingAtStop()
+            }
             // Also stops plugins installed while the recorder was off, which `tearDownRecording()` never sees.
             stopInstalledPlugins()
             notifyRecordingStatusChanged()
@@ -912,7 +922,7 @@
                 return
             }
 
-            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak postHog = postHog] in
+            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak self, weak postHog = postHog] in
                 // captured weakly since integration may have uninstalled by now
                 guard let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
 
@@ -935,16 +945,87 @@
                     snapshotsData.append(data)
                 }
                 if !snapshotsData.isEmpty {
-                    postHog.capture(
-                        "$snapshot",
-                        properties: [
-                            "$snapshot_source": "mobile",
-                            "$snapshot_data": snapshotsData,
-                            "$session_id": sessionId,
-                        ],
-                        timestamp: date
-                    )
+                    self?.bufferTouches(snapshotsData, sessionId: sessionId, date: date, postHog: postHog)
                 }
+            }
+        }
+
+        /// How long a batch waits for another touch before it is sent (`idle`), and how long it can wait after
+        /// its first touch (`max`), so continuous touching still sends regularly.
+        #if TESTING
+            static var touchBatchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #else
+            static let touchBatchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #endif
+
+        /// Holds touch records and sends them as one `$snapshot`, instead of one event per touch. The queue
+        /// writes each event to its own file, and touch-heavy use (Apple Pencil) would write thousands of them.
+        /// Each record keeps its own timestamp. A batch never mixes sessions. Dispatch queue only.
+        /// Touches still pending when their session changes or remote config disallows it are dropped.
+        private func bufferTouches(_ records: [Any], sessionId: String, date: Date, postHog: PostHogSDK) {
+            if pendingTouchesSessionId != sessionId {
+                sendBufferedTouches(postHog: postHog, stoppedSessionId: nil)
+            }
+            if pendingTouches.isEmpty {
+                pendingTouchesSessionId = sessionId
+                pendingTouchesDate = date
+                pendingTouchesDeadline = .now() + Self.touchBatchDelays.max
+            }
+            pendingTouches.append(contentsOf: records)
+
+            pendingTouchesSend?.cancel()
+            let send = DispatchWorkItem { [weak self, weak postHog] in
+                self?.sendBufferedTouches(postHog: postHog, stoppedSessionId: nil)
+            }
+            pendingTouchesSend = send
+            Self.dispatchQueue.asyncAfter(deadline: min(.now() + Self.touchBatchDelays.idle, pendingTouchesDeadline), execute: send)
+        }
+
+        /// `stoppedSessionId` is the session an explicit stop ended, whose touches are still sent. Dispatch queue only.
+        private func sendBufferedTouches(postHog: PostHogSDK?, stoppedSessionId: String?) {
+            pendingTouchesSend?.cancel()
+            pendingTouchesSend = nil
+            let records = pendingTouches
+            let sessionId = pendingTouchesSessionId
+            let date = pendingTouchesDate
+            pendingTouches = []
+            pendingTouchesSessionId = nil
+            pendingTouchesDate = nil
+
+            // The replay queue decides from its state on arrival, so a batch sent after its session stopped
+            // recording, changed or was disallowed by remote config would land in the wrong buffer or leak.
+            guard let postHog, let sessionId, let date, !records.isEmpty else { return }
+            let finalizesStop = sessionId == stoppedSessionId
+                && postHog.sessionManager.getSessionId(readOnly: true) == sessionId
+                && postHog.remoteConfig?.isSessionReplayFlagActive() == true
+            guard finalizesStop || postHog.isRecordingReplay(in: sessionId) else { return }
+            postHog.capture(
+                "$snapshot",
+                properties: [
+                    "$snapshot_source": "mobile",
+                    "$snapshot_data": records,
+                    "$session_id": sessionId,
+                ],
+                timestamp: date
+            )
+        }
+
+        /// Sends buffered touches without waiting for the batch delay. Any thread.
+        func sendPendingTouches() {
+            Self.dispatchQueue.async { [weak self] in
+                self?.sendBufferedTouches(postHog: self?.postHog, stoppedSessionId: nil)
+            }
+        }
+
+        /// An explicit stop finalizes the touches recorded before it, unless the first remote config is still pending
+        /// and may disallow them. The session is pinned now, so a later session change still drops the batch.
+        /// `stop()` may hold the SDK's setup lock: reading the session only takes the session manager's own lock.
+        /// `postHog` is captured because uninstall clears it right after.
+        private func sendTouchesPendingAtStop() {
+            guard !bufferingLock.withLock({ awaitingFirstRemoteConfig }),
+                  let postHog, let sessionId = postHog.sessionManager.getSessionId(readOnly: true) else { return }
+            Self.dispatchQueue.async { [weak self] in
+                self?.sendBufferedTouches(postHog: postHog, stoppedSessionId: sessionId)
             }
         }
 

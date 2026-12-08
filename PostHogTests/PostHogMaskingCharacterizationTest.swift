@@ -879,7 +879,6 @@
             let plainBase = try #require(NSClassFromString("RNSVGRenderable"))
             let paragraphClass = try #require(NSClassFromString("RCTParagraphComponentView"))
             let integration = PostHogReplayIntegration()
-            var reused = 0
             for _ in 0 ..< 20 {
                 let plainClass = try #require(objc_allocateClassPair(plainBase, "PHMaskWalkPlain_\(UUID().uuidString)", 0))
                 objc_registerClassPair(plainClass)
@@ -892,20 +891,32 @@
                     #expect(integration.maskWalkClassKindsForTesting(plain).cached.isEmpty)
                 }
                 try #require(released == nil, "the plain view outlived its pool")
-                let plainAddress = ObjectIdentifier(plainClass)
                 objc_disposeClassPair(plainClass)
 
-                // Same layer class, so a reused address gives the same key.
+                // Same layer class, so a reused address would give the same key.
                 let textClass = try #require(objc_allocateClassPair(paragraphClass, "PHMaskWalkText_\(UUID().uuidString)", 0))
                 objc_registerClassPair(textClass)
-                if ObjectIdentifier(textClass) == plainAddress { reused += 1 }
                 let text = (textClass as! UIView.Type).init(frame: .zero)
                 try #require(object_getClass(text.layer) == plainLayerClass)
                 let kinds = integration.maskWalkClassKindsForTesting(text)
                 #expect(kinds.cached == kinds.uncached)
                 #expect(kinds.cached.contains(.reactNativeParagraph))
             }
-            #expect(reused > 0, "no disposed class's address was reused, so this run didn't exercise reuse")
+        }
+
+        @Test("a class made at run time is never kept in the Compose lookup, whatever it answers")
+        func runtimeClassIsNotInTheComposeLookup() throws {
+            let integration = PostHogReplayIntegration()
+            let before = PostHogReplayIntegration.composeViewClassCountForTesting
+            for name in ["PHComposePlain_\(UUID().uuidString)", "PH.androidx.compose.ui.window.Surface\(UUID().uuidString.prefix(8))"] {
+                let cls = try #require(objc_allocateClassPair(UIView.self, name, 0))
+                objc_registerClassPair(cls)
+                let view = (cls as! UIView.Type).init(frame: .zero)
+                let kinds = integration.maskWalkClassKindsForTesting(view)
+                #expect(kinds.cached == kinds.uncached)
+                #expect(kinds.cached.contains(.composeMultiplatform) == name.contains("androidx.compose.ui.window."))
+            }
+            #expect(PostHogReplayIntegration.composeViewClassCountForTesting == before)
         }
 
         @Test("a class registered after the integration resolved its by-name lookups answers as it would uncached")

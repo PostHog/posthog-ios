@@ -3019,7 +3019,8 @@
             let key = ObjectIdentifier(viewClass)
             if let cached = composeViewClasses[key] { return cached }
             let isCompose = NSStringFromClass(viewClass).contains("androidx.compose.ui.window.")
-            composeViewClasses[key] = isCompose
+            // A class made at run time can be disposed and its address reused by another class.
+            if class_getImageName(viewClass) != nil { composeViewClasses[key] = isCompose }
             return isCompose
         }
 
@@ -4085,6 +4086,11 @@
         }
     #endif
 
+    #if TESTING
+        extension PostHogReplayIntegration {
+            static var composeViewClassCountForTesting: Int { composeViewClasses.count }
+        }
+    #endif
 #elseif os(iOS)
     // SPM builds with the `SessionReplay` trait disabled don't compile the replay engine, libwebp or
     // the replay API. This type only namespaces the mask-region helpers in PostHogMaskSettleAnalysis.swift,

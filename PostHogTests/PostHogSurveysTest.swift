@@ -1263,6 +1263,47 @@
                 #expect(matchedSurveys.map(\.id) == ["active_id"])
             }
 
+            // https://github.com/PostHog/posthog-ios/issues/1177
+            @Test("does not request config or flags when nothing is cached")
+            func doesNotRequestConfigOrFlagsWhenNothingIsCached() async {
+                let sut = getSut(surveys: [activeSurvey])
+
+                for _ in 0 ..< 3 {
+                    let matchedSurveys: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                        sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                    }
+                    #expect(matchedSurveys.isEmpty)
+                }
+
+                #expect(server.configRequestCount == 0)
+                #expect(server.flagsRequests.isEmpty)
+            }
+
+            @Test("loads flags once when remote config is cached without flags")
+            func loadsFlagsOnceWhenRemoteConfigIsCachedWithoutFlags() async throws {
+                let flaggedSurvey = activeSurvey.replacingOccurrences(
+                    of: "\"start_date\"", with: "\"linked_flag_key\": \"linked-flag-enabled\", \"start_date\""
+                )
+                server.remoteConfigSurveys = "[\(flaggedSurvey)]"
+                let loaded = AsyncLatch()
+                let token = try #require(postHog.remoteConfig?.onRemoteConfigLoaded.subscribe { _ in loaded.signal() })
+                postHog.remoteConfig?.reloadRemoteConfig()
+                await loaded.wait()
+                try #require(postHog.remoteConfig?.getFeatureFlags() == nil)
+                // Installed after /config loaded, so only getActiveMatchingSurveys can load the flags.
+                let sut = getSut(surveys: [flaggedSurvey])
+
+                for _ in 0 ..< 2 {
+                    let matchedSurveys: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                        sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                    }
+                    #expect(matchedSurveys.map(\.id) == ["active_id"])
+                }
+
+                #expect(server.flagsRequests.count == 1)
+                _ = token
+            }
+
             @Test("refreshes cached surveys when remote config loads")
             func refreshesCachedSurveysWhenRemoteConfigLoads() async throws {
                 let refreshedSurvey =

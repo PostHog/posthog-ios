@@ -144,8 +144,14 @@
             #expect(worst.distance < 0.01, "\(worst.detail)")
         }
 
+        private static let infiniteDepth: CATransform3D = {
+            var transform = CATransform3DIdentity
+            transform.m44 = .infinity
+            return transform
+        }()
+
         @Test("A transform whose projection isn't finite falls back to Core Animation's conversion", arguments: [
-            (transform: { var value = CATransform3DIdentity; value.m44 = .infinity; return value }(), rect: CGRect(x: 10, y: 20, width: 30, height: 40)),
+            (transform: infiniteDepth, rect: CGRect(x: 10, y: 20, width: 30, height: 40)),
             (transform: CATransform3DMakeScale(1e200, 1e200, 1), rect: CGRect(x: 1e200, y: 1e200, width: 1e200, height: 1e200)),
         ])
         func nonFiniteProjectionFallsBackToCoreAnimation(transform: CATransform3D, rect: CGRect) {

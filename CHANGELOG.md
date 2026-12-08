@@ -1,5 +1,15 @@
 ## Next
 
+## 4.4.0
+
+### Minor Changes
+
+- 338ac4a: Session replay now reports `$feature_flag_called` for the feature flags in v2 trigger groups, as it already does for the v1 linked flag. On iOS, this applies even when the app does not enable session replay, when the project's replay settings use a feature flag in a trigger group or as the linked flag. This reverses the 4.1.0 behaviour, where trigger groups sent no event. Each flag sends one event per value, whatever the number of groups that use it, and `sendFeatureFlagEvent` can turn it off. Under React Native, the JavaScript SDK now reports the linked flag, so the native SDK sends none for it. A user whose SDK evaluates a group flag now counts as exposed to an experiment on that flag. This adds one event per flag key and value on each app launch. The first report of a launch can carry a cached or bootstrapped value until the `/flags` response arrives.
+
+### Patch Changes
+
+- 017df5d: Prefix the two remaining x86_64-only libwebp symbols (`VP8YuvToRgb32_SSE41`, `VP8YuvToBgr32_SSE41`), which caused duplicate symbol link errors in x86_64 builds (Intel or universal macOS, x86_64 simulators) that also link another static libwebp.
+
 ## 4.3.0
 
 ### Minor Changes

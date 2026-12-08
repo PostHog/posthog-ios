@@ -3025,7 +3025,7 @@ Whether feature flag lookups automatically capture `$feature_flag_called` events
 
 ##### Discussion
 
-Individual lookup calls can override this value with their `sendFeatureFlagEvent` parameter. Default: `true`.
+This also controls the `$feature_flag_called` reports for the session replay linked flag and trigger group flags, which iOS sends even when session replay is off in the app, except under React Native. Individual lookup calls can override this value with their `sendFeatureFlagEvent` parameter. Default: `true`.
 
 #### `PostHogConfig.sessionReplay`
 

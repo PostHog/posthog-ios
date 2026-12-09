@@ -554,13 +554,18 @@ class PostHogIntegrationInstallationTest {
 
             /// Writes a pending crash report with `customData`, then reinstalls crash reporting through opt-in, which
             /// processes it as a launch after a crash would. Returns what the SDK captured.
-            private func capturePendingCrashReport(customData: [String: Any]) throws -> [PostHogEvent] {
+            private func capturePendingCrashReport(customData: [String: Any], sessionReplay: Bool = true,
+                                                   captureTouches: Bool = true) throws -> [PostHogEvent]
+            {
                 let captured = CapturedEvents()
-                let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true) {
+                let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", sessionReplay: sessionReplay,
+                                 errorTrackingAutoCapture: true)
+                {
                     captured.record($0)
                     return nil
                 }
                 defer { sut.close() }
+                sut.config.sessionReplayConfig.captureTouches = captureTouches
                 sut.optOut()
 
                 let reporter = try writePendingCrashReport(customData: customData)
@@ -625,6 +630,18 @@ class PostHogIntegrationInstallationTest {
                 #expect(!reporter.hasPendingCrashReport())
                 #expect(replayQueue.bufferDepth == 0)
                 #expect(replayQueue.depth == depthBefore + 1)
+            }
+
+            @Test("touches pending at a crash are not sent when this launch has replay or touch capture off",
+                  arguments: [(false, true), (true, false)])
+            func pendingReplayTouchesDroppedWhenReplayOff(sessionReplay: Bool, captureTouches: Bool) throws {
+                let events = try capturePendingCrashReport(customData: [
+                    "distinct_id": "crashed-user",
+                    PostHogCrashCustomDataWriter.replayTouchesKey: Self.crashTouches,
+                ], sessionReplay: sessionReplay, captureTouches: captureTouches)
+
+                #expect(!events.contains { $0.event == "$snapshot" })
+                #expect(events.contains { $0.event == "$exception" })
             }
 
             @Test("touches pending at a crash recorded while opted out are not sent")

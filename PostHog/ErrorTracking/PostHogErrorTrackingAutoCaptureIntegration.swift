@@ -339,7 +339,9 @@ import Foundation
             /// when recorded, and a new session that never reaches its minimum duration would discard them with its own.
             /// The touches carry the distinct ID they were recorded under: the crash context can be newer.
             func sendPendingReplayTouches(_ value: Any?, fallbackDistinctId: String?, postHog: PostHogSDK) {
-                guard let touches = value as? [String: Any],
+                // This launch's settings win: the app may have turned replay or touch capture off since the crash.
+                guard postHog.config.sessionReplay, postHog.config.sessionReplayConfig.captureTouches,
+                      let touches = value as? [String: Any],
                       let sessionId = touches["$session_id"] as? String, !sessionId.isEmpty,
                       let timestamp = touches["timestamp"] as? NSNumber,
                       let records = touches["records"] as? [Any], !records.isEmpty

@@ -962,8 +962,9 @@
 
         /// Sends rrweb records (console logs, network requests) as a replay `$snapshot` now, together with any
         /// touches still waiting in the batch. Any thread. `date` is when they happened, and `sessionId` the session
-        /// they belong to. Not batched: the log line or request just before a crash, often one whose response crashes
-        /// the app in its completion handler, is the one needed to debug it, and a batch is lost with the crash.
+        /// they belong to. Not batched, so a log line or request doesn't wait in memory for up to the batch delay and
+        /// get lost if the app crashes meanwhile. Capture is still asynchronous: a crash immediately after the record,
+        /// such as in the request's own completion handler, can still lose it.
         func captureEvents(_ records: [Any], sessionId: String, date: Date) {
             let epoch = postHog?.replayQueue?.bufferEpoch
             Self.dispatchQueue.async { [weak self] in

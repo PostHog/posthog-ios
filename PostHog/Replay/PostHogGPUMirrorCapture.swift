@@ -220,6 +220,10 @@
         /// What a view or layer draws into. Core Animation can discard one shared with a mirror while the app is
         /// suspended, without asking its layer to draw again (see `redrawSharedBackingStores`).
         private static let backingStoreType = "CABackingStore"
+        /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
+        /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
+        /// part of them can miss what moved there. A backing store is redrawn into a new buffer instead.
+        private static let inPlaceContentTypes: Set<String> = ["CAIOSurface"]
         /// Shareable contents that are Objective-C objects, so they have no CF type of their own: SwiftUI draws text on
         /// Liquid Glass into a tinted image, and hands an `Image` layer its bitmap as a proxy wrapping one CGImage. Both
         /// are replaced, not redrawn in place, when the content changes.
@@ -913,11 +917,21 @@
             return path.contains("/System/Library/") || path.contains("/usr/lib/")
         }
 
+        /// Whether a copy sharing `contents` can show pixels written after the mask walk.
+        static func isWrittenInPlace(_ contents: Any) -> Bool {
+            let typeID = CFGetTypeID(contents as AnyObject)
+            return typeID == IOSurfaceGetTypeID() || privateTypeName(typeID).map(inPlaceContentTypes.contains) ?? false
+        }
+
+        private static func privateTypeName(_ typeID: CFTypeID) -> String? {
+            typeID <= maxDescribableTypeID ? CFCopyTypeIDDescription(typeID) as String? : nil
+        }
+
         private func isShareable(_ contents: Any) -> Bool {
             let object = contents as AnyObject
             let typeID = CFGetTypeID(object)
             let shareableType = shareableTypeIDs[typeID] ?? {
-                let description = typeID <= Self.maxDescribableTypeID ? (CFCopyTypeIDDescription(typeID) as String?) : nil
+                let description = Self.privateTypeName(typeID)
                 let shareable = typeID == CGImage.typeID || typeID == IOSurfaceGetTypeID()
                     || Self.shareablePrivateContentTypes.contains(description ?? "")
                 if description == Self.backingStoreType { backingStoreTypeIDs.insert(typeID) }

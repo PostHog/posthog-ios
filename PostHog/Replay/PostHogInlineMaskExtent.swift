@@ -477,11 +477,13 @@
         }
 
         /// Covers the part of a partly reached copy under `rect`, and the same part of its other copies; false when only
-        /// replacing it whole is safe.
+        /// replacing it whole is safe, as for contents written in place, which can move out from under the cover.
         private mutating func coverPartially(_ entry: PostHogInlineMask.ExtentEntry, under rect: CGRect, kind: PostHogInlineMask.Kind,
                                              others: [CALayer]) -> Bool
         {
-            guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy) else { return false }
+            guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
+                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false)
+            else { return false }
             apply(PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale), to: entry.copy, others: others)
             return true
         }

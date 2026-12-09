@@ -609,6 +609,8 @@
         /// sampling re-evaluation, and trigger state management.
         private func handleSessionChanged() {
             guard let postHog else { return }
+            // Also when the session ends: the pending touches belong to the old one.
+            revalidatePendingEvents()
 
             guard let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true) else {
                 return
@@ -1034,6 +1036,8 @@
             }
             pendingEventsMirrored = true
             postHog.onPendingReplayTouchesChanged.invoke([
+                // The user the send would use: a reset that changes it also changes the session, which drops the batch.
+                "distinct_id": postHog.getDistinctId(),
                 "$session_id": sessionId,
                 "timestamp": date.toMillis(),
                 "records": pendingEvents,

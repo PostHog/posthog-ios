@@ -122,7 +122,7 @@ final class PostHogExceptionStepsBuffer {
 final class PostHogCrashCustomDataWriter {
     /// Set in `customData` at opt-out; a crash report carrying it was recorded without consent.
     static let optedOutKey = "$opted_out"
-    /// Session replay touches not yet sent at crash time: `$session_id`, `timestamp` (ms) and `records`.
+    /// Session replay touches not yet sent at crash time: `distinct_id`, `$session_id`, `timestamp` (ms) and `records`.
     static let replayTouchesKey = "$replay_pending_touches"
 
     private static let writeLock = NSLock()

@@ -543,6 +543,7 @@ class PostHogIntegrationInstallationTest {
             private static let crashTouchTimestamp: Int64 = 1_700_000_000_123
 
             private static let crashTouches: [String: Any] = [
+                "distinct_id": "touching-user",
                 "$session_id": "crashed-session",
                 "timestamp": crashTouchTimestamp,
                 "records": [
@@ -579,7 +580,8 @@ class PostHogIntegrationInstallationTest {
                 ])
 
                 let snapshot = try #require(events.first { $0.event == "$snapshot" })
-                #expect(snapshot.distinctId == "crashed-user")
+                // The user the touches were recorded under, not the crash context's newer one.
+                #expect(snapshot.distinctId == "touching-user")
                 #expect(snapshot.properties["$session_id"] as? String == "crashed-session")
                 #expect(snapshot.timestamp.toMillis() == Self.crashTouchTimestamp)
                 let records = try #require(snapshot.properties["$snapshot_data"] as? [[String: Any]])

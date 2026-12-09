@@ -578,6 +578,7 @@
 
                 let mirrored = try #require(crashTouches.values.last ?? nil)
                 #expect(mirrored["$session_id"] as? String == session)
+                #expect(mirrored["distinct_id"] as? String == sut.getDistinctId())
                 #expect(mirrored["timestamp"] as? Int64 == first.toMillis())
                 #expect((mirrored["records"] as? [Any])?.count == 4)
 
@@ -649,6 +650,34 @@
 
                 let last = try #require(crashTouches.values.last)
                 #expect(last == nil)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("Resetting the user or ending the session drops the pending touches and removes them from the crash report",
+              arguments: [true, false])
+        func resetClearsMirroredTouches(reset: Bool) async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                if reset {
+                    sut.reset()
+                } else {
+                    sut.endSession()
+                }
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                await drainTouches(integration)
                 #expect(snapshots.touches.isEmpty)
             }
         }

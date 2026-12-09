@@ -290,7 +290,8 @@ import Foundation
 
                 #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                     // Sent even if the crash itself is ignored below: the touches belong to the replay, not the exception.
-                    sendPendingReplayTouches(savedContext[PostHogCrashCustomDataWriter.replayTouchesKey], distinctId: crashDistinctId, postHog: postHog)
+                    sendPendingReplayTouches(savedContext[PostHogCrashCustomDataWriter.replayTouchesKey], fallbackDistinctId: crashDistinctId,
+                                             postHog: postHog)
                 #endif
 
                 // Collect crash-specific event properties (stack traces, exceptions etc)
@@ -336,7 +337,8 @@ import Foundation
             /// for the session they were recorded in, so the crash's replay shows the tap that led to it. Each record
             /// keeps its original timestamp. Runs during install, before the replay integration takes over the replay
             /// queue, so the touches go straight to it instead of the new session's minimum-duration buffer.
-            func sendPendingReplayTouches(_ value: Any?, distinctId: String?, postHog: PostHogSDK) {
+            /// The touches carry the distinct ID they were recorded under: the crash context can be newer.
+            func sendPendingReplayTouches(_ value: Any?, fallbackDistinctId: String?, postHog: PostHogSDK) {
                 guard let touches = value as? [String: Any],
                       let sessionId = touches["$session_id"] as? String, !sessionId.isEmpty,
                       let timestamp = touches["timestamp"] as? NSNumber,
@@ -344,7 +346,7 @@ import Foundation
                 else { return }
                 postHog.captureInternal(
                     "$snapshot",
-                    distinctId: distinctId,
+                    distinctId: touches["distinct_id"] as? String ?? fallbackDistinctId,
                     properties: [
                         "$snapshot_source": "mobile",
                         "$snapshot_data": records,

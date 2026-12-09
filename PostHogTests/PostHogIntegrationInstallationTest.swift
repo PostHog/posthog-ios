@@ -595,6 +595,37 @@ class PostHogIntegrationInstallationTest {
                 #expect(events.contains { $0.event == "$exception" })
             }
 
+            @Test("touches pending at a crash without their own distinct id are sent under the crash context's")
+            func pendingReplayTouchesFallBackToCrashDistinctId() throws {
+                var touches = Self.crashTouches
+                touches["distinct_id"] = nil
+                let events = try capturePendingCrashReport(customData: [
+                    "distinct_id": "crashed-user",
+                    PostHogCrashCustomDataWriter.replayTouchesKey: touches,
+                ])
+
+                let snapshot = try #require(events.first { $0.event == "$snapshot" })
+                #expect(snapshot.distinctId == "crashed-user")
+            }
+
+            @Test("touches pending at a crash are not sent when the payload is incomplete",
+                  arguments: ["empty records", "empty session id", "no timestamp"])
+            func pendingReplayTouchesDroppedWhenIncomplete(missing: String) throws {
+                var touches = Self.crashTouches
+                switch missing {
+                case "empty records": touches["records"] = [Any]()
+                case "empty session id": touches["$session_id"] = ""
+                default: touches["timestamp"] = nil
+                }
+                let events = try capturePendingCrashReport(customData: [
+                    "distinct_id": "crashed-user",
+                    PostHogCrashCustomDataWriter.replayTouchesKey: touches,
+                ])
+
+                #expect(!events.contains { $0.event == "$snapshot" })
+                #expect(events.contains { $0.event == "$exception" })
+            }
+
             @Test("closing removes the pending replay touches from the crash context")
             func closeClearsPendingReplayTouches() throws {
                 let sut = getCrashReportingSut()

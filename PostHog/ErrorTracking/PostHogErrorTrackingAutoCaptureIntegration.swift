@@ -335,8 +335,8 @@ import Foundation
         extension PostHogErrorTrackingAutoCaptureIntegration {
             /// Sends the session replay touches that were still waiting to be sent when the app crashed, as a `$snapshot`
             /// for the session they were recorded in, so the crash's replay shows the tap that led to it. Each record
-            /// keeps its original timestamp. Runs during install, before the replay integration takes over the replay
-            /// queue, so the touches go straight to it instead of the new session's minimum-duration buffer.
+            /// keeps its original timestamp. They skip this launch's replay buffer: they already passed the replay gates
+            /// when recorded, and a new session that never reaches its minimum duration would discard them with its own.
             /// The touches carry the distinct ID they were recorded under: the crash context can be newer.
             func sendPendingReplayTouches(_ value: Any?, fallbackDistinctId: String?, postHog: PostHogSDK) {
                 guard let touches = value as? [String: Any],
@@ -353,7 +353,8 @@ import Foundation
                         "$session_id": sessionId,
                         "$window_id": sessionId,
                     ],
-                    timestamp: Date(timeIntervalSince1970: timestamp.doubleValue / 1000)
+                    timestamp: Date(timeIntervalSince1970: timestamp.doubleValue / 1000),
+                    bypassReplayBuffer: true
                 )
             }
         }

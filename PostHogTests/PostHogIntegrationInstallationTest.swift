@@ -604,6 +604,29 @@ class PostHogIntegrationInstallationTest {
                 #expect(after["distinct_id"] != nil)
             }
 
+            @Test("touches pending at a crash skip the replay buffer when crash reporting installs after replay")
+            func pendingReplayTouchesSkipReplayBufferOnLateInstall() throws {
+                // As when a live /config turns exception autocapture on after replay installed.
+                let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", sessionReplay: true, flushAt: 100)
+                defer { sut.close() }
+                let replayIntegration = try #require(sut.getReplayIntegration())
+                let replayQueue = try #require(sut.replayQueue)
+                #expect(replayIntegration.isBuffering)
+                let depthBefore = replayQueue.depth
+                let reporter = try writePendingCrashReport(customData: [
+                    "distinct_id": "crashed-user",
+                    "event_properties": ["$session_id": "crashed-session"],
+                    PostHogCrashCustomDataWriter.replayTouchesKey: Self.crashTouches,
+                ])
+                defer { reporter.purgePendingCrashReport() }
+
+                sut.addIntegration(PostHogErrorTrackingAutoCaptureIntegration())
+
+                #expect(!reporter.hasPendingCrashReport())
+                #expect(replayQueue.bufferDepth == 0)
+                #expect(replayQueue.depth == depthBefore + 1)
+            }
+
             @Test("touches pending at a crash recorded while opted out are not sent")
             func pendingReplayTouchesDroppedWhenOptedOut() throws {
                 let events = try capturePendingCrashReport(customData: [

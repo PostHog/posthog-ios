@@ -1646,6 +1646,7 @@
             }
             #if TESTING
                 let first = maskableWidgets.count
+                Self.recordedLayerWalksForTesting.insert(ObjectIdentifier(layer))
             #endif
             for candidate in recorded {
                 switch candidate {
@@ -3669,6 +3670,9 @@
 
     #if TESTING
         extension PostHogReplayIntegration {
+            /// The view layers whose `findMaskableLayers` walk was answered from the mirror's recorded candidates rather than live.
+            static var recordedLayerWalksForTesting = Set<ObjectIdentifier>()
+
             /// drawHierarchy draws nothing without a window scene, so hostless tests route the default path's
             /// render through this renderer instead.
             static var screenshotRendererForTesting: PostHogScreenshotRenderer?

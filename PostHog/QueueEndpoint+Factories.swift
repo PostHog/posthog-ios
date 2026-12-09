@@ -22,8 +22,6 @@ func isCaptureV1RetriableStatusCode(_ code: Int) -> Bool {
     [404, 408, 429, 500, 502, 503, 504].contains(code)
 }
 
-/// Size limit for a whole serialized AI event at the default `captureAiMaxEventBytes`.
-let aiMaxEventBytes = PostHogConfig.Defaults.captureAiMaxEventBytes
 /// Soft request size for the capture V1 analytics and AI endpoints, matching
 /// the other PostHog SDKs and well under capture V1's 10 MiB request limit.
 let captureV1MaxBatchBytes = 5 * 1024 * 1024
@@ -61,12 +59,7 @@ extension QueueEndpoint where Record == PostHogEvent {
     /// `captureAi`. Same retry policy as capture V1.
     /// Batches by bytes as well as count, since AI events can be megabytes.
     static func ai(api: PostHogApi) -> QueueEndpoint<PostHogEvent> {
-        let maxEventBytes = api.config.effectiveCaptureAiMaxEventBytes
-        // Read once per SDK setup, so this warns once.
-        if api.config.captureAiMaxEventBytes > maxEventBytes {
-            hedgeLog("Warning: captureAiMaxEventBytes \(api.config.captureAiMaxEventBytes) is over the \(maxEventBytes) byte ceiling, using \(maxEventBytes).")
-        }
-        return QueueEndpoint<PostHogEvent>(
+        QueueEndpoint<PostHogEvent>(
             storageKey: .aiQueue,
             oldStorageKeys: [],
             dispatchQueueLabel: "com.posthog.AiQueue",
@@ -81,7 +74,8 @@ extension QueueEndpoint where Record == PostHogEvent {
             describe: { event in "AI event '\(event.event)'" },
             recordId: { event in event.uuid.postHogUuidString },
             maxBatchBytes: captureV1MaxBatchBytes,
-            maxRecordBytes: maxEventBytes,
+            maxRecordBytes: { api.aiEventCap.limitBytes },
+            removeContent: { $0.removingAiContent() },
             maxQueueBytes: aiMaxQueueBytes,
             send: { events, completion in
                 api.captureAi(events: events, completion: completion)
@@ -176,11 +170,5 @@ extension PostHogConfig {
     /// `captureAiTimeout`, or its default when it isn't positive.
     var effectiveCaptureAiTimeout: TimeInterval {
         captureAiTimeout > 0 ? captureAiTimeout : Defaults.captureAiTimeout
-    }
-
-    /// `captureAiMaxEventBytes`, capped at its default, or the default when it isn't positive.
-    var effectiveCaptureAiMaxEventBytes: Int {
-        let limit = Defaults.captureAiMaxEventBytes
-        return captureAiMaxEventBytes > 0 ? min(captureAiMaxEventBytes, limit) : limit
     }
 }

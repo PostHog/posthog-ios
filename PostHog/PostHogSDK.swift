@@ -236,7 +236,7 @@ let maxRetryDelay = 30.0
             wrapperSendLock.withLock { setupGeneration += 1 }
             let theStorage = PostHogStorage(config)
             storage = theStorage
-            let api = PostHogApi(config)
+            let api = PostHogApi(config, storage: theStorage)
 
             config.storageManager = config.storageManager ?? PostHogStorageManager(config)
 
@@ -1798,10 +1798,14 @@ let maxRetryDelay = 30.0
     ///
     /// Takes the same arguments as `capture(_:distinctId:properties:userProperties:userPropertiesSetOnce:groups:timestamp:options:)`
     /// and goes through the same `beforeSend` hooks. The event is queued on disk separately from other
-    /// events and sent unchanged: the SDK doesn't redact or truncate prompts, outputs or media.
-    /// An event over `captureAiMaxEventBytes` (8 MiB plus 64 KiB by default) is dropped. PostHog drops an event
-    /// sent here whose name doesn't start with `$ai_`, and the SDK logs a debug message when it's
-    /// given one. `capture` never sends events here, even ones named `$ai_*`.
+    /// events and sent unchanged: the SDK doesn't redact or truncate prompts, outputs or media, unless the
+    /// event is over the size limit. That limit is `captureAiMaxEventBytes` (12000000 bytes of serialized
+    /// properties by default, plus 64 KiB for the rest of the event), lowered to your project's cap once
+    /// PostHog reports it. An event over it, or one PostHog refuses for its size, loses `$ai_input`,
+    /// `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and is
+    /// sent once more; one that is still too large is dropped. PostHog drops an event sent here whose name
+    /// doesn't start with `$ai_`, and the SDK logs a debug message when it's given one.
+    /// `capture` never sends events here, even ones named `$ai_*`.
     ///
     /// AI events use `flushAt`, `maxBatchSize` and `flushIntervalSeconds` from `PostHogConfig`, like
     /// other events, and `captureAiCompression`, `captureAiMaxQueueSize` and `captureAiTimeout` instead
@@ -1821,7 +1825,7 @@ let maxRetryDelay = 30.0
     ///     `capture`'s `options`.
     ///
     /// - Returns: The event's UUID, or `nil` if the event wasn't queued: for example, the SDK is
-    ///   opted out or disabled, its name is empty, `beforeSend` dropped it, or it's over `captureAiMaxEventBytes`.
+    ///   opted out or disabled, its name is empty, `beforeSend` dropped it, or it's over `captureAiMaxEventBytes` even without its content.
     @discardableResult
     @objc(captureAiWithEvent:distinctId:properties:userProperties:userPropertiesSetOnce:groups:timestamp:options:)
     public func captureAi(_ event: String,

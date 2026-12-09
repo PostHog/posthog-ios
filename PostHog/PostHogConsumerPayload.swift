@@ -15,7 +15,8 @@ struct PostHogConsumerPayload<Record> {
     let completion: (Bool) -> Void
     /// Removes every record except those whose `QueueEndpoint.recordId` is in
     /// the given set, then ends the flush so the kept records wait for backoff.
-    let completeKeeping: (Set<String>) -> Void
+    /// The second argument maps a kept record ID to the encoded record that replaces its stored one.
+    let completeKeeping: (Set<String>, [String: Data]) -> Void
     /// Keeps every record and ends the flush. The next flush resends exactly
     /// these records first, as another attempt of the same request.
     let completeRetrying: () -> Void

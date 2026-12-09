@@ -171,6 +171,26 @@ class PostHogFileBackedQueue {
         }
     }
 
+    /// Overwrites the stored contents of one entry, keeping its place in the queue. The creation date
+    /// is kept too, since a reload from disk orders entries by it.
+    func replace(id: String, with contents: Data) {
+        do {
+            try itemsLock.withLock {
+                guard items.contains(id) else { return }
+                let url = queue.appendingPathComponent(id)
+                let created = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+                try contents.write(to: url, options: .atomic)
+                if let created {
+                    try? FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: url.path)
+                }
+                untrack(id)
+                track(id, size: contents.count)
+            }
+        } catch {
+            hedgeLog("Could not rewrite file \(error)")
+        }
+    }
+
     /// Internal, used for testing
     func clear() {
         deleteSafely(queue)

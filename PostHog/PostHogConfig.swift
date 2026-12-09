@@ -36,8 +36,7 @@ public typealias BeforeSendBlock = @Sendable (PostHogEvent) -> PostHogEvent?
         static let featureFlagRequestMaxRetries: Int = 1
         static let captureAiMaxQueueSize: Int = 100
         static let captureAiTimeout: TimeInterval = 60
-        /// PostHog's 8 MiB AI properties limit, plus 64 KiB for the rest of the event.
-        static let captureAiMaxEventBytes: Int = 8 * 1024 * 1024 + 64 * 1024
+        static let captureAiMaxEventBytes: Int = 0
     }
 
     /// Network connectivity mode required before queued data may be flushed.
@@ -523,12 +522,19 @@ public typealias BeforeSendBlock = @Sendable (PostHogEvent) -> PostHogEvent?
     /// Default: `60`.
     @objc public var captureAiTimeout: TimeInterval = Defaults.captureAiTimeout
 
-    /// Maximum size, in bytes, of a serialized `captureAi` event. The SDK drops a larger event.
+    /// The largest `captureAi` event, in bytes of properties, that you want to send. PostHog may lower it.
     ///
-    /// Use it to lower the limit. PostHog drops AI events whose properties are over 8 MiB, so the default
-    /// allows 8 MiB plus 64 KiB for the rest of the event. A larger value uses the default and logs a
-    /// warning when `debug` is on. A value of `0` or less uses the default.
-    /// Default: `8454144` (8 MiB + 64 KiB).
+    /// Until PostHog reports your project's cap, the SDK sends events up to this value, or up to
+    /// `12000000` when it's unset. Once PostHog reports a cap, the SDK uses the smaller of the two, so
+    /// a value above your project's cap is only a hint for the first requests and logs a warning when
+    /// `debug` is on. An event over the limit, or one PostHog refuses for its size, is sent again without
+    /// its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
+    /// `$ai_output_state` and `$ai_tools`), so its metadata survives. The value caps the serialized
+    /// properties, like PostHog's own cap, and the SDK allows 64 KiB more for the rest of the event.
+    /// In 4.x the value capped the whole serialized event, so a small value now lets up to 64 KiB more through.
+    /// A value above `48000000` uses `48000000` and logs a warning when `debug` is on. A value of `0` or
+    /// less leaves it unset.
+    /// Default: unset (`0`).
     @objc public var captureAiMaxEventBytes: Int = Defaults.captureAiMaxEventBytes
 
     // only internal

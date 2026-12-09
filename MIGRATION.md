@@ -132,8 +132,9 @@ If you send events through your own reverse proxy, update it before you upgrade:
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch is dropped.
 - **Keep PostHog's credentials.** If your proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`, or the exact `Bearer <key>` of an older key without a prefix.
 - **Pass the response through unchanged.** Return PostHog's status code, response body, and `Retry-After` header. A 2xx response whose body isn't PostHog's `{"results": {...}}` drops the events instead of retrying them, and the SDK waits as long as `Retry-After` asks, up to 30 seconds, before it resends.
+- **Pass through the `PostHog-Max-Event-Bytes` response header.** The SDK learns your project's AI event cap from it.
 - **Forward the client IP.** Forward it in `X-Forwarded-For`, or PostHog geolocates every event to your proxy.
-- **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. On a `413` from the proxy, the SDK splits the batch and drops any event that is still too large on its own.
+- **Accept request bodies of at least 52,800,000 bytes on `/i/v1/ai/events`.** That is 48,000,000 bytes of properties, the largest cap PostHog allows, plus the rest of the event and the request, which is capture's own AI body limit. AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. On a `413` from the proxy, the SDK splits the batch and drops any event that is still too large on its own.
 
 PostHog's managed reverse proxy already does this and needs no change.
 
@@ -696,7 +697,7 @@ PostHogSDK.shared.captureAi("$ai_generation", properties: ["$ai_model": "gpt-5",
 
 In Objective-C, use `captureAiWithEvent:distinctId:properties:userProperties:userPropertiesSetOnce:groups:timestamp:options:`.
 
-- **Size.** An AI event's properties can be up to 8 MiB. The SDK drops a serialized event over 8 MiB + 64 KiB, and `captureAi` returns `nil`. Set `captureAiMaxEventBytes` to lower the limit. It measures the whole serialized event.
+- **Size.** The SDK sends AI events up to 12000000 bytes of properties and learns your project's cap from PostHog's responses. An event over the limit, or one PostHog refuses for its size, loses its `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools` properties and is sent once more. `captureAi` returns `nil` only when the event is still over the limit without them. Set `captureAiMaxEventBytes` to the largest event you want to send; PostHog may lower it. The option caps the serialized properties and the SDK allows 64 KiB more for the rest of the event; in 4.x it capped the whole serialized event, so a small value now lets up to 64 KiB more through.
 - **Person profiles.** Any `$ai_*` event never creates or updates a person profile, so `$set` and `$set_once` are ignored, and it's billed as an AI event. See [the `$ai_` prefix](https://posthog.com/docs/ai-observability/basics#the-ai_-prefix).
 - **Event names.** PostHog drops an event sent with `captureAi` whose name doesn't start with `$ai_`.
 - **Timeouts.** AI requests time out after 60 seconds without network activity, or `captureAiTimeout`. Other requests still time out after 10 seconds.

@@ -77,8 +77,13 @@ class PostHogApi {
     private var warnedCaptureNotFound = false
     var printWarning: (String) -> Void = hedgeLogWarning
 
-    init(_ config: PostHogConfig) {
+    /// The AI event cap for this client, learned from AI endpoint responses.
+    let aiEventCap: PostHogAiEventCap
+
+    /// - Parameter storage: Where the learned AI event cap persists across launches.
+    init(_ config: PostHogConfig, storage: PostHogStorage? = nil) {
         self.config = config
+        aiEventCap = PostHogAiEventCap(configuredBytes: config.captureAiMaxEventBytes, storage: storage)
         customRequestHeaders = config.requestHeaders ?? [:]
 
         // Copy first so SDK mutations don't leak back to the caller's object.
@@ -211,6 +216,7 @@ class PostHogApi {
 
     static let captureV1AnalyticsPath = "/i/v1/analytics/events"
     static let captureV1AiPath = "/i/v1/ai/events"
+    private static let aiEventTooBigDetails = "ai_event_too_big"
 
     private func postCaptureV1(path: String, events: [PostHogEvent], completion: @escaping (PostHogUploadInfo) -> Void) {
         guard let url = getEndpointURL(path, relativeTo: config.host) else {
@@ -246,6 +252,12 @@ class PostHogApi {
         request.setValue(toISO8601String(Date()), forHTTPHeaderField: "PostHog-Request-Timestamp")
 
         session.uploadTask(with: request, from: payload) { [weak self] data, response, error in
+            if isAi {
+                // On every status: capture states the cap on errors too, and the cap is learned before
+                // the queue builds its next batch.
+                let header = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: PostHogAiEventCap.headerName)
+                self?.aiEventCap.observe(header: header)
+            }
             // No body for the error log: a proxy's error body can echo request content.
             processUploadResponse(endpointName: "capture", data: nil, response: response, error: error) { info in
                 guard let self else { return completion(info) }
@@ -298,6 +310,10 @@ class PostHogApi {
 
     /// Reads the per-event results of a 2xx and records which events, if any,
     /// the next request retries under the same identity.
+    ///
+    /// On the AI path an event refused for its size, by an `ai_event_too_big` drop or a 413 for a request
+    /// of one event, is reported in `sizeRefusedRecordIds` and not counted as a drop: the queue resends it
+    /// without its content, or drops it when it has none. A `limit` on such a drop teaches the AI event cap.
     func captureV1Result(
         _ info: PostHogUploadInfo,
         path: String,
@@ -306,6 +322,7 @@ class PostHogApi {
         identity: CaptureV1RequestIdentity
     ) -> PostHogUploadInfo {
         var retryUuids: Set<String> = []
+        var sizeRefusedUuids: Set<String> = []
         var dropped = 0
         var droppedByDetails: [String: Int] = [:]
         var duplicatesDropped = 0
@@ -331,8 +348,16 @@ class PostHogApi {
                 case "retry":
                     retryUuids.insert(uuid)
                 case "drop":
+                    let details = entry["details"] as? String
+                    if path == Self.captureV1AiPath, details == Self.aiEventTooBigDetails {
+                        if let limit = entry["limit"] as? Int {
+                            aiEventCap.observe(limit)
+                        }
+                        sizeRefusedUuids.insert(uuid)
+                        continue
+                    }
                     dropped += 1
-                    droppedByDetails[(entry["details"] as? String).map(cleanDropReason) ?? "no details", default: 0] += 1
+                    droppedByDetails[details.map(cleanDropReason) ?? "no details", default: 0] += 1
                 default:
                     break
                 }
@@ -340,9 +365,15 @@ class PostHogApi {
         } else if statusCode.map(isCaptureV1RetriableStatusCode) ?? true {
             // No response or a retriable status: the whole batch is resent.
             retryUuids = Set(uuids)
+        } else if statusCode == 413, path == Self.captureV1AiPath, uuids.count == 1 {
+            sizeRefusedUuids.insert(uuids[0])
         } else if statusCode != 413 || uuids.count == 1 {
             // A terminal status loses the whole batch. The queue halves and resends a multi-event 413.
             dropped = uuids.count
+        }
+
+        if !sizeRefusedUuids.isEmpty {
+            hedgeLog("Capture \(path): \(sizeRefusedUuids.count) event(s) refused for their size.")
         }
 
         if dropped > 0 || duplicatesDropped > 0 || !retryUuids.isEmpty {
@@ -353,8 +384,9 @@ class PostHogApi {
         }
 
         captureV1Lock.withLock {
-            captureV1PendingRetry[path] = retryUuids.isEmpty ? nil : CaptureV1RequestIdentity(
-                uuids: retryUuids, requestId: identity.requestId, attempt: identity.attempt, createdAt: identity.createdAt
+            let resent = retryUuids.union(sizeRefusedUuids)
+            captureV1PendingRetry[path] = resent.isEmpty ? nil : CaptureV1RequestIdentity(
+                uuids: resent, requestId: identity.requestId, attempt: identity.attempt, createdAt: identity.createdAt
             )
         }
 
@@ -362,7 +394,8 @@ class PostHogApi {
             statusCode: statusCode,
             error: info.error,
             retryAfter: info.retryAfter,
-            retryRecordIds: statusCode.map { 200 ... 299 ~= $0 } == true ? retryUuids : nil
+            retryRecordIds: statusCode.map { 200 ... 299 ~= $0 } == true ? retryUuids : nil,
+            sizeRefusedRecordIds: sizeRefusedUuids.isEmpty ? nil : sizeRefusedUuids
         )
     }
 

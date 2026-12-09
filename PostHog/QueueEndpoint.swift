@@ -72,9 +72,14 @@ struct QueueEndpoint<Record> {
     /// the limit goes alone. `nil` batches by count only.
     var maxBatchBytes: Int?
 
-    /// Largest encoded record `add()` accepts; a larger one is dropped with a
-    /// size log. `nil` accepts any size.
-    var maxRecordBytes: Int?
+    /// Largest encoded record the queue keeps, read each time it's checked so a limit learned
+    /// later applies to queued records too. A larger record loses its content through
+    /// `removeContent` when that makes it fit; otherwise it's dropped with a size log. `nil`
+    /// accepts any size.
+    var maxRecordBytes: (() -> Int)?
+
+    /// The record without its content, or `nil` when it has none to remove.
+    var removeContent: ((Record) -> Record?)?
 
     /// FIFO limit on the total size of queued records on disk, on top of
     /// `maxQueueSize`. `nil` limits by count only.

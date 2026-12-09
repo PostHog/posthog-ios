@@ -219,6 +219,16 @@ class PostHogQueue<Record> {
             return
         }
 
+        // A record the server refused for its size goes again once without its content, so its
+        // metadata survives. One with no content to remove is delivered as far as the queue goes.
+        if let refused = result.sizeRefusedRecordIds, !refused.isEmpty {
+            let rewritten = recordsWithoutContent(refused, in: payload)
+            if !rewritten.isEmpty {
+                resend(rewritten, result, payload)
+                return
+            }
+        }
+
         // A multi-record 413 is resolved by progressively shrinking the batch.
         // Once a singleton still receives 413, only that poison entry is
         // acknowledged for removal. Neither path clears unrelated records.
@@ -245,7 +255,7 @@ class PostHogQueue<Record> {
         // and backs off before resending the kept ones.
         if let retryRecordIds = result.retryRecordIds, !retryRecordIds.isEmpty {
             pauseForBackoff(retryAfter: result.retryAfter)
-            payload.completeKeeping(retryRecordIds)
+            payload.completeKeeping(retryRecordIds, [:])
             return
         }
 
@@ -253,6 +263,34 @@ class PostHogQueue<Record> {
         // entries. The adaptive cap stays where it is.
         resetRetryState()
         payload.completion(true)
+    }
+
+    /// The encoded form of each refused record that has content, without it, by record ID. A record with
+    /// none left isn't included, so each record is resent for its size at most once.
+    private func recordsWithoutContent(_ refused: Set<String>, in payload: PostHogConsumerPayload<Record>) -> [String: Data] {
+        var rewritten: [String: Data] = [:]
+        for record in payload.records {
+            guard let id = endpoint.recordId?(record), refused.contains(id), rewritten[id] == nil,
+                  let smaller = endpoint.removeContent?(record), let data = endpoint.encode(smaller)
+            else { continue }
+            rewritten[id] = data
+        }
+        return rewritten
+    }
+
+    /// Keeps `rewritten` together with any records the server asked to retry, so they go as the next
+    /// attempt of the same request. Only a retry delays it.
+    private func resend(_ rewritten: [String: Data], _ result: PostHogUploadInfo, _ payload: PostHogConsumerPayload<Record>) {
+        let retryIds = result.retryRecordIds ?? []
+        if retryIds.isEmpty {
+            resetRetryState()
+        } else {
+            pauseForBackoff(retryAfter: result.retryAfter)
+        }
+        payload.completeKeeping(retryIds.union(rewritten.keys), rewritten)
+        if retryIds.isEmpty {
+            flush()
+        }
     }
 
     private func pauseForBackoff(retryAfter: TimeInterval?) {
@@ -494,15 +532,11 @@ class PostHogQueue<Record> {
             return false
         }
 
-        guard let data = endpoint.encode(record) else {
+        guard let encoded = endpoint.encode(record) else {
             hedgeLog("Tried to queue unserialisable record")
             return false
         }
-        // Name and size only: AI properties can hold prompts and media.
-        if let maxRecordBytes = endpoint.maxRecordBytes, data.count > maxRecordBytes {
-            hedgeLog("Dropping \(endpoint.describe(record)) of \(data.count) bytes, over the \(maxRecordBytes) byte limit.")
-            return false
-        }
+        guard let data = fittingLimit(record, encoded: encoded)?.data else { return false }
 
         let result = fileQueue.add(data, maxSize: configuredMaxQueueSize)
         guard result.success else { return false }
@@ -511,6 +545,19 @@ class PostHogQueue<Record> {
         }
         flushIfOverThreshold()
         return true
+    }
+
+    /// The record and its encoding as they fit the endpoint's current size limit: unchanged when they fit,
+    /// without the record's content when that makes them fit, else `nil` after logging the drop.
+    private func fittingLimit(_ record: Record, encoded: Data) -> (record: Record, data: Data)? {
+        guard let limit = endpoint.maxRecordBytes?(), encoded.count > limit else { return (record, encoded) }
+        if let smaller = endpoint.removeContent?(record), let data = endpoint.encode(smaller), data.count <= limit {
+            hedgeLog("Removed the content of \(endpoint.describe(record)) of \(encoded.count) bytes, over the \(limit) byte limit.")
+            return (smaller, data)
+        }
+        // Name and size only: AI properties can hold prompts and media.
+        hedgeLog("Dropping \(endpoint.describe(record)) of \(encoded.count) bytes, over the \(limit) byte limit.")
+        return nil
     }
 
     /// Returns `true` if the record can be enqueued, `false` if the per-window
@@ -629,7 +676,18 @@ class PostHogQueue<Record> {
         var next = start
         while next < entries.count {
             let entry = entries[next]
-            if let record = endpoint.decode(entry.data) {
+            if let decoded = endpoint.decode(entry.data) {
+                // A limit learned since the record was queued applies now: its stored copy shrinks,
+                // or goes with this batch when it can't fit.
+                guard let (record, data) = fittingLimit(decoded, encoded: entry.data) else {
+                    selectedIds.append(entry.id)
+                    next += 1
+                    continue
+                }
+                let entrySize = data.count
+                if entrySize != entry.data.count {
+                    fileQueue.replace(id: entry.id, with: data)
+                }
                 if let first = processing.first,
                    let canBatchTogether = endpoint.canBatchTogether,
                    !canBatchTogether(first, record)
@@ -637,11 +695,11 @@ class PostHogQueue<Record> {
                     break
                 }
                 if !processing.isEmpty, let maxBatchBytes = endpoint.maxBatchBytes,
-                   batchBytes + entry.data.count > maxBatchBytes
+                   batchBytes + entrySize > maxBatchBytes
                 {
                     break
                 }
-                batchBytes += entry.data.count
+                batchBytes += entrySize
                 processing.append(record)
                 recordIds[entry.id] = endpoint.recordId?(record)
             }
@@ -668,7 +726,7 @@ class PostHogQueue<Record> {
             } else {
                 finishFlush([], success)
             }
-        }, completeKeeping: { [weak self] keepRecordIds in
+        }, completeKeeping: { [weak self] keepRecordIds, rewritten in
             guard let self else { return }
             // Keep only the first entry per kept id: later entries with that uuid were
             // reported as duplicates (`duplicates_dropped`), which are terminal.
@@ -682,7 +740,13 @@ class PostHogQueue<Record> {
             }
             hedgeLog("Completed \(delivered.count) of \(selectedIds.count) records, keeping the rest for retry.")
             let deliveredIds = Set(delivered)
-            finishFlush(selectedIds.filter { !deliveredIds.contains($0) }, false)
+            let keptEntryIds = selectedIds.filter { !deliveredIds.contains($0) }
+            for id in keptEntryIds {
+                if let recordId = recordIds[id], let data = rewritten[recordId] {
+                    self.fileQueue.replace(id: id, with: data)
+                }
+            }
+            finishFlush(keptEntryIds, false)
         }, completeRetrying: {
             finishFlush(selectedIds, false)
         }))

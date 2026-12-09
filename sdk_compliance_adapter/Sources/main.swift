@@ -315,8 +315,8 @@ app.post("capture") { req async throws -> Response in
 }
 
 // AI capture endpoint: same request as /capture, sent with captureAi to /i/v1/ai/events.
-// AI events can be up to 8 MiB, over Vapor's default 16 KB body limit.
-app.on(.POST, "capture_ai", body: .collect(maxSize: "9mb")) { req async throws -> Response in
+// AI events can be up to 48,000,000 bytes, plus the rest of the event, over Vapor's default 16 KB body limit.
+app.on(.POST, "capture_ai", body: .collect(maxSize: "49mb")) { req async throws -> Response in
     struct CaptureAiRequest: Content {
         let event: String
         let distinctId: String?

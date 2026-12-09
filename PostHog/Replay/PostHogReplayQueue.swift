@@ -98,7 +98,9 @@ class PostHogReplayQueue {
         // no need to start/stop buffer queue
     }
 
-    func add(_ event: PostHogEvent) {
+    /// - Parameter bypassBuffer: Queues the event even while snapshots are being held, for one whose recording
+    ///   already passed the gates in an earlier run.
+    func add(_ event: PostHogEvent, bypassBuffer: Bool = false) {
         let frameGeneration = bufferDelegate?.currentCaptureMaskingGeneration
         func isStale() -> Bool {
             frameGeneration != nil && frameGeneration != bufferDelegate?.currentMaskingGeneration
@@ -107,7 +109,7 @@ class PostHogReplayQueue {
             hedgeLog("Dropped replay event '\(event.event)': a mask flag turned on after it was captured")
         }
 
-        if bufferDelegate?.shouldBufferSnapshot() == true {
+        if !bypassBuffer, bufferDelegate?.shouldBufferSnapshot() == true {
             guard let data = toJSONData(event.toJSON()) else {
                 hedgeLog("Tried to buffer unserialisable PostHogEvent")
                 return

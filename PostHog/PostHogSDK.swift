@@ -160,6 +160,10 @@ let maxRetryDelay = 30.0
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }
 
+        /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
+        /// autocapture integration subscribes to keep them in the crash report, so a crash before the send doesn't lose them.
+        let onPendingReplayTouchesChanged = PostHogMulticastCallback<[String: Any]?>()
+
         /// Whether `optIn()` starts session replay: whether the app wants it, from `config.sessionReplay`
         /// and the app's last `startSessionRecording()`/`stopSessionRecording()` while opted in, so consent
         /// doesn't override a stop. Internal stops don't change it. Guarded by `setupLock`.
@@ -2036,7 +2040,8 @@ let maxRetryDelay = 30.0
         skipBuildProperties: Bool = false,
         propertyAllowlist: Set<String>? = nil,
         deduplicatePersonProperties: Bool = false,
-        aiLane: Bool = false
+        aiLane: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> String? {
         let buildSetup = currentSetupGeneration()
         guard let prepared = prepareCaptureEvent(
@@ -2060,7 +2065,8 @@ let maxRetryDelay = 30.0
             hedgeLog("PostHog event \(event) was built before the SDK was closed or set up again, so it was dropped")
             return nil
         }
-        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties)?
+        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties,
+                                  bypassReplayBuffer: bypassReplayBuffer)?
             .uuid.postHogUuidString
     }
 
@@ -2209,7 +2215,8 @@ let maxRetryDelay = 30.0
         _ prepared: PostHogEvent,
         aiLane: Bool,
         queues: CaptureQueues,
-        deduplicatePersonProperties: Bool = false
+        deduplicatePersonProperties: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> PostHogEvent? {
         guard let queue = queues.lane else {
             releaseClaimIfCarried(prepared)
@@ -2248,7 +2255,7 @@ let maxRetryDelay = 30.0
         // Session Replay has its own queue
         if isSnapshotEvent {
             releaseClaimIfCarried(posthogEvent)
-            queues.replay?.add(posthogEvent)
+            queues.replay?.add(posthogEvent, bypassBuffer: bypassReplayBuffer)
             onEventCaptured.invoke(posthogEvent)
             return queues.replay == nil ? nil : posthogEvent
         }

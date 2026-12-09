@@ -546,6 +546,142 @@
             }
         }
 
+        /// Every value the replay hands to the crash report, `nil` for a clear.
+        private final class CrashTouches {
+            private let lock = NSLock()
+            private var recorded: [[String: Any]?] = []
+            var values: [[String: Any]?] {
+                lock.withLock { recorded }
+            }
+
+            func record(_ value: [String: Any]?) {
+                lock.withLock { recorded.append(value) }
+            }
+        }
+
+        @Test("Pending touches are kept in the crash report until their batch is sent")
+        func pendingTouchesMirroredUntilSent() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                #expect(!integration.isBuffering)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                let first = Date()
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: first, window: UIWindow())
+                integration.handleApplicationEvent(event: TouchEvent(), date: first.addingTimeInterval(0.1), window: UIWindow())
+                await drainReplayQueue()
+
+                let mirrored = try #require(crashTouches.values.last ?? nil)
+                #expect(mirrored["$session_id"] as? String == session)
+                #expect(mirrored["distinct_id"] as? String == sut.getDistinctId())
+                #expect(mirrored["timestamp"] as? Int64 == first.toMillis())
+                #expect((mirrored["records"] as? [Any])?.count == 4)
+
+                await drainTouches(integration)
+                #expect(snapshots.touches.count == 4)
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+            }
+        }
+
+        @Test("Touches held back for the minimum duration are not put in the crash report")
+        func heldTouchesNotMirrored() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, _) = try makeSut()
+                defer { sut.close() }
+                sut.setSessionReplayMinimumDuration(600_000)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                #expect(integration.isBuffering)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                #expect(crashTouches.values.allSatisfy { $0 == nil })
+            }
+        }
+
+        @Test("Touches held back for the minimum duration are put in the crash report once the hold is released")
+        func heldTouchesMirroredWhenHoldReleased() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, _) = try makeSut()
+                defer { sut.close() }
+                sut.setSessionReplayMinimumDuration(600_000)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(crashTouches.values.isEmpty)
+
+                sut.setSessionReplayMinimumDuration(0)
+                await drainReplayQueue()
+
+                #expect(!integration.isBuffering)
+                let mirrored = try #require(crashTouches.values.last ?? nil)
+                #expect((mirrored["records"] as? [Any])?.count == 2)
+            }
+        }
+
+        @Test("Remote config turning replay off drops the pending touches and removes them from the crash report")
+        func remoteDisableClearsMirroredTouches() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("Resetting the user or ending the session drops the pending touches and removes them from the crash report",
+              arguments: [true, false])
+        func resetClearsMirroredTouches(reset: Bool) async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                if reset {
+                    sut.reset()
+                } else {
+                    sut.endSession()
+                }
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                await drainTouches(integration)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
         @Test("A replay queue from a later setup never shares an earlier queue's epoch")
         func replayQueueEpochsAreUniqueAcrossSetups() throws {
             let (first, _, _) = try makeSut()

@@ -1,5 +1,55 @@
 ## Next
 
+## 4.5.1
+
+### Patch Changes
+
+- 46a6e5f: Surveys no longer request feature flags themselves when remote config is cached and flags aren't, matching Android and React Native. With `preloadFeatureFlags` off, a survey integration installed after remote config loaded, for example after `optIn()`, shows flag-gated surveys only once the app loads flags, for example with `reloadFeatureFlags()`.
+
+## 4.5.0
+
+### Minor Changes
+
+- 8e2a97d: Add the `PostHogAI` library: pass `postHog:` when creating an Apple Foundation Models `LanguageModelSession` to capture its turns as `$ai_generation` events and its tool calls as `$ai_span` events, on iOS 27 and later.
+
+## 4.4.2
+
+### Patch Changes
+
+- 9feb12b: Surveys no longer request `/config` themselves when none is cached. With surveys on, no cache and no network, the SDK requested `/config` and `/flags` in a loop without a pause. Surveys now load when the SDK's own `/config` request succeeds, which it retries when the network comes back or the app becomes active.
+
+## 4.4.1
+
+### Patch Changes
+
+- bd5ebaf: Fix static text and images going blank after the device is locked and unlocked when session replay uses GPU capture: host layers whose drawing a capture shared are redrawn when the app returns to the foreground.
+
+## 4.4.0
+
+### Minor Changes
+
+- 338ac4a: Session replay now reports `$feature_flag_called` for the feature flags in v2 trigger groups, as it already does for the v1 linked flag. On iOS, this applies even when the app does not enable session replay, when the project's replay settings use a feature flag in a trigger group or as the linked flag. This reverses the 4.1.0 behaviour, where trigger groups sent no event. Each flag sends one event per value, whatever the number of groups that use it, and `sendFeatureFlagEvent` can turn it off. Under React Native, the JavaScript SDK now reports the linked flag, so the native SDK sends none for it. A user whose SDK evaluates a group flag now counts as exposed to an experiment on that flag. This adds one event per flag key and value on each app launch. The first report of a launch can carry a cached or bootstrapped value until the `/flags` response arrives.
+
+### Patch Changes
+
+- 017df5d: Prefix the two remaining x86_64-only libwebp symbols (`VP8YuvToRgb32_SSE41`, `VP8YuvToBgr32_SSE41`), which caused duplicate symbol link errors in x86_64 builds (Intel or universal macOS, x86_64 simulators) that also link another static libwebp.
+
+## 4.3.0
+
+### Minor Changes
+
+- d8383b3: Optional survey questions now disable Submit until answered and show a separate Skip button, including on questions that auto-submit. Skip submits the same empty response an empty Submit sent before. The Skip label comes from the new `skipButtonText` appearance field (default "Skip"), is translatable through `translations[lang].skipButtonText`, and is exposed on `PostHogDisplaySurveyAppearance`.
+  
+  UI tests that tap Submit (`posthog.survey.primary-action`) on an unanswered optional question need to tap Skip (`posthog.survey.skip-action`) instead.
+  
+  A whitespace-only "Other" answer no longer enables Submit, and blank text or empty choice lists (including ones a wrapper SDK such as Flutter passes in) are recorded as unanswered, so they no longer appear as responses or mark a dismissed survey as partially completed.
+
+## 4.2.10
+
+### Patch Changes
+
+- ce6276b: Request the remote config again when the network comes back or the app becomes active after the first request failed, so session replay starts on launches that began offline.
+
 ## 4.2.9
 
 ### Patch Changes

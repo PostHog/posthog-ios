@@ -216,7 +216,10 @@
         private static let initLayerClasses: Set<String> = ["UICABackdropLayer", "CABackdropLayer"]
         /// Private contents types safe to share, besides CGImage and IOSurface. Image-queue contents (CAMetalLayer,
         /// video) are excluded: handing them to a second renderer stops the on-screen layer from updating.
-        private static let shareablePrivateContentTypes: Set<String> = ["CAIOSurface", "CABackingStore"]
+        private static let shareablePrivateContentTypes: Set<String> = ["CAIOSurface", backingStoreType]
+        /// What a view or layer draws into. Core Animation can discard one shared with a mirror while the app is
+        /// suspended, without asking its layer to draw again (see `redrawSharedBackingStores`).
+        private static let backingStoreType = "CABackingStore"
         /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
         /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
         /// part of them can miss what moved there. A backing store is redrawn into a new buffer instead.
@@ -256,6 +259,9 @@
         private var failedKeys: Set<TargetKey> = []
         private var classInfoCache: [ObjectIdentifier: ClassInfo] = [:]
         private var shareableTypeIDs: [CFTypeID: Bool] = [:]
+        private var backingStoreTypeIDs: Set<CFTypeID> = []
+        /// Host layers whose backing store a mirror shared, held weakly.
+        private let sharedBackingStoreLayers = NSHashTable<CALayer>.weakObjects()
         private var shareableClasses: [ObjectIdentifier: Bool] = [:]
         private var placeholders: [TargetKey: CGImage] = [:]
         /// Main thread only.
@@ -393,6 +399,18 @@
             inlineMask.purgeTextCache()
             waiting.forEach { $0() }
         }
+
+        /// Main thread. Has every host layer whose backing store a mirror shared draw again. Core Animation can discard
+        /// a shared store while the app is suspended without marking its layer for display, and a layer that doesn't
+        /// redraw on its own (static text, an SVG) then stays blank on screen. Not done by `purge`: a memory warning
+        /// in the background would forget the layers before the app comes back.
+        func redrawSharedBackingStores() {
+            sharedBackingStoreLayers.allObjects.forEach { $0.setNeedsDisplay() }
+        }
+
+        #if TESTING
+            var sharedBackingStoreLayersForTesting: [CALayer] { sharedBackingStoreLayers.allObjects }
+        #endif
 
         // MARK: - Targets
 
@@ -604,8 +622,12 @@
                 copy.contentsScale = walk.scale
                 copy.contentsRect = Self.unitRect
                 copy.contentsCenter = Self.unitRect
-            } else if let contents = copy.contents, !isShareable(contents) {
-                copy.contents = nil
+            } else if let contents = copy.contents {
+                if !isShareable(contents) {
+                    copy.contents = nil
+                } else if backingStoreTypeIDs.contains(CFGetTypeID(contents as AnyObject)) {
+                    sharedBackingStoreLayers.add(source)
+                }
             }
 
             copyMask(of: source, to: copy, walk: &walk)
@@ -909,8 +931,10 @@
             let object = contents as AnyObject
             let typeID = CFGetTypeID(object)
             let shareableType = shareableTypeIDs[typeID] ?? {
+                let description = Self.privateTypeName(typeID)
                 let shareable = typeID == CGImage.typeID || typeID == IOSurfaceGetTypeID()
-                    || Self.privateTypeName(typeID).map(Self.shareablePrivateContentTypes.contains) ?? false
+                    || Self.shareablePrivateContentTypes.contains(description ?? "")
+                if description == Self.backingStoreType { backingStoreTypeIDs.insert(typeID) }
                 shareableTypeIDs[typeID] = shareable
                 return shareable
             }()

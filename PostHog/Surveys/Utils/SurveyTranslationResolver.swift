@@ -155,6 +155,8 @@
            description != appearance?.introScreenDescription { return true }
         if let buttonText = translation.introScreenButtonText,
            buttonText != appearance?.introScreenButtonText { return true }
+        if let skipText = translation.skipButtonText.nilIfBlank,
+           skipText != appearance?.skipButtonText { return true }
         return false
     }
 
@@ -183,4 +185,10 @@
 
     private let personPropertyLanguageKey = "language"
 
+    extension Optional where Wrapped == String {
+        var nilIfBlank: String? {
+            guard let self, !self.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return self
+        }
+    }
 #endif

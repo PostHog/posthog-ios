@@ -199,28 +199,11 @@
 
             let timestamp = sample.timeOrigin
 
-            var snapshotsData: [Any] = []
-
-            let requestsData = [sample.toDict()]
-            let payloadData: [String: Any] = ["requests": requestsData]
+            let payloadData: [String: Any] = ["requests": [sample.toDict()]]
             let pluginData: [String: Any] = ["plugin": "rrweb/network@1", "payload": payloadData]
+            let record: [String: Any] = ["type": 6, "data": pluginData, "timestamp": timestamp.toMillis()]
 
-            let data: [String: Any] = [
-                "type": 6,
-                "data": pluginData,
-                "timestamp": timestamp.toMillis(),
-            ]
-            snapshotsData.append(data)
-
-            postHog.capture(
-                "$snapshot",
-                properties: [
-                    "$snapshot_source": "mobile",
-                    "$snapshot_data": snapshotsData,
-                    "$session_id": sample.sessionId,
-                ],
-                timestamp: sample.timeOrigin
-            )
+            postHog.captureReplayEvents([record], sessionId: sample.sessionId, date: timestamp)
         }
     }
 #endif

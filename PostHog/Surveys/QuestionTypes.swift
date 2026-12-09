@@ -48,16 +48,19 @@
                             .stroke(appearance.borderColor, lineWidth: 1)
                     )
 
-                BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                BottomSection(
+                    label: question.buttonText ?? appearance.submitButtonText,
+                    isSubmitEnabled: canSubmit,
+                    onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                ) {
                     let resp = text.trimmingCharacters(in: .whitespaces)
                     onNextQuestion(resp.isEmpty ? nil : text)
                 }
-                .disabled(!canSubmit)
             }
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
+            if question.isOptional { return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             return !text.isEmpty
         }
 
@@ -143,10 +146,16 @@
                 }
 
                 if !question.skipSubmitButton {
-                    BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                    BottomSection(
+                        label: question.buttonText ?? appearance.submitButtonText,
+                        isSubmitEnabled: canSubmit,
+                        onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                    ) {
                         onNextQuestion(rating)
                     }
-                    .disabled(!canSubmit)
+                } else if question.isOptional {
+                    SkipSection { onNextQuestion(nil) }
+                        .padding(.bottom, 16)
                 }
             }
         }
@@ -161,8 +170,7 @@
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return rating != nil
+            rating != nil
         }
 
         private var scale: PostHogSurveyRatingScale {
@@ -197,10 +205,16 @@
                 )
 
                 if !question.shouldAutoSubmit {
-                    BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                    BottomSection(
+                        label: question.buttonText ?? appearance.submitButtonText,
+                        isSubmitEnabled: canSubmit,
+                        onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                    ) {
                         onNextQuestion(response)
                     }
-                    .disabled(!canSubmit)
+                } else if question.isOptional {
+                    SkipSection { onNextQuestion(nil) }
+                        .padding(.bottom, 16)
                 }
             }
         }
@@ -221,14 +235,13 @@
         private func response(for selectedChoices: Set<Int>) -> String? {
             guard let index = selectedChoices.first, question.choices.indices.contains(index) else { return nil }
             if index == openChoiceIndex(for: question) {
-                return openChoiceInput.trimmingCharacters(in: .whitespaces)
+                return openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             return question.choices[index]
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            selectedChoices.count == 1 && (hasOpenChoiceSelected ? !openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {
@@ -262,10 +275,13 @@
                     shuffleOptions: question.shuffleOptions
                 )
 
-                BottomSection(label: question.buttonText ?? appearance.submitButtonText) {
+                BottomSection(
+                    label: question.buttonText ?? appearance.submitButtonText,
+                    isSubmitEnabled: canSubmit,
+                    onSkip: question.isOptional ? { onNextQuestion(nil) } : nil
+                ) {
                     onNextQuestion(response)
                 }
-                .disabled(!canSubmit)
             }
         }
 
@@ -273,14 +289,13 @@
             let openIndex = openChoiceIndex(for: question)
             let resp = selectedChoices.sorted().compactMap { index -> String? in
                 guard index < question.choices.count else { return nil }
-                return index == openIndex ? openChoiceInput : question.choices[index]
+                return index == openIndex ? openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines) : question.choices[index]
             }
             return resp.isEmpty ? nil : resp
         }
 
         private var canSubmit: Bool {
-            if question.isOptional { return true }
-            return !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.isEmpty : true)
+            !selectedChoices.isEmpty && (hasOpenChoiceSelected ? !openChoiceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true)
         }
 
         private var hasOpenChoiceSelected: Bool {

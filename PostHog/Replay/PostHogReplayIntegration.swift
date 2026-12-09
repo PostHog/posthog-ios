@@ -66,6 +66,17 @@
         private var installedPlugins: [PostHogSessionReplayPlugin] = []
         // Touches that began inside an explicit mask. Main thread only.
         private var suppressedTouches = Set<ObjectIdentifier>()
+        // Replay records waiting to be sent as one `$snapshot`, see `bufferEvents`. Confined to dispatchQueue.
+        private var pendingEvents: [Any] = []
+        private var pendingEventsSessionId: String?
+        private var pendingEventsEpoch: Int?
+        private var pendingEventsDate: Date?
+        private var pendingEventsDeadline: DispatchTime = .now()
+        private var pendingEventsSend: DispatchWorkItem?
+        // Whether the pending records are in the crash report, see `mirrorPendingEvents`. Confined to dispatchQueue.
+        private var pendingEventsMirrored = false
+        // The session an explicit stop ended, whose pending records are still sent. Guarded by bufferingLock.
+        private var stoppedSessionId: String?
 
         private let screenshotRenderLock = NSLock()
         private var isScreenshotRenderInFlight = false
@@ -76,6 +87,8 @@
             lazy var gpuMirror = PostHogGPUMirrorCapture.shared
             /// Set while installed with GPU capture configured.
             private var memoryWarningObserver: NSObjectProtocol?
+            /// Set while installed with GPU capture configured.
+            private var willEnterForegroundObserver: NSObjectProtocol?
         #endif
 
         private let eventTriggersLock = NSLock()
@@ -102,6 +115,12 @@
         // after a failed attempt. Lets a buffer still awaiting after a failed first `/config` resolve from
         // a later flags reload.
         private var didResolveRemoteConfig: Bool = false
+        // For linked-flag recording, a `/config` only counts as a later one, whose flag-off is a genuine
+        // mid-session disable, once a flags load has followed a live `/config`. Until then the flag isn't
+        // fresh: a retried `/config` after a failed first one, or a surveys reload racing the first one,
+        // would otherwise stop recording that nothing restarts.
+        private var didApplyRemoteConfig: Bool = false
+        private var didLoadFlagsAfterRemoteConfig: Bool = false
 
         /**
          ### Mapping of SwiftUI Views to UIKit (up until iOS 18)
@@ -248,7 +267,7 @@
                 sessionIdChangedToken = postHog.sessionManager.onSessionIdChanged.subscribe { [weak self] in
                     self?.handleSessionChanged()
                 }
-                observeMemoryWarnings(postHog)
+                observeGPUCaptureNotifications(postHog)
 
                 start()
             }
@@ -342,12 +361,13 @@
                 // Recording is back on, so the stop no longer describes it: left set, the marker would
                 // keep a later sampled-out session from handing over to the next sampled-in one.
                 explicitlyStopped = false
+                stoppedSessionId = nil
                 hasPassedMinimumDuration = false
                 awaitingFirstRemoteConfig = awaiting
                 return true
             }
             if claimed {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             return claimed
         }
@@ -417,6 +437,7 @@
             let applicationLifecyclePublisher = DI.main.appLifecyclePublisher
             applicationBackgroundedToken = applicationLifecyclePublisher.onDidEnterBackground.subscribe { [weak self] in
                 self?.pauseAllPlugins()
+                self?.sendPendingEvents(flush: true)
             }
 
             // Start listening to application foreground events and resume all plugins
@@ -437,6 +458,8 @@
         /// holding `bufferingLock`: it re-enters `debugProperties()`.
         private func notifyRecordingStatusChanged() {
             guard let postHog else { return }
+            // Every recording-state change comes through here: a stop, a remote disable or a released hold.
+            revalidatePendingEvents()
 
             let key = Self.statusKey(debugProperties())
             let changed = statusNotifyLock.withLock { () -> Bool in
@@ -453,17 +476,25 @@
         /// forgets any manual start, so with `config.sessionReplay == false` nothing restarts until the app
         /// calls `start()` again. Internal stops call `stopRecording()` so a manual recording can resume.
         func stop() {
+            // `stop()` may hold the SDK's setup lock: reading the session only takes the session manager's own lock.
+            let sessionId = postHog?.sessionManager.getSessionId(readOnly: true)
             // One acquisition with the `isEnabled` flip: an automatic start claiming between the two
-            // would clear `explicitlyStopped` and then be stopped here with no marker left.
+            // would clear `explicitlyStopped` and then be stopped here with no marker left. Marking the stopped
+            // session in it too means a batch timer that runs before the final send below still keeps the
+            // records. Records of a session whose first remote config is pending would be cleared with its frames.
             let wasEnabled = bufferingLock.withLock { () -> Bool in
                 startedWithAutomaticDisabled = false
                 stoppedByReactNative = !isNotReactNative()
                 explicitlyStopped = true
                 let wasEnabled = isEnabled
                 isEnabled = false
+                stoppedSessionId = wasEnabled && !awaitingFirstRemoteConfig ? sessionId : nil
                 return wasEnabled
             }
-            if wasEnabled { tearDownRecording() }
+            if wasEnabled {
+                tearDownRecording()
+                sendPendingEvents(flush: true)
+            }
             // Also stops plugins installed while the recorder was off, which `tearDownRecording()` never sees.
             stopInstalledPlugins()
             notifyRecordingStatusChanged()
@@ -578,6 +609,8 @@
         /// sampling re-evaluation, and trigger state management.
         private func handleSessionChanged() {
             guard let postHog else { return }
+            // Also when the session ends: the pending touches belong to the old one.
+            revalidatePendingEvents()
 
             guard let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true) else {
                 return
@@ -656,7 +689,7 @@
             }
 
             // Clear any buffered events from previous session
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
         }
 
         private func shouldAwaitFirstRemoteConfig() -> Bool {
@@ -683,8 +716,10 @@
 
             // Mark the authoritative `/config` as resolved (lets the feature-flags path resolve the
             // buffer after a failed first attempt), remembering whether this was the first one.
+            let gatedOnLinkedFlag = postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false
             let wasFirstRemoteConfig = bufferingLock.withLock { () -> Bool in
-                let first = !didResolveRemoteConfig
+                let first = !didApplyRemoteConfig || (gatedOnLinkedFlag && !didLoadFlagsAfterRemoteConfig)
+                didApplyRemoteConfig = true
                 didResolveRemoteConfig = true
                 return first
             }
@@ -697,7 +732,7 @@
             // drop the whole session).
             let deferToFeatureFlags = wasFirstRemoteConfig
                 && (postHog?.config.preloadFeatureFlags ?? false)
-                && (postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false)
+                && gatedOnLinkedFlag
 
             if !deferToFeatureFlags {
                 resolveFirstRemoteConfigBuffer(flagActive: flagActive, droppedForMasking: droppedForMasking)
@@ -750,7 +785,7 @@
             if recordingPermitted, flagActive, isCurrentSessionSampledIn(), !shouldWaitForEventTriggers(), let replayQueue {
                 migrateBufferIfMinimumDurationMet(replayQueue)
             } else {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             notifyRecordingStatusChanged()
         }
@@ -809,6 +844,9 @@
         /// Only acts once a `/config` attempt has completed, so it never resolves from a
         /// pre-`/config` cache. The capturer self-gates on flag-off, so no stopRecording() is needed here.
         private func resolveBufferFromFeatureFlags() {
+            bufferingLock.withLock {
+                if didApplyRemoteConfig { didLoadFlagsAfterRemoteConfig = true }
+            }
             reevaluateTriggerGroups(respectExplicitStop: true)
             // A flags reload can activate a flag-conditioned group with a lower minimum.
             releaseHeldWindowIfDue()
@@ -898,8 +936,9 @@
             guard let sessionId = postHog.sessionManager.getSessionId(at: date) else {
                 return
             }
+            let epoch = postHog.replayQueue?.bufferEpoch
 
-            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak postHog = postHog] in
+            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak self, weak postHog = postHog] in
                 // captured weakly since integration may have uninstalled by now
                 guard let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
 
@@ -922,15 +961,165 @@
                     snapshotsData.append(data)
                 }
                 if !snapshotsData.isEmpty {
-                    postHog.capture(
-                        "$snapshot",
-                        properties: [
-                            "$snapshot_source": "mobile",
-                            "$snapshot_data": snapshotsData,
-                            "$session_id": sessionId,
-                        ],
-                        timestamp: date
-                    )
+                    self?.bufferEvents(snapshotsData, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog)
+                }
+            }
+        }
+
+        /// Sends rrweb records (console logs, network requests) as a replay `$snapshot` now, together with any
+        /// touches still waiting in the batch. Any thread. `date` is when they happened, and `sessionId` the session
+        /// they belong to. Not batched, so a log line or request doesn't wait in memory for up to the batch delay and
+        /// get lost if the app crashes meanwhile. Capture is still asynchronous: a crash immediately after the record,
+        /// such as in the request's own completion handler, can still lose it.
+        func captureEvents(_ records: [Any], sessionId: String, date: Date) {
+            let epoch = postHog?.replayQueue?.bufferEpoch
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
+                bufferEvents(records, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog, sendNow: true)
+            }
+        }
+
+        /// How long a batch waits for another record before it is sent (`idle`), and how long it can wait after
+        /// its first record (`max`), so a steady stream still sends regularly.
+        #if TESTING
+            static var batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #else
+            static let batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #endif
+        /// A batch is sent once it holds this many records, so a long stream of touches can't grow one event past
+        /// the upload size limit, where the queue drops it along with the touches in it.
+        static let maxBatchRecords = 100
+
+        /// Holds touches and sends them as one `$snapshot`, instead of one event per touch. The queue writes each
+        /// event to its own file, and touch-heavy use (Apple Pencil) would write thousands of them. Each record keeps
+        /// its own timestamp. A batch never mixes sessions or recording windows. Records still pending when their
+        /// session changes, their window is discarded, or remote config disallows them are dropped. `sendNow` adds
+        /// `records` and sends the batch right away instead of scheduling it. Dispatch queue only.
+        private func bufferEvents(_ records: [Any], sessionId: String, epoch: Int?, date: Date, postHog: PostHogSDK,
+                                  sendNow: Bool = false)
+        {
+            if pendingEventsSessionId != sessionId || pendingEventsEpoch != epoch {
+                sendBufferedEvents(postHog: postHog)
+            }
+            if pendingEvents.isEmpty {
+                pendingEventsSessionId = sessionId
+                pendingEventsEpoch = epoch
+                pendingEventsDate = date
+                pendingEventsDeadline = .now() + Self.batchDelays.max
+            }
+            pendingEvents.append(contentsOf: records)
+            if sendNow || pendingEvents.count >= Self.maxBatchRecords {
+                sendBufferedEvents(postHog: postHog)
+                return
+            }
+
+            pendingEventsSend?.cancel()
+            let send = DispatchWorkItem { [weak self, weak postHog] in
+                self?.sendBufferedEvents(postHog: postHog)
+            }
+            pendingEventsSend = send
+            Self.dispatchQueue.asyncAfter(deadline: min(.now() + Self.batchDelays.idle, pendingEventsDeadline), execute: send)
+            mirrorPendingEvents(postHog: postHog)
+        }
+
+        /// Hands the pending records (only touches: other records are sent at once) to the crash report, so a crash
+        /// before the batch is sent still delivers them on the next launch. Only records the send would keep, and
+        /// not while the recording is held back (minimum duration, first remote config), so a crashed session that
+        /// sent no frames doesn't get touches alone. Dispatch queue only.
+        private func mirrorPendingEvents(postHog: PostHogSDK) {
+            guard let sessionId = pendingEventsSessionId, let date = pendingEventsDate,
+                  pendingEventsEpoch == postHog.replayQueue?.bufferEpoch, !isBuffering,
+                  postHog.isRecordingReplay(in: sessionId)
+            else {
+                clearPendingEventsMirror(postHog: postHog)
+                return
+            }
+            pendingEventsMirrored = true
+            postHog.onPendingReplayTouchesChanged.invoke([
+                // The user the send would use: a reset that changes it also changes the session, which drops the batch.
+                "distinct_id": postHog.getDistinctId(),
+                "$session_id": sessionId,
+                "timestamp": date.toMillis(),
+                "records": pendingEvents,
+            ])
+        }
+
+        /// Re-checks the pending records after the recording state changed: drops them, and their copy in the crash
+        /// report, once the send would drop them (stopped, disallowed, window discarded), and copies them to the crash
+        /// report once a hold is released. Any thread.
+        private func revalidatePendingEvents() {
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog, let sessionId = pendingEventsSessionId else { return }
+                if isSendable(sessionId: sessionId, epoch: pendingEventsEpoch, postHog: postHog) {
+                    mirrorPendingEvents(postHog: postHog)
+                } else {
+                    sendBufferedEvents(postHog: postHog)
+                }
+            }
+        }
+
+        /// Whether a batch of `sessionId` recorded in `epoch` can still be sent. The replay queue decides from its
+        /// state on arrival, so a batch sent after its session stopped recording, changed, had its window discarded or
+        /// was disallowed by remote config would leak or land in the wrong buffer.
+        private func isSendable(sessionId: String, epoch: Int?, postHog: PostHogSDK) -> Bool {
+            guard epoch == postHog.replayQueue?.bufferEpoch else { return false }
+            let stopped = bufferingLock.withLock { stoppedSessionId }
+            let finalizesStop = sessionId == stopped
+                && postHog.sessionManager.getSessionId(readOnly: true) == sessionId
+                && postHog.remoteConfig?.isSessionReplayFlagActive() == true
+            return finalizesStop || postHog.isRecordingReplay(in: sessionId)
+        }
+
+        /// Discards the held replay window, and the pending records recorded in it.
+        private func discardReplayBuffer() {
+            replayQueue?.clearBuffer()
+            revalidatePendingEvents()
+        }
+
+        /// Dispatch queue only.
+        private func clearPendingEventsMirror(postHog: PostHogSDK?) {
+            guard pendingEventsMirrored else { return }
+            pendingEventsMirrored = false
+            postHog?.onPendingReplayTouchesChanged.invoke(nil)
+        }
+
+        /// Dispatch queue only.
+        private func sendBufferedEvents(postHog: PostHogSDK?) {
+            pendingEventsSend?.cancel()
+            pendingEventsSend = nil
+            let records = pendingEvents
+            let sessionId = pendingEventsSessionId
+            let epoch = pendingEventsEpoch
+            let date = pendingEventsDate
+            pendingEvents = []
+            pendingEventsSessionId = nil
+            pendingEventsEpoch = nil
+            pendingEventsDate = nil
+            // After the capture below, which queues the records, so a crash in between still has them in the report.
+            defer { clearPendingEventsMirror(postHog: postHog) }
+
+            guard let postHog, let sessionId, let date, !records.isEmpty,
+                  isSendable(sessionId: sessionId, epoch: epoch, postHog: postHog) else { return }
+            postHog.capture(
+                "$snapshot",
+                properties: [
+                    "$snapshot_source": "mobile",
+                    "$snapshot_data": records,
+                    "$session_id": sessionId,
+                ],
+                timestamp: date
+            )
+        }
+
+        /// Sends buffered records without waiting for the batch delay, then optionally flushes the replay queue,
+        /// which a stop or backgrounding flushes before this send lands. Any thread. Reads the SDK's replay queue,
+        /// not this integration's, which uninstall clears from another thread.
+        func sendPendingEvents(flush: Bool = false) {
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog else { return }
+                sendBufferedEvents(postHog: postHog)
+                if flush {
+                    postHog.replayQueue?.flush()
                 }
             }
         }
@@ -2111,7 +2300,7 @@
             }
 
             guard turnedOn, !isInitial else { return false }
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
             // The dropped frames carried the meta event and the last frame hash.
             resetViews()
             // An idle backoff must not delay the replacement opening frame.
@@ -2837,18 +3026,28 @@
             }
 
             /// Any thread. GPU capture's cached renderers are freed on memory warnings, not when recording stops: a new
-            /// session would only build them again.
-            func observeMemoryWarnings(_ postHog: PostHogSDK) {
+            /// session would only build them again. Coming back to the foreground redraws the host layers whose
+            /// backing stores a capture shared, which Core Animation may have discarded while the app was suspended.
+            func observeGPUCaptureNotifications(_ postHog: PostHogSDK) {
                 guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
                 memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                                object: nil, queue: .main)
                 { [weak self] _ in
                     self?.gpuMirror?.purge()
                 }
+                willEnterForegroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                                                     object: nil, queue: .main)
+                { [weak self] _ in
+                    self?.gpuMirror?.redrawSharedBackingStores()
+                }
             }
 
-            /// Any thread. Stops observing memory warnings and frees GPU capture's cached renderers, on main.
+            /// Any thread. Stops observing memory warnings and foregrounding, and frees GPU capture's cached renderers, on main.
             func releaseGPUCapture() {
+                if let observer = willEnterForegroundObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    willEnterForegroundObserver = nil
+                }
                 guard let observer = memoryWarningObserver else { return }
                 NotificationCenter.default.removeObserver(observer)
                 memoryWarningObserver = nil
@@ -3285,7 +3484,7 @@
 
             func prewarmGPUCapture(_: PostHogSDK) {}
 
-            func observeMemoryWarnings(_: PostHogSDK) {}
+            func observeGPUCaptureNotifications(_: PostHogSDK) {}
 
             func releaseGPUCapture() {}
         }

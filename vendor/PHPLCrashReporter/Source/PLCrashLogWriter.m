@@ -281,12 +281,6 @@ enum {
     PLCRASH_PROTO_CUSTOM_DATA_ID = 10,
 };
 
-static void plprotobuf_cbinary_data_init (PLProtobufCBinaryData *data, const void *pointer, size_t len) {
-    data->data = malloc(len);
-    memcpy(data->data , pointer, len);
-    data->len = len;
-}
-
 static void plprotobuf_cbinary_data_string_init (PLProtobufCBinaryData *data, const char *value) {
     data->data = (void *)value;
     data->len = value ? strlen(value) : 0;
@@ -541,14 +535,27 @@ void plcrash_log_writer_set_exception (plcrash_log_writer_t *writer, NSException
  * @warning This function is not async safe, and must be called outside of a signal handler.
  */
 void plcrash_log_writer_set_custom_data (plcrash_log_writer_t *writer, NSData *custom_data) {
-    /* If there is already user data, delete it */
-    if (writer->custom_data.data) {
-        plprotobuf_cbinary_data_free(&writer->custom_data);
+    /* PostHog: the crash writer can run while this thread is suspended at any instruction here, and then reads
+     * (data, len). Copy into a new buffer first, publish it so that reader sees the old pair, an empty one (len 0)
+     * or the new pair, and free the old buffer only once the new one is published. Upstream freed the old buffer
+     * before copying, so the report could read freed (possibly unmapped) memory. */
+    void *old_data = writer->custom_data.data;
+    void *new_data = NULL;
+    size_t new_len = 0;
+    if (custom_data != nil && custom_data.length > 0) {
+        new_data = malloc(custom_data.length);
+        if (new_data != NULL) {
+            memcpy(new_data, custom_data.bytes, custom_data.length);
+            new_len = custom_data.length;
+        }
     }
 
-    /* Save the user data */
-    if (custom_data != nil) {
-        plprotobuf_cbinary_data_init(&writer->custom_data, custom_data.bytes, custom_data.length);
+    __atomic_store_n(&writer->custom_data.len, (size_t) 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&writer->custom_data.data, new_data, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&writer->custom_data.len, new_len, __ATOMIC_SEQ_CST);
+
+    if (old_data != NULL) {
+        free(old_data);
     }
 }
 

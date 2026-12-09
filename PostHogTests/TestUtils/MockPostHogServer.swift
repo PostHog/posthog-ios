@@ -18,6 +18,11 @@ class MockPostHogServer {
     private var recordedLogsRequests = [URLRequest]()
     private var recordedFlagsRequests = [URLRequest]()
     private var recordedAiRequests = [URLRequest]()
+    private var recordedConfigRequestCount = 0
+
+    var configRequestCount: Int {
+        requestsLock.withLock { recordedConfigRequestCount }
+    }
 
     var batchRequests: [URLRequest] {
         get { requestsLock.withLock { recordedBatchRequests } }
@@ -513,6 +518,7 @@ class MockPostHogServer {
         })
 
         stubDescriptors.append(stub(condition: pathEndsWith("/config")) { _ in
+            self.requestsLock.withLock { self.recordedConfigRequestCount += 1 }
             if self.return500 {
                 return HTTPStubsResponse(jsonObject: [], statusCode: 500, headers: nil)
             }
@@ -653,6 +659,7 @@ class MockPostHogServer {
         snapshotRequests = []
         logsRequests = []
         flagsRequests = []
+        recordedConfigRequestCount = 0
         aiRequests = []
         aiResponseHandler = nil
         pushSubscriptionRequests = []

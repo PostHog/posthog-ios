@@ -2665,6 +2665,56 @@
             #expect(!mirror.needsPrewarm(for: window.bounds.size, scale: 1))
         }
 
+        @Test("Coming back to the foreground redraws the host layers whose backing stores a capture shared, even after a purge")
+        func foregroundRedrawsSharedBackingStores() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, _) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            let image = UIImageView(frame: CGRect(x: 80, y: 20, width: 40, height: 40))
+            image.image = Self.solidImage(.blue)
+            window.addSubview(drawn)
+            window.addSubview(image)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let contents = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: contents) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.release()
+            #expect(mirror.sharedBackingStoreLayersForTesting.contains { $0 === drawn.layer })
+            #expect(!mirror.sharedBackingStoreLayersForTesting.contains { $0 === image.layer })
+            #expect(!drawn.layer.needsDisplay())
+
+            // Suspended apps often get a memory warning before they come back.
+            NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            #expect(drawn.layer.needsDisplay())
+        }
+
+        @Test("Uninstalling stops redrawing shared backing stores on foreground")
+        func uninstallStopsForegroundRedraw() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, _) = try makeSut()
+            integration.gpuMirror = mirror
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.release()
+            try #require(mirror.sharedBackingStoreLayersForTesting.contains { $0 === drawn.layer })
+
+            sut.close()
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            #expect(!drawn.layer.needsDisplay())
+        }
+
         @Test("Purging frees the cached renderers, so the next capture at that size builds its renderer again")
         func purgeFreesRenderers() async throws {
             let mirror = try makeMirror()

@@ -1773,3 +1773,131 @@
         }
     }
 #endif
+
+#if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+    import Foundation
+    @_spi(PostHogInternal) @testable import PostHog
+    import Testing
+
+    // https://github.com/PostHog/posthog-android/issues/1037
+    @Suite("Session Replay after a failed first remote config", .serialized, .resetsGlobalState)
+    final class PostHogSessionReplayFailedFirstRemoteConfigTests {
+        let server = MockPostHogServer()
+        let lifecycle = MockApplicationLifecyclePublisher()
+
+        init() {
+            DI.main.appLifecyclePublisher = lifecycle
+            server.returnReplay = true
+            server.start()
+        }
+
+        deinit {
+            server.stop()
+            DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared
+        }
+
+        @Test("replay starts when the app comes to the foreground after a failed first remote config")
+        func replayStartsOnForeground() async {
+            server.return500 = true
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.remoteConfig?.hasRemoteConfigRetryPending == true }
+            #expect(!sut.isSessionReplayActive())
+
+            server.return500 = false
+            lifecycle.simulateAppDidBecomeActive()
+            await waitUntil { sut.isSessionReplayActive() }
+
+            #expect(sut.isSessionReplayActive())
+        }
+
+        @Test("linked-flag replay starts when the app comes to the foreground after a failed first remote config")
+        func replayStartsOnForegroundLinkedFlag() async {
+            server.return500 = true
+            server.returnReplayWithVariant = true
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.remoteConfig?.hasRemoteConfigRetryPending == true }
+            // setup() normally runs on the main thread, so replay hears the failed first load.
+            sut.remoteConfig?.onFeatureFlagsLoaded.invoke(nil)
+            #expect(!sut.isSessionReplayActive())
+
+            server.return500 = false
+            lifecycle.simulateAppDidBecomeActive()
+            await waitUntil { sut.remoteConfig?.isSessionReplayFlagActive() == true }
+            await waitUntil(timeout: 2) { sut.isSessionReplayActive() }
+
+            #expect(sut.remoteConfig?.isSessionReplayFlagActive() == true)
+            #expect(sut.isSessionReplayActive())
+        }
+
+        @Test("a second remote config before the flags load doesn't stop linked-flag replay")
+        func secondRemoteConfigBeforeFlagsKeepsLinkedFlagReplay() async {
+            server.return500 = true
+            server.returnReplayWithVariant = true
+            server.flagsResponseDelay = 0.5
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.remoteConfig?.hasRemoteConfigRetryPending == true }
+            sut.remoteConfig?.onFeatureFlagsLoaded.invoke(nil)
+
+            server.return500 = false
+            lifecycle.simulateAppDidBecomeActive()
+            await waitUntil { sut.remoteConfig?.getRemoteConfig() != nil }
+            await withCheckedContinuation { continuation in
+                sut.remoteConfig?.reloadRemoteConfig { _ in continuation.resume() }
+            }
+            await waitUntil(timeout: 3) { sut.isSessionReplayActive() }
+
+            #expect(sut.isSessionReplayActive())
+        }
+
+        @Test("a remote config after the flags load still stops linked-flag replay")
+        func remoteConfigAfterFlagsStopsLinkedFlagReplay() async throws {
+            server.returnReplayWithVariant = true
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            #if !SWIFT_PACKAGE || Surveys
+                config.surveys = false
+            #endif
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            PostHogReplayIntegration.clearInstalls()
+            let sut = PostHogSDK.with(config)
+            defer { sut.close() }
+            await waitUntil { sut.isSessionReplayActive() && sut.remoteConfig?.getRemoteConfig() != nil }
+            let integration = try #require(sut.getReplayIntegration())
+
+            integration.applyRemoteConfig(remoteConfig: nil)
+            sut.remoteConfig?.onFeatureFlagsLoaded.invoke(nil)
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+            integration.applyRemoteConfig(remoteConfig: nil)
+
+            #expect(integration.isActive() == false)
+        }
+    }
+#endif

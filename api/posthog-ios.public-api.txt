@@ -138,6 +138,7 @@ PostHog | PostHogDisplaySurveyAppearance.placeholder | property | let placeholde
 PostHog | PostHogDisplaySurveyAppearance.position | property | let position: String? | s:7PostHog0aB23DisplaySurveyAppearanceC8positionSSSgvp
 PostHog | PostHogDisplaySurveyAppearance.ratingButtonActiveColor | property | let ratingButtonActiveColor: String? | s:7PostHog0aB23DisplaySurveyAppearanceC23ratingButtonActiveColorSSSgvp
 PostHog | PostHogDisplaySurveyAppearance.ratingButtonColor | property | let ratingButtonColor: String? | s:7PostHog0aB23DisplaySurveyAppearanceC17ratingButtonColorSSSgvp
+PostHog | PostHogDisplaySurveyAppearance.skipButtonText | property | let skipButtonText: String? | s:7PostHog0aB23DisplaySurveyAppearanceC14skipButtonTextSSSgvp
 PostHog | PostHogDisplaySurveyAppearance.submitButtonColor | property | let submitButtonColor: String? | s:7PostHog0aB23DisplaySurveyAppearanceC17submitButtonColorSSSgvp
 PostHog | PostHogDisplaySurveyAppearance.submitButtonText | property | let submitButtonText: String? | s:7PostHog0aB23DisplaySurveyAppearanceC16submitButtonTextSSSgvp
 PostHog | PostHogDisplaySurveyAppearance.submitButtonTextColor | property | let submitButtonTextColor: String? | s:7PostHog0aB23DisplaySurveyAppearanceC21submitButtonTextColorSSSgvp

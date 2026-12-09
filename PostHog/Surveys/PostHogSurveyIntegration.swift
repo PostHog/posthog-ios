@@ -598,10 +598,10 @@
                 )
 
                 let stored = setActiveSurveyResponseLocked(id: questionId, index: index, response: response, nextQuestion: nextSurveyQuestion)
+                let shouldSendEvent = isCompleted || (activeSurvey.enablePartialResponses == true && surveyHasResponses(stored.responses))
 
                 return (nextSurveyQuestion, { [weak self] in
-                    // send event if needed
-                    if activeSurvey.enablePartialResponses == true || isCompleted {
+                    if shouldSendEvent {
                         self?.sendSurveySentEvent(
                             survey: activeSurvey, responses: stored.responses, submissionId: submissionId,
                             isCompleted: isCompleted, language: shownLanguage,

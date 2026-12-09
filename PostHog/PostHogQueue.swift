@@ -594,7 +594,7 @@ class PostHogQueue<Record> {
             let retryIds = self.isFlushingLock.withLock { self.retryEntryIds }
             if !retryIds.isEmpty {
                 if !fatal, let retry = self.fileQueue.peekEntries(ids: retryIds) {
-                    self.consume(retry, from: 0, fatal: fatal, completion: completion)
+                    self.consume(retry, from: 0, window: nil, fatal: fatal, completion: completion)
                     return
                 }
                 self.isFlushingLock.withLock { self.retryEntryIds = [] }
@@ -602,20 +602,27 @@ class PostHogQueue<Record> {
 
             // Bound this flush to its original FIFO window, including across
             // replay boundaries. Concurrent appends belong to a later flush.
-            // A byte-limited endpoint reads about one batch, not the whole window.
-            let entries = self.fileQueue.peekEntries(count, maxBytes: self.endpoint.maxBatchBytes)
-            self.consume(entries, from: 0, fatal: fatal, completion: completion)
+            let window = self.fileQueue.peekIds(count)
+            self.consume(self.readWindow(window), from: 0, window: window, fatal: fatal, completion: completion)
         }
     }
 
-    /// Called on `dispatchQueue`, with the flush claimed for the entire window.
+    /// Reads the window's entries that are still queued. A byte-limited endpoint reads
+    /// about one batch, not the whole window, so large records aren't all held in memory.
+    private func readWindow(_ window: [String]) -> [PostHogFileBackedQueue.Entry] {
+        fileQueue.peekEntries(window.count, maxBytes: endpoint.maxBatchBytes, among: Set(window))
+    }
+
+    /// Called on `dispatchQueue`, with the flush claimed for the entire window. `window` is the
+    /// flush's FIFO window, read again after `entries` are sent; `nil` sends only `entries`.
     private func consume(_ entries: [PostHogFileBackedQueue.Entry], from start: Int,
+                         window: [String]?, continuing: Bool = false,
                          fatal: Bool,
                          completion: @escaping (PostHogConsumerPayload<Record>) -> Void)
     {
         // `stop()` allows the already in-flight request to finish, but a
         // completed prefix must not start another upload after SDK shutdown.
-        let stoppedBetweenPrefixes = start > 0 && timerLock.withLock { stopped }
+        let stoppedBetweenPrefixes = (start > 0 || continuing) && timerLock.withLock { stopped }
         guard !stoppedBetweenPrefixes, pauseReason(ignoringBackoff: fatal) == nil else {
             endFlush(retryIds: nil, succeeded: false)
             return
@@ -659,11 +666,8 @@ class PostHogQueue<Record> {
             if success, !selectedIds.isEmpty {
                 self.fileQueue.remove(ids: selectedIds)
                 hedgeLog("Completed!")
-            }
-
-            if success, nextIndex < entries.count {
                 self.dispatchQueue.async { [weak self] in
-                    self?.consume(entries, from: nextIndex, fatal: fatal, completion: completion)
+                    self?.consumeNext(entries, from: nextIndex, window: window, fatal: fatal, completion: completion)
                 }
             } else {
                 finishFlush([], success)
@@ -686,6 +690,23 @@ class PostHogQueue<Record> {
         }, completeRetrying: {
             finishFlush(selectedIds, false)
         }))
+    }
+
+    /// Called on `dispatchQueue` after a request succeeds: sends the rest of `entries`, or reads
+    /// the rest of `window`, about one batch at a time.
+    private func consumeNext(_ entries: [PostHogFileBackedQueue.Entry], from next: Int,
+                             window: [String]?, fatal: Bool,
+                             completion: @escaping (PostHogConsumerPayload<Record>) -> Void)
+    {
+        // A byte-limited read ends past the batch it was sized for, so it reads the window
+        // again rather than send what's left of the read on its own.
+        if next < entries.count, window == nil || endpoint.maxBatchBytes == nil {
+            consume(entries, from: next, window: window, fatal: fatal, completion: completion)
+        } else if let window, case let rest = readWindow(window), !rest.isEmpty {
+            consume(rest, from: 0, window: window, continuing: true, fatal: fatal, completion: completion)
+        } else {
+            endFlush(retryIds: [], succeeded: true)
+        }
     }
 
     /// Releases the flush claim and runs the waiters. `retryIds` replaces the request to retry;

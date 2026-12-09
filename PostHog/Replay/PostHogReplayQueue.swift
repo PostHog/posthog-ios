@@ -15,10 +15,29 @@ class PostHogReplayQueue {
 
     private let bufferLock = NSLock()
     private var bufferedMaskingGeneration: Int?
+    private var epoch = PostHogReplayQueue.nextEpoch()
 
-    weak var bufferDelegate: PostHogReplayBufferDelegate? {
-        // A generation only means something to the delegate that issued it.
-        didSet { bufferLock.withLock { bufferedMaskingGeneration = nil } }
+    // Shared by every queue, so a replacement queue (after close() and setup()) never repeats an earlier epoch.
+    private static let epochLock = NSLock()
+    private static var lastEpoch = 0
+    private static func nextEpoch() -> Int {
+        epochLock.withLock {
+            lastEpoch += 1
+            return lastEpoch
+        }
+    }
+
+    // Uninstall clears the delegate on another thread while flushes and adds read it, so it has its own lock;
+    // bufferLock can't guard it because the delegate is read while bufferLock is held.
+    private let delegateLock = NSLock()
+    private weak var _bufferDelegate: PostHogReplayBufferDelegate?
+    var bufferDelegate: PostHogReplayBufferDelegate? {
+        get { delegateLock.withLock { _bufferDelegate } }
+        set {
+            delegateLock.withLock { _bufferDelegate = newValue }
+            // A generation only means something to the delegate that issued it.
+            bufferLock.withLock { bufferedMaskingGeneration = nil }
+        }
     }
 
     #if TESTING
@@ -29,6 +48,12 @@ class PostHogReplayQueue {
     /// The time span of buffered snapshots (oldest to newest).
     var bufferDuration: TimeInterval? {
         bufferQueue.bufferDuration
+    }
+
+    /// Changes each time the buffer is cleared and differs between queues, so events held elsewhere can tell their
+    /// recording window was discarded or belongs to another setup.
+    var bufferEpoch: Int {
+        bufferLock.withLock { epoch }
     }
 
     /// Number of events currently in the buffer.
@@ -165,6 +190,7 @@ class PostHogReplayQueue {
     func clearBuffer() {
         let removed: [String] = bufferLock.withLock {
             bufferedMaskingGeneration = nil
+            epoch = Self.nextEpoch()
             return bufferQueue.removeAll()
         }
         performBufferOperation { [bufferQueue] in
@@ -188,6 +214,7 @@ class PostHogReplayQueue {
         bufferLock.withLock {
             bufferQueue.clear()
             bufferedMaskingGeneration = nil
+            epoch = Self.nextEpoch()
         }
     }
 }

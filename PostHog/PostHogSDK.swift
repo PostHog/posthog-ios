@@ -154,6 +154,11 @@ let maxRetryDelay = 30.0
             set { setupLock.withLock { _replayIntegration = newValue } }
         }
 
+        /// Adds replay plugin records to the next batched `$snapshot`. Dropped when replay isn't installed.
+        func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
+            replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
+        }
+
         /// Whether `optIn()` starts session replay: whether the app wants it, from `config.sessionReplay`
         /// and the app's last `startSessionRecording()`/`stopSessionRecording()` while opted in, so consent
         /// doesn't override a stop. Internal stops don't change it. Guarded by `setupLock`.

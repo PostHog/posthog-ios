@@ -111,7 +111,6 @@
     @Suite("Replay GPU capture", .serialized)
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
-        /// Keeps the GPU encode queue busy for a moment, so an encode queued now waits behind it.
         /// Holds the encode queue until the next `drainGPUEncodes`, so work queued behind it runs after the drain. A fixed sleep
         /// let a slow runner reach the drain only after the queued encode had already run.
         private func holdEncodeQueue() {

@@ -960,13 +960,15 @@
             }
         }
 
-        /// Adds rrweb records (console logs, network requests) to the next replay `$snapshot`. Any thread.
-        /// `date` is when they happened, and `sessionId` the session they belong to.
+        /// Sends rrweb records (console logs, network requests) as a replay `$snapshot` now, together with any
+        /// touches still waiting in the batch. Any thread. `date` is when they happened, and `sessionId` the session
+        /// they belong to. Not batched: the log line or request just before a crash, often one whose response crashes
+        /// the app in its completion handler, is the one needed to debug it, and a batch is lost with the crash.
         func captureEvents(_ records: [Any], sessionId: String, date: Date) {
             let epoch = postHog?.replayQueue?.bufferEpoch
             Self.dispatchQueue.async { [weak self] in
                 guard let self, let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
-                bufferEvents(records, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog)
+                bufferEvents(records, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog, sendNow: true)
             }
         }
 
@@ -977,16 +979,18 @@
         #else
             static let batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
         #endif
-        /// A batch is sent once it holds this many records, so a burst of logs or requests can't grow one event past
+        /// A batch is sent once it holds this many records, so a long stream of touches can't grow one event past
         /// the upload size limit, where the queue drops it along with the touches in it.
         static let maxBatchRecords = 100
 
-        /// Holds records and sends them as one `$snapshot`, instead of one event per touch, log line or request.
-        /// The queue writes each event to its own file, and touch-heavy use (Apple Pencil) or chatty logging would
-        /// write thousands of them. Each record keeps its own timestamp. A batch never mixes sessions or recording
-        /// windows. Records still pending when their session changes, their window is discarded, or remote config
-        /// disallows them are dropped. Dispatch queue only.
-        private func bufferEvents(_ records: [Any], sessionId: String, epoch: Int?, date: Date, postHog: PostHogSDK) {
+        /// Holds touches and sends them as one `$snapshot`, instead of one event per touch. The queue writes each
+        /// event to its own file, and touch-heavy use (Apple Pencil) would write thousands of them. Each record keeps
+        /// its own timestamp. A batch never mixes sessions or recording windows. Records still pending when their
+        /// session changes, their window is discarded, or remote config disallows them are dropped. `sendNow` adds
+        /// `records` and sends the batch right away instead of scheduling it. Dispatch queue only.
+        private func bufferEvents(_ records: [Any], sessionId: String, epoch: Int?, date: Date, postHog: PostHogSDK,
+                                  sendNow: Bool = false)
+        {
             if pendingEventsSessionId != sessionId || pendingEventsEpoch != epoch {
                 sendBufferedEvents(postHog: postHog)
             }
@@ -997,7 +1001,7 @@
                 pendingEventsDeadline = .now() + Self.batchDelays.max
             }
             pendingEvents.append(contentsOf: records)
-            if pendingEvents.count >= Self.maxBatchRecords {
+            if sendNow || pendingEvents.count >= Self.maxBatchRecords {
                 sendBufferedEvents(postHog: postHog)
                 return
             }

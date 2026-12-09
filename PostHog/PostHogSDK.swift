@@ -154,7 +154,8 @@ let maxRetryDelay = 30.0
             set { setupLock.withLock { _replayIntegration = newValue } }
         }
 
-        /// Adds replay plugin records to the next batched `$snapshot`. Dropped when replay isn't installed.
+        /// Sends replay plugin records as a `$snapshot` now, with any touches still batched. Dropped when replay
+        /// isn't installed.
         func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }

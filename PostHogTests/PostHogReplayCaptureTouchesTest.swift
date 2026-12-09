@@ -607,6 +607,52 @@
             }
         }
 
+        @Test("Touches held back for the minimum duration are put in the crash report once the hold is released")
+        func heldTouchesMirroredWhenHoldReleased() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, _) = try makeSut()
+                defer { sut.close() }
+                sut.setSessionReplayMinimumDuration(600_000)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(crashTouches.values.isEmpty)
+
+                sut.setSessionReplayMinimumDuration(0)
+                await drainReplayQueue()
+
+                #expect(!integration.isBuffering)
+                let mirrored = try #require(crashTouches.values.last ?? nil)
+                #expect((mirrored["records"] as? [Any])?.count == 2)
+            }
+        }
+
+        @Test("Remote config turning replay off drops the pending touches and removes them from the crash report")
+        func remoteDisableClearsMirroredTouches() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
         @Test("A replay queue from a later setup never shares an earlier queue's epoch")
         func replayQueueEpochsAreUniqueAcrossSetups() throws {
             let (first, _, _) = try makeSut()

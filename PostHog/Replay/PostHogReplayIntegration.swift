@@ -367,7 +367,7 @@
                 return true
             }
             if claimed {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             return claimed
         }
@@ -458,6 +458,8 @@
         /// holding `bufferingLock`: it re-enters `debugProperties()`.
         private func notifyRecordingStatusChanged() {
             guard let postHog else { return }
+            // Every recording-state change comes through here: a stop, a remote disable or a released hold.
+            revalidatePendingEvents()
 
             let key = Self.statusKey(debugProperties())
             let changed = statusNotifyLock.withLock { () -> Bool in
@@ -685,7 +687,7 @@
             }
 
             // Clear any buffered events from previous session
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
         }
 
         private func shouldAwaitFirstRemoteConfig() -> Bool {
@@ -781,7 +783,7 @@
             if recordingPermitted, flagActive, isCurrentSessionSampledIn(), !shouldWaitForEventTriggers(), let replayQueue {
                 migrateBufferIfMinimumDurationMet(replayQueue)
             } else {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             notifyRecordingStatusChanged()
         }
@@ -1038,6 +1040,38 @@
             ])
         }
 
+        /// Re-checks the pending records after the recording state changed: drops them, and their copy in the crash
+        /// report, once the send would drop them (stopped, disallowed, window discarded), and copies them to the crash
+        /// report once a hold is released. Any thread.
+        private func revalidatePendingEvents() {
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog, let sessionId = pendingEventsSessionId else { return }
+                if isSendable(sessionId: sessionId, epoch: pendingEventsEpoch, postHog: postHog) {
+                    mirrorPendingEvents(postHog: postHog)
+                } else {
+                    sendBufferedEvents(postHog: postHog)
+                }
+            }
+        }
+
+        /// Whether a batch of `sessionId` recorded in `epoch` can still be sent. The replay queue decides from its
+        /// state on arrival, so a batch sent after its session stopped recording, changed, had its window discarded or
+        /// was disallowed by remote config would leak or land in the wrong buffer.
+        private func isSendable(sessionId: String, epoch: Int?, postHog: PostHogSDK) -> Bool {
+            guard epoch == postHog.replayQueue?.bufferEpoch else { return false }
+            let stopped = bufferingLock.withLock { stoppedSessionId }
+            let finalizesStop = sessionId == stopped
+                && postHog.sessionManager.getSessionId(readOnly: true) == sessionId
+                && postHog.remoteConfig?.isSessionReplayFlagActive() == true
+            return finalizesStop || postHog.isRecordingReplay(in: sessionId)
+        }
+
+        /// Discards the held replay window, and the pending records recorded in it.
+        private func discardReplayBuffer() {
+            replayQueue?.clearBuffer()
+            revalidatePendingEvents()
+        }
+
         /// Dispatch queue only.
         private func clearPendingEventsMirror(postHog: PostHogSDK?) {
             guard pendingEventsMirrored else { return }
@@ -1060,16 +1094,8 @@
             // After the capture below, which queues the records, so a crash in between still has them in the report.
             defer { clearPendingEventsMirror(postHog: postHog) }
 
-            // The replay queue decides from its state on arrival, so a batch sent after its session stopped
-            // recording, changed, had its window discarded or was disallowed by remote config would leak or land
-            // in the wrong buffer.
             guard let postHog, let sessionId, let date, !records.isEmpty,
-                  epoch == postHog.replayQueue?.bufferEpoch else { return }
-            let stopped = bufferingLock.withLock { stoppedSessionId }
-            let finalizesStop = sessionId == stopped
-                && postHog.sessionManager.getSessionId(readOnly: true) == sessionId
-                && postHog.remoteConfig?.isSessionReplayFlagActive() == true
-            guard finalizesStop || postHog.isRecordingReplay(in: sessionId) else { return }
+                  isSendable(sessionId: sessionId, epoch: epoch, postHog: postHog) else { return }
             postHog.capture(
                 "$snapshot",
                 properties: [
@@ -2270,7 +2296,7 @@
             }
 
             guard turnedOn, !isInitial else { return false }
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
             // The dropped frames carried the meta event and the last frame hash.
             resetViews()
             // An idle backoff must not delay the replacement opening frame.

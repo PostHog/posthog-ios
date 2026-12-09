@@ -3933,7 +3933,7 @@
         /// Builds a frame of `window`, runs `afterBuild`, then collects its masks from the frame's records, edited by
         /// `edit`, and live.
         private func walk(_ window: UIWindow, afterBuild: () -> Void = {},
-                          editing edit: (inout [PostHogReplayIntegration.ViewRecord]) -> Void = { _ in },
+                          editing edit: (inout [PostHogReplayIntegration.ViewRecord]) throws -> Void = { _ in },
                           records otherRecords: [PostHogReplayIntegration.ViewRecord]? = nil) throws -> Walked
         {
             window.layoutIfNeeded()
@@ -3943,7 +3943,7 @@
             defer { frame.release() }
             afterBuild()
             var records = try otherRecords ?? #require(frame.viewRecords)
-            edit(&records)
+            try edit(&records)
             let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
             let guardFallbacks = PostHogReplayIntegration.ViewReplay.guardFallbacksForTesting
             let replayed = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
@@ -4102,6 +4102,28 @@
             })
             #expect(walked.guardFallbacks == 1)
             #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a visible view whose record says skipped is walked live, so its mask is still collected")
+        func skippedRecordOfAVisibleView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a skipped record whose view is hidden in this capture stays out of the masks")
+        func skippedRecordOfAHiddenView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, afterBuild: { tree.first.isHidden = true }, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.second)])
             #expect(walked.replay == walked.live)
         }
 

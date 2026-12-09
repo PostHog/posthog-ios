@@ -1552,7 +1552,7 @@
         {
             if let replay {
                 if replay.childrenMatchSubviews() {
-                    // Skipped records are the subviews the loop below leaves out.
+                    // Skipped records are checked again with the live loop's rule and walked live.
                     let records = replay.records
                     var next = records[replay.index].firstChild
                     while next >= 0 {
@@ -1560,11 +1560,9 @@
                         next = records[index].nextSibling
                         let child = records[index].view
                         switch records[index].walk {
-                        case .skipped:
-                            continue
                         case .replayed:
                             findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates, ViewReplay(records: records, index: index))
-                        case .live:
+                        case .skipped, .live:
                             if !child.isVisibleForMasking() || isCulled(child.layer, culled) { continue }
                             findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates)
                         }
@@ -3147,7 +3145,8 @@
         enum ViewRecordWalk {
             /// Visits it, then its children from the records.
             case replayed
-            /// Skips it with its subtree: the mirror culled it, or it isn't visible for masking.
+            /// The mirror culled it or found it not visible for masking when it walked: the mask walk checks it again and
+            /// visits it live if it's now visible and not culled in this capture.
             case skipped
             /// Visits it and its subtree live: the mirror didn't walk under its layer.
             case live

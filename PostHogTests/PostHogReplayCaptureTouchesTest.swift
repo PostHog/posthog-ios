@@ -557,46 +557,64 @@
             #expect(second.replayQueue?.bufferEpoch != firstEpoch)
         }
 
-        @Test("Console and network records are sent in the same batch as touches")
-        func pluginRecordsAreBatched() async throws {
+        /// The rrweb plugin of each record in the first `$snapshot`, `nil` for touches.
+        private func firstPostPlugins(_ snapshots: ReplaySnapshots) -> [String?]? {
+            snapshots.posts.first?.data.map { ($0["data"] as? [String: Any])?["plugin"] as? String }
+        }
+
+        @Test("A console log is sent without the batch delay, with the touches already waiting")
+        func consoleRecordSendsBatchNow() async throws {
             try await withTouchBatchDelays(idle: 60, max: 60) {
                 let (sut, integration, snapshots) = try makeSut()
                 defer { sut.close() }
                 let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
-                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
-                sut.captureReplayEvents([log], sessionId: session, date: Date())
-                sut.captureReplayEvents([log], sessionId: session, date: Date())
                 integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
                 await drainReplayQueue()
                 #expect(snapshots.posts.isEmpty)
 
-                await drainTouches(integration)
+                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
+                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                await drainReplayQueue()
                 #expect(snapshots.posts.count == 1)
-                #expect(snapshots.posts.first?.data.count == 4)
+                #expect(firstPostPlugins(snapshots) == [nil, nil, "rrweb/console@1"])
             }
         }
 
-        @Test("A batch is sent as soon as it reaches the record limit")
+        @Test("A network request is sent without the batch delay, with the touches already waiting")
+        func networkRecordSendsBatchNow() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                let url = try #require(URL(string: "data:,ok"))
+                _ = try await URLSession.shared.postHogData(from: url, postHog: sut)
+
+                await waitUntil(timeout: 5) { !snapshots.posts.isEmpty }
+                #expect(snapshots.posts.count == 1)
+                #expect(firstPostPlugins(snapshots) == [nil, nil, "rrweb/network@1"])
+            }
+        }
+
+        @Test("A touch batch is sent as soon as it reaches the record limit")
         func batchSentAtRecordLimit() async throws {
             try await withTouchBatchDelays(idle: 60, max: 60) {
-                let (sut, _, snapshots) = try makeSut()
+                let (sut, integration, snapshots) = try makeSut()
                 defer { sut.close() }
-                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
-                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
-                let limit = PostHogReplayIntegration.maxBatchRecords
-                sut.captureReplayEvents(Array(repeating: log, count: limit + 1), sessionId: session, date: Date())
-                await drainReplayQueue()
-                #expect(snapshots.posts.count == 1)
-                #expect(snapshots.posts.first?.data.count == limit + 1)
-
-                for _ in 0 ..< limit - 1 {
-                    sut.captureReplayEvents([log], sessionId: session, date: Date())
+                // Each event records a began and an ended touch.
+                let events = PostHogReplayIntegration.maxBatchRecords / 2
+                for _ in 0 ..< events - 1 {
+                    integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
                 }
                 await drainReplayQueue()
-                #expect(snapshots.posts.count == 1)
-                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                #expect(snapshots.posts.isEmpty)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
                 await drainReplayQueue()
-                #expect(snapshots.posts.count == 2)
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.posts.first?.data.count == PostHogReplayIntegration.maxBatchRecords)
             }
         }
 

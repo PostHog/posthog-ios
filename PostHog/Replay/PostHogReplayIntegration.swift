@@ -73,6 +73,8 @@
         private var pendingEventsDate: Date?
         private var pendingEventsDeadline: DispatchTime = .now()
         private var pendingEventsSend: DispatchWorkItem?
+        // Whether the pending records are in the crash report, see `mirrorPendingEvents`. Confined to dispatchQueue.
+        private var pendingEventsMirrored = false
         // The session an explicit stop ended, whose pending records are still sent. Guarded by bufferingLock.
         private var stoppedSessionId: String?
 
@@ -1013,6 +1015,34 @@
             }
             pendingEventsSend = send
             Self.dispatchQueue.asyncAfter(deadline: min(.now() + Self.batchDelays.idle, pendingEventsDeadline), execute: send)
+            mirrorPendingEvents(postHog: postHog)
+        }
+
+        /// Hands the pending records (only touches: other records are sent at once) to the crash report, so a crash
+        /// before the batch is sent still delivers them on the next launch. Only records the send would keep, and
+        /// not while the recording is held back (minimum duration, first remote config), so a crashed session that
+        /// sent no frames doesn't get touches alone. Dispatch queue only.
+        private func mirrorPendingEvents(postHog: PostHogSDK) {
+            guard let sessionId = pendingEventsSessionId, let date = pendingEventsDate,
+                  pendingEventsEpoch == postHog.replayQueue?.bufferEpoch, !isBuffering,
+                  postHog.isRecordingReplay(in: sessionId)
+            else {
+                clearPendingEventsMirror(postHog: postHog)
+                return
+            }
+            pendingEventsMirrored = true
+            postHog.onPendingReplayTouchesChanged.invoke([
+                "$session_id": sessionId,
+                "timestamp": date.toMillis(),
+                "records": pendingEvents,
+            ])
+        }
+
+        /// Dispatch queue only.
+        private func clearPendingEventsMirror(postHog: PostHogSDK?) {
+            guard pendingEventsMirrored else { return }
+            pendingEventsMirrored = false
+            postHog?.onPendingReplayTouchesChanged.invoke(nil)
         }
 
         /// Dispatch queue only.
@@ -1027,6 +1057,8 @@
             pendingEventsSessionId = nil
             pendingEventsEpoch = nil
             pendingEventsDate = nil
+            // After the capture below, which queues the records, so a crash in between still has them in the report.
+            defer { clearPendingEventsMirror(postHog: postHog) }
 
             // The replay queue decides from its state on arrival, so a batch sent after its session stopped
             // recording, changed, had its window discarded or was disallowed by remote config would leak or land

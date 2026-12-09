@@ -59,9 +59,13 @@ class PostHogIntegrationInstallationTest {
         enableSwizzling: Bool = true,
         capturePushNotificationOpened: Bool = false,
         capturePushNotificationSubscriptions: Bool = false,
-        flushAt: Int? = nil
+        flushAt: Int? = nil,
+        beforeSend: ((PostHogEvent) -> PostHogEvent?)? = nil
     ) -> PostHogSDK {
         let config = PostHogConfig(projectToken: projectToken, host: "http://localhost:9001")
+        if let beforeSend {
+            config.setBeforeSend(beforeSend)
+        }
         if let flushAt {
             config.flushAt = flushAt
             config.disableQueueTimerForTesting = true
@@ -522,6 +526,79 @@ class PostHogIntegrationInstallationTest {
             #expect(exception.properties["crash_time_prop"] as? String == "kept")
             #expect(exception.properties["$exception_list"] != nil)
         }
+
+        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+            private final class CapturedEvents {
+                private let lock = NSLock()
+                private var recorded: [PostHogEvent] = []
+                var events: [PostHogEvent] {
+                    lock.withLock { recorded }
+                }
+
+                func record(_ event: PostHogEvent) {
+                    lock.withLock { recorded.append(event) }
+                }
+            }
+
+            private static let crashTouchTimestamp: Int64 = 1_700_000_000_123
+
+            private static let crashTouches: [String: Any] = [
+                "$session_id": "crashed-session",
+                "timestamp": crashTouchTimestamp,
+                "records": [
+                    ["type": 3, "timestamp": crashTouchTimestamp, "data": ["type": 7, "x": 10, "y": 20]],
+                    ["type": 3, "timestamp": crashTouchTimestamp + 80, "data": ["type": 9, "x": 10, "y": 20]],
+                ],
+            ]
+
+            /// Writes a pending crash report with `customData`, then reinstalls crash reporting through opt-in, which
+            /// processes it as a launch after a crash would. Returns what the SDK captured.
+            private func capturePendingCrashReport(customData: [String: Any]) throws -> [PostHogEvent] {
+                let captured = CapturedEvents()
+                let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true) {
+                    captured.record($0)
+                    return nil
+                }
+                defer { sut.close() }
+                sut.optOut()
+
+                let reporter = try writePendingCrashReport(customData: customData)
+                defer { reporter.purgePendingCrashReport() }
+
+                sut.optIn()
+                #expect(!reporter.hasPendingCrashReport())
+                return captured.events
+            }
+
+            @Test("touches pending at a crash are sent on the next launch as a $snapshot for the crashed session")
+            func pendingReplayTouchesSentAfterCrash() throws {
+                let events = try capturePendingCrashReport(customData: [
+                    "distinct_id": "crashed-user",
+                    "event_properties": ["$session_id": "crashed-session"],
+                    PostHogCrashCustomDataWriter.replayTouchesKey: Self.crashTouches,
+                ])
+
+                let snapshot = try #require(events.first { $0.event == "$snapshot" })
+                #expect(snapshot.distinctId == "crashed-user")
+                #expect(snapshot.properties["$session_id"] as? String == "crashed-session")
+                #expect(snapshot.timestamp.toMillis() == Self.crashTouchTimestamp)
+                let records = try #require(snapshot.properties["$snapshot_data"] as? [[String: Any]])
+                #expect(records.compactMap { ($0["timestamp"] as? NSNumber)?.int64Value }
+                    == [Self.crashTouchTimestamp, Self.crashTouchTimestamp + 80])
+                #expect(events.contains { $0.event == "$exception" })
+            }
+
+            @Test("touches pending at a crash recorded while opted out are not sent")
+            func pendingReplayTouchesDroppedWhenOptedOut() throws {
+                let events = try capturePendingCrashReport(customData: [
+                    PostHogCrashCustomDataWriter.optedOutKey: true,
+                    PostHogCrashCustomDataWriter.replayTouchesKey: Self.crashTouches,
+                ])
+
+                #expect(!events.contains { $0.event == "$snapshot" })
+                #expect(!events.contains { $0.event == "$exception" })
+            }
+        #endif
 
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             @Test("opting out keeps this process's saved context, reduced to the opted-out marker, for a later memory diagnostic")

@@ -26,6 +26,7 @@ import Foundation
         private var crashCustomData: PostHogCrashCustomDataWriter?
         private var contextChangedToken: RegistrationToken?
         private var exceptionStepsChangedToken: RegistrationToken?
+        private var pendingReplayTouchesChangedToken: RegistrationToken?
         private var remoteConfigLoadedToken: RegistrationToken?
         private var processContextStore: PostHogProcessContextStore?
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
@@ -79,10 +80,10 @@ import Foundation
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
                     // `crashReporter` is effectively immortal once enabled, so a strong capture is safe.
                     let processContextStore = startMemoryExceptionReporting(postHog)
-                    let crashCustomData = PostHogCrashCustomDataWriter(write: {
-                        crashReporter.customData = $0
-                        processContextStore?.write($0)
-                    })
+                    let crashCustomData = PostHogCrashCustomDataWriter(
+                        write: { crashReporter.customData = $0 },
+                        persist: processContextStore.map { store in { store.write($0) } }
+                    )
                     self.crashCustomData = crashCustomData
                     contextChangedToken = postHog.onEventContextChanged.subscribe { [weak crashCustomData] context in
                         crashCustomData?.setContext(context)
@@ -90,6 +91,11 @@ import Foundation
                     exceptionStepsChangedToken = postHog.onExceptionStepsChanged.subscribe { [weak crashCustomData] steps in
                         crashCustomData?.setSteps(steps)
                     }
+                    #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                        pendingReplayTouchesChangedToken = postHog.onPendingReplayTouchesChanged.subscribe { [weak crashCustomData] touches in
+                            crashCustomData?.setReplayTouches(touches)
+                        }
+                    #endif
 
                     // If remote config was not yet loaded at install time, subscribe so we can
                     // remove the integration if the freshly-loaded config disables autocapture.
@@ -116,6 +122,7 @@ import Foundation
                 remoteConfigLoadedToken = nil
                 contextChangedToken = nil
                 exceptionStepsChangedToken = nil
+                pendingReplayTouchesChangedToken = nil
                 // The native handler can't be torn down once enabled, so a crash after opt-out is still
                 // written to disk. Mark the context instead; the next install drops a marked report.
                 if postHog.config.optOut {
@@ -278,6 +285,11 @@ import Foundation
                 let crashDistinctId = savedContext["distinct_id"] as? String
                 let crashEventProperties = savedContext["event_properties"] as? [String: Any] ?? [:]
 
+                #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                    // Sent even if the crash itself is ignored below: the touches belong to the replay, not the exception.
+                    sendPendingReplayTouches(savedContext[PostHogCrashCustomDataWriter.replayTouchesKey], distinctId: crashDistinctId, postHog: postHog)
+                #endif
+
                 // Collect crash-specific event properties (stack traces, exceptions etc)
                 let exceptionProperties = PostHogCrashReportProcessor.processReport(crashReport, config: postHog.config.errorTrackingConfig)
 
@@ -314,6 +326,33 @@ import Foundation
             }
         }
     }
+
+    #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+        extension PostHogErrorTrackingAutoCaptureIntegration {
+            /// Sends the session replay touches that were still waiting to be sent when the app crashed, as a `$snapshot`
+            /// for the session they were recorded in, so the crash's replay shows the tap that led to it. Each record
+            /// keeps its original timestamp. Runs during install, before the replay integration takes over the replay
+            /// queue, so the touches go straight to it instead of the new session's minimum-duration buffer.
+            func sendPendingReplayTouches(_ value: Any?, distinctId: String?, postHog: PostHogSDK) {
+                guard let touches = value as? [String: Any],
+                      let sessionId = touches["$session_id"] as? String, !sessionId.isEmpty,
+                      let timestamp = touches["timestamp"] as? NSNumber,
+                      let records = touches["records"] as? [Any], !records.isEmpty
+                else { return }
+                postHog.captureInternal(
+                    "$snapshot",
+                    distinctId: distinctId,
+                    properties: [
+                        "$snapshot_source": "mobile",
+                        "$snapshot_data": records,
+                        "$session_id": sessionId,
+                        "$window_id": sessionId,
+                    ],
+                    timestamp: Date(timeIntervalSince1970: timestamp.doubleValue / 1000)
+                )
+            }
+        }
+    #endif
 
     #if TESTING
         extension PostHogErrorTrackingAutoCaptureIntegration {

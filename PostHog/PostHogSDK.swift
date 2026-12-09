@@ -160,6 +160,10 @@ let maxRetryDelay = 30.0
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }
 
+        /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
+        /// autocapture integration subscribes to keep them in the crash report, so a crash before the send doesn't lose them.
+        let onPendingReplayTouchesChanged = PostHogMulticastCallback<[String: Any]?>()
+
         /// Whether `optIn()` starts session replay: whether the app wants it, from `config.sessionReplay`
         /// and the app's last `startSessionRecording()`/`stopSessionRecording()` while opted in, so consent
         /// doesn't override a stop. Internal stops don't change it. Guarded by `setupLock`.

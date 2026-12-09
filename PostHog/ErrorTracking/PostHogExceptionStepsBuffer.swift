@@ -113,7 +113,8 @@ final class PostHogExceptionStepsBuffer {
 
 /// Composes the crash reporter's `customData` as the cached context plus the current exception steps
 /// (`{ …context, $exception_steps: [...] }`) and writes it synchronously, so a step recorded right
-/// before a fatal crash is durable before the recording call returns.
+/// before a fatal crash is durable before the recording call returns. Session replay touches still waiting
+/// to be sent are added under `replayTouchesKey`, in the crash reporter's copy only.
 ///
 /// Owned by the error-tracking integration, which feeds it context and step updates. The vendored
 /// `customData` setter is not safe for concurrent writers, so writes are serialized by a process-
@@ -121,18 +122,28 @@ final class PostHogExceptionStepsBuffer {
 final class PostHogCrashCustomDataWriter {
     /// Set in `customData` at opt-out; a crash report carrying it was recorded without consent.
     static let optedOutKey = "$opted_out"
+    /// Session replay touches not yet sent at crash time: `$session_id`, `timestamp` (ms) and `records`.
+    static let replayTouchesKey = "$replay_pending_touches"
 
     private static let writeLock = NSLock()
 
     private let lock = NSLock()
     private let write: (Data) -> Void
+    private let persist: ((Data) -> Void)?
     private var context: [String: Any] = [:]
     private var steps: [[String: Any]] = []
+    /// `context` + `steps`, encoded once per change so a touch update doesn't re-encode them.
+    private var encodedContext: Data?
+    private var encodedTouches: Data?
     /// Terminal: a context or steps update already in flight at opt-out must not overwrite the marker.
     private var optedOut = false
 
-    init(write: @escaping (Data) -> Void) {
+    /// - Parameters:
+    ///   - write: Sets the crash reporter's in-memory `customData`.
+    ///   - persist: Saves the context and steps to disk, without touches, on context and step changes only.
+    init(write: @escaping (Data) -> Void, persist: ((Data) -> Void)? = nil) {
         self.write = write
+        self.persist = persist
     }
 
     /// Update the cached crash context and rewrite `customData` (steps unchanged).
@@ -140,7 +151,7 @@ final class PostHogCrashCustomDataWriter {
         lock.withLock {
             guard !optedOut else { return }
             self.context = context
-            writeLocked()
+            writeLocked(contextChanged: true)
         }
     }
 
@@ -149,7 +160,19 @@ final class PostHogCrashCustomDataWriter {
         lock.withLock {
             guard !optedOut else { return }
             self.steps = steps
-            writeLocked()
+            writeLocked(contextChanged: true)
+        }
+    }
+
+    /// Replace the pending replay touches, or remove them with `nil`. Rewrites only the in-memory `customData`, never
+    /// the disk copy, and encodes only the touches.
+    func setReplayTouches(_ touches: [String: Any]?) {
+        lock.withLock {
+            guard !optedOut else { return }
+            let encoded = touches.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+            guard encoded != encodedTouches else { return }
+            encodedTouches = encoded
+            writeLocked(contextChanged: false)
         }
     }
 
@@ -160,18 +183,37 @@ final class PostHogCrashCustomDataWriter {
             optedOut = true
             context = [Self.optedOutKey: true]
             steps = []
-            writeLocked()
+            encodedTouches = nil
+            writeLocked(contextChanged: true)
         }
     }
 
-    /// Rewrite `customData` = context + steps. Callers must hold `lock`.
-    private func writeLocked() {
-        var payload = context
-        payload[PostHogExceptionStepFields.stepsKey] = steps
-        guard let blob = try? JSONSerialization.data(withJSONObject: payload) else {
-            hedgeLog("Failed to serialize exception steps customData")
-            return
+    /// Rewrite `customData` = context + steps (+ touches). Callers must hold `lock`.
+    private func writeLocked(contextChanged: Bool) {
+        if contextChanged || encodedContext == nil {
+            var payload = context
+            payload[PostHogExceptionStepFields.stepsKey] = steps
+            guard let encoded = try? JSONSerialization.data(withJSONObject: payload) else {
+                hedgeLog("Failed to serialize exception steps customData")
+                return
+            }
+            encodedContext = encoded
         }
-        Self.writeLock.withLock { write(blob) }
+        guard let encodedContext else { return }
+
+        // Splice the touches into the encoded object, which always holds the steps key, so the context isn't re-encoded.
+        var blob = encodedContext
+        if let encodedTouches, blob.last == UInt8(ascii: "}") {
+            blob.removeLast()
+            blob.append(contentsOf: Array(",\"\(Self.replayTouchesKey)\":".utf8))
+            blob.append(encodedTouches)
+            blob.append(UInt8(ascii: "}"))
+        }
+        Self.writeLock.withLock {
+            write(blob)
+            if contextChanged {
+                persist?(encodedContext)
+            }
+        }
     }
 }

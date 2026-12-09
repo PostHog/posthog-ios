@@ -248,4 +248,65 @@ struct PostHogCrashCustomDataWriterTest {
         #expect(decoded.context["distinct_id"] == nil)
         #expect(decoded.steps.isEmpty)
     }
+
+    private let touches: [String: Any] = [
+        "$session_id": "crashed-session",
+        "timestamp": 1_700_000_000_000,
+        "records": [["type": 3, "timestamp": 1_700_000_000_000, "data": ["type": 7, "x": 1, "y": 2]]],
+    ]
+
+    @Test("pending replay touches go into customData with the context and steps, but never to the saved file")
+    func replayTouchesOnlyInCustomData() {
+        var written = Data()
+        var persisted: [Data] = []
+        let writer = PostHogCrashCustomDataWriter(write: { written = $0 }, persist: { persisted.append($0) })
+        writer.setContext(["distinct_id": "user-42"])
+        writer.setSteps([makeStep("one")])
+        let persistedBefore = persisted
+
+        writer.setReplayTouches(touches)
+
+        let decoded = decode(written)
+        #expect(decoded.context["distinct_id"] as? String == "user-42")
+        #expect(messages(decoded.steps) == ["one"])
+        let mirrored = decoded.context[PostHogCrashCustomDataWriter.replayTouchesKey] as? [String: Any]
+        #expect(mirrored?["$session_id"] as? String == "crashed-session")
+        #expect((mirrored?["records"] as? [Any])?.count == 1)
+        #expect(persisted == persistedBefore)
+
+        // A later context change keeps the touches in customData but still saves only context and steps.
+        writer.setContext(["distinct_id": "later"])
+        #expect(decode(written).context[PostHogCrashCustomDataWriter.replayTouchesKey] != nil)
+        let saved = fromJSONData(persisted.last ?? Data()) ?? [:]
+        #expect(saved["distinct_id"] as? String == "later")
+        #expect(saved[PostHogCrashCustomDataWriter.replayTouchesKey] == nil)
+    }
+
+    @Test("clearing the pending replay touches removes them and keeps the context")
+    func clearingReplayTouches() {
+        var written = Data()
+        let writer = PostHogCrashCustomDataWriter(write: { written = $0 })
+        writer.setContext(["distinct_id": "user-42"])
+        writer.setReplayTouches(touches)
+
+        writer.setReplayTouches(nil)
+
+        let decoded = decode(written)
+        #expect(decoded.context["distinct_id"] as? String == "user-42")
+        #expect(decoded.context[PostHogCrashCustomDataWriter.replayTouchesKey] == nil)
+    }
+
+    @Test("marking opted out drops the pending replay touches and ignores later ones")
+    func optOutDropsReplayTouches() {
+        var written = Data()
+        let writer = PostHogCrashCustomDataWriter(write: { written = $0 })
+        writer.setReplayTouches(touches)
+
+        writer.markOptedOut()
+        writer.setReplayTouches(touches)
+
+        let decoded = decode(written)
+        #expect(decoded.context[PostHogCrashCustomDataWriter.optedOutKey] as? Bool == true)
+        #expect(decoded.context[PostHogCrashCustomDataWriter.replayTouchesKey] == nil)
+    }
 }

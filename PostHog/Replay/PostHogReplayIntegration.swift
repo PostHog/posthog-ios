@@ -1382,7 +1382,7 @@
                 if isTextFieldSensitive(textField, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text field's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled)
                     return
                 }
             }

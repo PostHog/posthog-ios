@@ -130,6 +130,9 @@ import Foundation
                     // Keep the saved context: its marker is what drops this process's memory diagnostic on a later launch.
                     processContextStore?.close()
                 } else {
+                    // The native handler stays enabled, and the replay can't reach the writer once it's released, so
+                    // a later crash would carry touches this shutdown discarded.
+                    crashCustomData?.setReplayTouches(nil)
                     processContextStore?.removeAll()
                 }
                 crashCustomData = nil

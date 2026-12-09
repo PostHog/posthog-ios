@@ -588,6 +588,20 @@ class PostHogIntegrationInstallationTest {
                 #expect(events.contains { $0.event == "$exception" })
             }
 
+            @Test("closing removes the pending replay touches from the crash context")
+            func closeClearsPendingReplayTouches() throws {
+                let sut = getCrashReportingSut()
+                let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
+                sut.onPendingReplayTouchesChanged.invoke(Self.crashTouches)
+                #expect(try crashCustomData(reporter)[PostHogCrashCustomDataWriter.replayTouchesKey] != nil)
+
+                sut.close()
+
+                let after = try crashCustomData(reporter)
+                #expect(after[PostHogCrashCustomDataWriter.replayTouchesKey] == nil)
+                #expect(after["distinct_id"] != nil)
+            }
+
             @Test("touches pending at a crash recorded while opted out are not sent")
             func pendingReplayTouchesDroppedWhenOptedOut() throws {
                 let events = try capturePendingCrashReport(customData: [

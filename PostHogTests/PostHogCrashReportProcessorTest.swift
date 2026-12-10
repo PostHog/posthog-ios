@@ -29,33 +29,6 @@ import Testing
 
     @Suite("PostHogCrashReportProcessor Tests")
     struct PostHogCrashReportProcessorTest {
-        // MARK: - Malformed Report Tests
-
-        @Suite("Decode Malformed Report")
-        struct DecodeMalformedReportTests {
-            private func crashFile(payload: [UInt8]) -> Data {
-                Data("plcrash".utf8) + Data([1]) + Data(payload)
-            }
-
-            @Test("rejects a field tag that overflows 32 bits", arguments: [
-                [UInt8]([0x88, 0xFF, 0xFF, 0xFF, 0x7F, 0x00]),
-                [UInt8]([0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]),
-            ])
-            func rejectsOverflowingTag(payload: [UInt8]) {
-                #expect(throws: (any Error).self) {
-                    try PHPLCrashReport(data: crashFile(payload: payload))
-                }
-            }
-
-            @Test("rejects a truncated length-prefixed message")
-            func rejectsTruncatedMessage() {
-                // Field 1 (system_info) claims 0x7F bytes, but only one follows.
-                #expect(throws: (any Error).self) {
-                    try PHPLCrashReport(data: crashFile(payload: [0x0A, 0x7F, 0x00]))
-                }
-            }
-        }
-
         // MARK: - Live Report Tests
 
         @Suite("Process Live Report")

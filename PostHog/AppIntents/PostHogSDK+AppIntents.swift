@@ -24,7 +24,8 @@
         ///   error's type name, or `cancelled` for a `CancellationError`. Errors that ask the user for
         ///   a value, such as `needsValueError`, count too, and the system's next run sends another event.
         /// - `$app_action_duration_ms`: how long the body took.
-        /// - `$app_action_in_extension`: whether it ran in an App Intents extension.
+        /// - `$app_action_process`: where it ran: `app`, `app_intents_extension`, `widget_extension`
+        ///   (widget, Control or Live Activity buttons), or another extension's point identifier.
         /// - `$app_action_mode`: on iOS 26+, whether it started in the `foreground` or `background`.
         ///   When your own code calls `perform()` rather than the system, it's sent and reads `background`.
         /// - `$app_action_voice_only`: on iOS 27+ when built with Xcode 27 or later, whether the system ran it voice-only.
@@ -77,6 +78,22 @@
             }
         }
 
+        private static func appIntentProcess() -> String {
+            let info = Bundle.main.infoDictionary
+            let point = (info?["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String
+                ?? (info?["EXAppExtensionAttributes"] as? [String: Any])?["EXExtensionPointIdentifier"] as? String
+            switch point {
+            case nil:
+                return isExtension() ? "extension" : "app"
+            case "com.apple.appintents-extension":
+                return "app_intents_extension"
+            case "com.apple.widgetkit-extension":
+                return "widget_extension"
+            case let point?:
+                return point
+            }
+        }
+
         private static func appIntentMode<Intent: AppIntent>(_ intent: Intent) -> String? {
             if #available(iOS 26.0, macOS 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *) {
                 return intent.systemContext.currentMode == .background ? "background" : "foreground"
@@ -99,7 +116,7 @@
                 "$app_action_title": String(localized: title),
                 "$app_action_is_error": error != nil,
                 "$app_action_duration_ms": Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded()),
-                "$app_action_in_extension": isExtension(),
+                "$app_action_process": Self.appIntentProcess(),
             ]
             if let error {
                 properties["$app_action_error_type"] = error is CancellationError ? "cancelled" : String(describing: type(of: error))

@@ -64,7 +64,7 @@
             #expect(event.properties["$app_action_title"] as? String == "Open Note")
             #expect(event.properties["$app_action_is_error"] as? Bool == false)
             #expect(event.properties["$app_action_duration_ms"] is Int)
-            #expect(event.properties["$app_action_in_extension"] as? Bool == false)
+            #expect(event.properties["$app_action_process"] as? String == "app")
             #expect(event.properties["$app_action_error_type"] == nil)
             #expect(event.properties["$app_action_parameters"] == nil)
         }

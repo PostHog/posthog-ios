@@ -20,9 +20,12 @@
         /// - `$app_action_name`: the intent's `persistentIdentifier`, which is its type name unless
         ///   you override it.
         /// - `$app_action_title`: its title in your app's development language.
-        /// - `$app_action_is_error`: whether the body threw, with `$app_action_error_type` set to the
-        ///   error's type name, or `cancelled` for a `CancellationError`. Errors that ask the user for
-        ///   a value, such as `needsValueError`, count too, and the system's next run sends another event.
+        /// - `$app_action_outcome`: `success`, `error`, or `cancelled` when the body threw a
+        ///   `CancellationError`. `$app_action_is_error` is `true` only for `error`.
+        /// - `$app_action_error_type`: for an `error`, a label for Apple's `AppIntentError`s on iOS 18+
+        ///   (such as `permission_required_siri` or `entity_not_found`), `domain:code` for an `NSError`,
+        ///   or the error's type name. Errors that ask the user for a value, such as `needsValueError`,
+        ///   count too, and the system's next run sends another event.
         /// - `$app_action_duration_ms`: how long the body took, including any time spent waiting for the
         ///   user to confirm or supply a value.
         /// - `$app_action_process`: where it ran: `app`, `app_intents_extension`, `widget_extension`
@@ -102,6 +105,41 @@
             }
         }
 
+        private static func appIntentErrorType(_ error: Error) -> String {
+            if #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *),
+               let error = error as? AppIntentError
+            {
+                return appIntentErrorLabels.first { $0.error == error }?.label ?? "AppIntentError"
+            }
+            let name = String(describing: type(of: error))
+            guard name == "NSError" else { return name }
+            let nsError = error as NSError
+            return "\(nsError.domain):\(nsError.code)"
+        }
+
+        @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+        private static var appIntentErrorLabels: [(error: AppIntentError, label: String)] {
+            [
+                (.restartPerform, "restart_perform"),
+                (.UserActionRequired.signin, "signin_required"),
+                (.UserActionRequired.accountSetup, "account_setup_required"),
+                (.UserActionRequired.confirmation, "confirmation_required"),
+                (.PermissionRequired.siri, "permission_required_siri"),
+                (.PermissionRequired.localNetwork, "permission_required_local_network"),
+                (.PermissionRequired.bluetooth, "permission_required_bluetooth"),
+                (.PermissionRequired.photos, "permission_required_photos"),
+                (.PermissionRequired.contacts, "permission_required_contacts"),
+                (.PermissionRequired.location(), "permission_required_location"),
+                (.PermissionRequired.location(precise: true), "permission_required_location"),
+                (.Unrecoverable.networkFailure, "network_failure"),
+                (.Unrecoverable.partialFailure, "partial_failure"),
+                (.Unrecoverable.notAllowed, "not_allowed"),
+                (.Unrecoverable.unsupportedOnDevice, "unsupported_on_device"),
+                (.Unrecoverable.featureCurrentlyRestricted, "feature_currently_restricted"),
+                (.Unrecoverable.entityNotFound, "entity_not_found"),
+            ]
+        }
+
         private static func appIntentMode<Intent: AppIntent>(_ intent: Intent) -> String? {
             if #available(iOS 26.0, macOS 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *) {
                 return intent.systemContext.currentMode == .background ? "background" : "foreground"
@@ -124,18 +162,20 @@
             if isExtension(), config.appGroupIdentifier == nil {
                 hedgeLog("\(Intent.persistentIdentifier) ran in an extension without appGroupIdentifier, so its events don't share the app's distinct_id.")
             }
+            let outcome = error == nil ? "success" : error is CancellationError ? "cancelled" : "error"
             var title = Intent.title
             title.locale = Locale(identifier: Bundle.main.developmentLocalization ?? "en")
             var properties: [String: Any] = [
                 "$app_action_surface": "app_intent",
                 "$app_action_name": Intent.persistentIdentifier,
                 "$app_action_title": String(localized: title),
-                "$app_action_is_error": error != nil,
+                "$app_action_outcome": outcome,
+                "$app_action_is_error": outcome == "error",
                 "$app_action_duration_ms": Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded()),
                 "$app_action_process": Self.appIntentProcess(),
             ]
-            if let error {
-                properties["$app_action_error_type"] = error is CancellationError ? "cancelled" : String(describing: type(of: error))
+            if let error, outcome == "error" {
+                properties["$app_action_error_type"] = Self.appIntentErrorType(error)
             }
             if let parameters, !parameters.isEmpty {
                 properties["$app_action_parameters"] = parameters

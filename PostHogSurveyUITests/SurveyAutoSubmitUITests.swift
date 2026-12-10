@@ -37,7 +37,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
                 XCTAssertTrue(app.staticTexts["First question"].exists)
                 assertAnswers("")
                 XCTAssertTrue(continueButton.isEnabled)
-                continueButton.tap()
+                tapContinue()
                 assertQuestion("Second question")
                 assertAnswers(kind == "single" ? "0:First" : "0:4")
                 app.terminate()
@@ -60,7 +60,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         input.typeText("Custom answer")
         assertAnswers("")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         assertAnswers("0:Custom answer")
     }
@@ -102,7 +102,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         assertQuestion("First question")
         assertAnswers("")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         assertAnswers("0:First,Second")
     }
@@ -165,7 +165,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         XCTAssertTrue(close.isHittable)
         XCTAssertEqual(close.frame.midY, longContentCloseY, accuracy: 2)
         lastChoice.tap()
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         XCTAssertTrue(app.buttons["First"].isHittable)
         XCTAssertTrue(continueButton.isHittable)
@@ -189,7 +189,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         }
         XCTAssertTrue(lastChoice.isHittable)
         lastChoice.tap()
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         XCTAssertTrue(app.buttons["First"].isHittable)
         XCTAssertTrue(close.isHittable)
@@ -310,7 +310,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         XCTAssertFalse(continueButton.isEnabled)
         input.typeText("Real text")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         let recorded = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "0:", "Real text"),
@@ -364,7 +364,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         select(kind: kind)
         XCTAssertTrue(continueButton.isEnabled)
         assertAnswers("0:\(answer)")
-        continueButton.tap()
+        tapContinue()
         XCTAssertTrue(app.staticTexts["Thank you for your feedback!"].waitForExistence(timeout: 5))
         assertAnswers("0:\(answer)|2:\(answer)")
     }
@@ -398,6 +398,21 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         } else {
             app.buttons["4"].tap()
         }
+    }
+
+    /// Selecting an answer resizes the sheet. XCUITest taps the button's frame as it was read, so a
+    /// tap during that resize can miss it. Wait for the frame to settle; retrying the tap could submit twice.
+    private func tapContinue(file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(5)
+        var previous = CGRect.null
+        while Date() < deadline {
+            let frame = continueButton.frame
+            if frame == previous, continueButton.isHittable { break }
+            previous = frame
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(continueButton.isHittable, file: file, line: line)
+        continueButton.tap()
     }
 
     private func assertQuestion(_ title: String) {

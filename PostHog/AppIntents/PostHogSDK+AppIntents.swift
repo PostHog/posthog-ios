@@ -23,7 +23,8 @@
         /// - `$app_action_is_error`: whether the body threw, with `$app_action_error_type` set to the
         ///   error's type name, or `cancelled` for a `CancellationError`. Errors that ask the user for
         ///   a value, such as `needsValueError`, count too, and the system's next run sends another event.
-        /// - `$app_action_duration_ms`: how long the body took.
+        /// - `$app_action_duration_ms`: how long the body took, including any time spent waiting for the
+        ///   user to confirm or supply a value.
         /// - `$app_action_process`: where it ran: `app`, `app_intents_extension`, `widget_extension`
         ///   (widget, Control or Live Activity buttons), or another extension's point identifier.
         /// - `$app_action_mode`: on iOS 26+, whether it started in the `foreground` or `background`.
@@ -39,8 +40,15 @@
         ///
         /// The body's result and error come back unchanged; this method never throws on its own. It
         /// starts sending right after capturing, because the system can suspend the process as soon
-        /// as `perform()` returns. In an App Intents extension, set up the SDK in the extension's
-        /// entry point with your app's `appGroupIdentifier`, so its events carry the app's `distinct_id`.
+        /// as `perform()` returns.
+        ///
+        /// Intents can run outside your app: in an App Intents extension, or in your widget extension
+        /// when a widget, Control or Live Activity button runs them. Set up the SDK in each of those
+        /// extensions too, or their runs aren't captured. Use your app's `appGroupIdentifier` so the
+        /// events carry the app's `distinct_id`, and turn off `captureApplicationLifecycleEvents` and
+        /// `preloadFeatureFlags` there so an extension launch isn't counted as an app install or open.
+        /// An extension that's already running keeps the `distinct_id` it started with, so an
+        /// `identify()` or `reset()` in the app reaches it after it next launches.
         ///
         /// ```swift
         /// struct OpenNoteIntent: AppIntent {
@@ -108,6 +116,14 @@
             start: TimeInterval,
             error: Error?
         ) {
+            guard isSetUp else {
+                hedgeLogWarning("\(Intent.persistentIdentifier) ran before PostHog was set up in this process, so it wasn't captured. "
+                    + "Set up the SDK in every extension that runs App Intents.")
+                return
+            }
+            if isExtension(), config.appGroupIdentifier == nil {
+                hedgeLog("\(Intent.persistentIdentifier) ran in an extension without appGroupIdentifier, so its events don't share the app's distinct_id.")
+            }
             var title = Intent.title
             title.locale = Locale(identifier: Bundle.main.developmentLocalization ?? "en")
             var properties: [String: Any] = [

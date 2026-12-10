@@ -1,5 +1,16 @@
 ## Next
 
+## 4.5.2
+
+### Patch Changes
+
+- 5bd38d4: Surveys with partial responses enabled no longer send an in-progress `survey sent` event until a question has an answer, so skipping questions before answering anything sends no event.
+- c07d820: Send session replay touches in batches instead of one `$snapshot` event each. Each event was saved to its own file before upload, so touch-heavy use such as writing with Apple Pencil could push an app past iOS's daily disk-write limit (`MXDiskWriteException`). Batches are sent once touching pauses (0.5 s), at least every 2 seconds while it continues, when the app goes to the background, on `stopSessionRecording()`, and with the next console log or network request. Console logs and network requests are still sent right away, as before, so they don't wait in memory for the batch. Capture is still asynchronous, so a crash immediately after a record can still lose it. Touches still waiting when the session changes are dropped with that session.
+- 3a48a94: Send session replay touches that are still waiting in their batch to the replay queue when the app gets a memory warning, so they are not lost if iOS then ends the app for using too much memory. Out-of-memory kills run no crash handler, so the crash report can't keep them. They are written to disk and uploaded with the next upload, at the latest on the next launch.
+- 83de362: Limit each session replay upload to about 0.9 MB of uncompressed JSON, matching posthog-js. Uploads were capped only by snapshot count, so a batch of screenshots could be too big for the server, be rejected, and be retried in smaller batches. A single snapshot over the limit is still sent, on its own. A flush still sends up to `maxBatchSize` snapshots, as several uploads, and a flush of events or AI events over the request size limit now sends the rest of its batch the same way instead of waiting for the next flush.
+- c4926c7: Keep session replay touches that are still waiting to be sent in the crash report, and send them on the next launch, so the replay of a crash shows the tap that caused it. Touches are kept in memory only, with no extra disk writes, and only while the replay is recording (not while it is held for the minimum duration). They are sent only if the next launch still has session replay and touch capture on. Requires crash autocapture (`errorTrackingConfig.autoCapture`).
+- fb19c7c: Session replay GPU capture now masks a layer whose image an app redraws in place (such as a camera preview or a custom renderer) in full when a postHogMask region covers only part of it, so content that moves out from under the mask is no longer uploaded.
+
 ## 4.5.1
 
 ### Patch Changes

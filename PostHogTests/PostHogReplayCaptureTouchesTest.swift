@@ -803,6 +803,54 @@
             }
         }
 
+        @Test("A memory warning sends the buffered touches without waiting for the batch delay")
+        func memoryWarningSendsBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.touches.isEmpty)
+
+                NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+                await drainReplayQueue()
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("A memory warning while the recording is held puts the touches in the hold buffer, not the upload queue")
+        func memoryWarningWhileHeldKeepsBatchBuffered() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+                config.sessionReplay = true
+                config.sessionReplayConfig.captureNetworkTelemetry = false
+                config.disableReachabilityForTesting = true
+                config.disableQueueTimerForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                // The first remote config never arrives, so the recording stays held.
+                config.disableRemoteConfigForTesting = true
+                config.preloadFeatureFlags = false
+                config.captureApplicationLifecycleEvents = false
+                config.captureScreenViews = false
+                PostHogStorage(config).setDictionary(forKey: .remoteConfig, contents: ["sessionRecording": ["endpoint": "/s/"]])
+                PostHogReplayIntegration.clearInstalls()
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+                let integration = try #require(sut.getReplayIntegration())
+                let replayQueue = try #require(sut.replayQueue)
+                #expect(integration.isBuffering)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(replayQueue.bufferDepth == 0)
+
+                NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+                await drainReplayQueue()
+                #expect(replayQueue.bufferDepth == 1)
+                #expect(replayQueue.depth == 0)
+            }
+        }
+
         @Test("Initially disabled touch capture does not even read coordinates")
         func initiallyDisabled() async throws {
             let (sut, integration, snapshots) = try makeSut(captureTouches: false)

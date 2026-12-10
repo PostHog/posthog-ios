@@ -55,6 +55,8 @@
         private var applicationEventToken: RegistrationToken?
         private var applicationBackgroundedToken: RegistrationToken?
         private var applicationForegroundedToken: RegistrationToken?
+        // Set while recording. Removed in `tearDownRecording()`.
+        private var memoryWarningSendObserver: NSObjectProtocol?
         private var captureOpportunityToken: RegistrationToken?
         private let captureBackoff = PostHogReplayCaptureBackoff()
         // Confined to dispatchQueue.
@@ -448,6 +450,15 @@
                 self?.didBecomeActive()
             }
 
+            // An out-of-memory kill often follows a memory warning and runs no crash handler, so write the pending
+            // touches to the replay queue's files now. No flush: the upload would allocate while memory is short, and
+            // the queued files are sent on the next launch.
+            memoryWarningSendObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                                                               object: nil, queue: nil)
+            { [weak self] _ in
+                self?.sendPendingEvents()
+            }
+
             prewarmGPUCapture(postHog)
             hedgeLog("Session replay recording started.")
             notifyRecordingStatusChanged()
@@ -528,6 +539,10 @@
             // stop listening to Application lifecycle events
             applicationBackgroundedToken = nil
             applicationForegroundedToken = nil
+            if let observer = memoryWarningSendObserver {
+                NotificationCenter.default.removeObserver(observer)
+                memoryWarningSendObserver = nil
+            }
             // drop replay's demand on the shared run-loop publisher
             stopCaptureScheduler()
             stopInstalledPlugins()

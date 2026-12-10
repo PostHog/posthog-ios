@@ -1,0 +1,124 @@
+//
+//  PostHogSDK+AppIntents.swift
+//  PostHog
+//
+
+#if canImport(AppIntents)
+    import AppIntents
+    import Foundation
+
+    /// Captures App Intent runs, which come from Siri, Shortcuts, Spotlight, Apple Intelligence and other apps' agents.
+    @available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, visionOS 1.0, *)
+    public extension PostHogSDK {
+        /// Runs an App Intent's `perform()` body and captures it as one `$app_action_invoked` event.
+        ///
+        /// Siri, Shortcuts, Spotlight, Apple Intelligence and other apps' agents run your app's
+        /// actions through App Intents, without opening your UI. iOS gives an SDK no hook into
+        /// `perform()`, so wrap its body once per intent to see those runs.
+        ///
+        /// The event records:
+        /// - `$app_action_name`: the intent's `persistentIdentifier`, which is its type name unless
+        ///   you override it.
+        /// - `$app_action_title`: its title in your app's development language.
+        /// - `$app_action_is_error`: whether the body threw, with `$app_action_error_type` set to the
+        ///   error's type name, or `cancelled` for a `CancellationError`. Errors that ask the user for
+        ///   a value, such as `needsValueError`, count too, and the system's next run sends another event.
+        /// - `$app_action_duration_ms`: how long the body took.
+        /// - `$app_action_in_extension`: whether it ran in an App Intents extension.
+        /// - `$app_action_mode`: on iOS 26+, whether it started in the `foreground` or `background`.
+        ///   When your own code calls `perform()` rather than the system, it's sent and reads `background`.
+        /// - `$app_action_voice_only`: on iOS 27+ when built with Xcode 27 or later, whether the system ran it voice-only.
+        ///
+        /// iOS doesn't tell an intent who invoked it, so the event can't either.
+        ///
+        /// Parameter values are not sent by default, since they can hold what the user typed or said.
+        /// Pass the ones you want in `parameters`; they're sent as `$app_action_parameters`. Values are sent
+        /// the way `capture` sends properties: dates and URLs become strings, and values that
+        /// can't be serialized are dropped.
+        ///
+        /// The body's result and error come back unchanged; this method never throws on its own. It
+        /// starts sending right after capturing, because the system can suspend the process as soon
+        /// as `perform()` returns. In an App Intents extension, set up the SDK in the extension's
+        /// entry point with your app's `appGroupIdentifier`, so its events carry the app's `distinct_id`.
+        ///
+        /// ```swift
+        /// struct OpenNoteIntent: AppIntent {
+        ///     static let title: LocalizedStringResource = "Open Note"
+        ///     @Parameter(title: "Note") var note: NoteEntity
+        ///
+        ///     func perform() async throws -> some IntentResult {
+        ///         try await PostHogSDK.shared.captureAppIntent(self, parameters: ["note_id": note.id.uuidString]) {
+        ///             try await NotesStore.shared.open(note.id)
+        ///         }
+        ///         return .result()
+        ///     }
+        /// }
+        /// ```
+        ///
+        /// - Parameters:
+        ///   - intent: The intent being performed, usually `self`.
+        ///   - parameters: Parameter values to send. Defaults to `nil`, which sends none.
+        ///   - body: The intent's work. Its result is returned and its error rethrown.
+        /// - Returns: What `body` returns.
+        nonisolated(nonsending) func captureAppIntent<Intent: AppIntent, Output>(
+            _ intent: Intent,
+            parameters: [String: Any]? = nil,
+            _ body: () async throws -> Output
+        ) async rethrows -> Output {
+            let mode = Self.appIntentMode(intent)
+            let start = ProcessInfo.processInfo.systemUptime
+            do {
+                let result = try await body()
+                captureAppIntentEvent(intent, parameters: parameters, mode: mode, start: start, error: nil)
+                return result
+            } catch {
+                captureAppIntentEvent(intent, parameters: parameters, mode: mode, start: start, error: error)
+                throw error
+            }
+        }
+
+        private static func appIntentMode<Intent: AppIntent>(_ intent: Intent) -> String? {
+            if #available(iOS 26.0, macOS 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *) {
+                return intent.systemContext.currentMode == .background ? "background" : "foreground"
+            }
+            return nil
+        }
+
+        private func captureAppIntentEvent<Intent: AppIntent>(
+            _ intent: Intent,
+            parameters: [String: Any]?,
+            mode: String?,
+            start: TimeInterval,
+            error: Error?
+        ) {
+            var title = Intent.title
+            title.locale = Locale(identifier: Bundle.main.developmentLocalization ?? "en")
+            var properties: [String: Any] = [
+                "$app_action_surface": "app_intent",
+                "$app_action_name": Intent.persistentIdentifier,
+                "$app_action_title": String(localized: title),
+                "$app_action_is_error": error != nil,
+                "$app_action_duration_ms": Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded()),
+                "$app_action_in_extension": isExtension(),
+            ]
+            if let error {
+                properties["$app_action_error_type"] = error is CancellationError ? "cancelled" : String(describing: type(of: error))
+            }
+            if let parameters, !parameters.isEmpty {
+                properties["$app_action_parameters"] = parameters
+            }
+            if let mode {
+                properties["$app_action_mode"] = mode
+            }
+            // isVoiceOnly is in the iOS 27 SDK, which needs Swift 6.4.
+            #if compiler(>=6.4)
+                if #available(iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0, *) {
+                    properties["$app_action_voice_only"] = intent.systemContext.isVoiceOnly
+                }
+            #endif
+
+            capture("$app_action_invoked", properties: properties)
+            flush()
+        }
+    }
+#endif

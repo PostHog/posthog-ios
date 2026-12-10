@@ -289,6 +289,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -304,10 +305,11 @@ jobs:
 
       - name: Tag and push to GitHub
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.get-version.outputs.version }}
         run: |
           git tag -a "$RELEASE_VERSION" -m "$RELEASE_VERSION"
-          git push origin "$RELEASE_VERSION"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_VERSION"
 
       - name: Create GitHub release
         env:

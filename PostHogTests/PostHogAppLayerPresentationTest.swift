@@ -248,16 +248,19 @@
             return containers
         }
 
-        /// The layers above the window's, which every chain walk also reaches.
-        private func windowAncestors(_ window: UIWindow) -> Int {
-            sequence(first: window.layer, next: { $0.superlayer }).reduce(-1) { count, _ in count + 1 }
-        }
-
         private func allLayers(_ layer: CALayer) -> [CALayer] {
             [layer] + (layer.sublayers ?? []).flatMap(allLayers) + (layer.mask.map(allLayers) ?? [])
         }
 
-        @Test("Each layer gets the same chain answers with the memo, and a walk classifies each layer at most once",
+        /// Steps a chain memo that keeps only "app-defined" may take to answer each of `layers` once: one per layer
+        /// with an app-defined chain, and a full walk to the root for each of the others.
+        private func memoStepBound(_ layers: [CALayer]) -> Int {
+            layers.reduce(0) { steps, layer in
+                steps + (layer.hasAppDefinedLayerInChain ? 1 : Array(sequence(first: layer, next: \.superlayer)).count)
+            }
+        }
+
+        @Test("Each layer gets the same chain answers with the memo, and a walk classifies each app-defined chain once",
               arguments: [Int?.none, 0, 10, 29], [false, true])
         func memoMatchesWalk(appDefinedAt: Int?, animating: Bool) async throws {
             let sut = makeSut()
@@ -279,12 +282,16 @@
             let memoized = CALayer.memoizingChains { layers.map { ($0.hasAppDefinedLayerInChain, $0.hasAnimationInChain) } }
             let memoizedSteps = CALayer.chainStepsForTesting
             #expect(memoized.elementsEqual(walked) { $0 == $1 })
+            let bound = memoStepBound(layers)
             #expect(memoizedSteps <= walkedSteps, "memo: \(memoizedSteps), walk: \(walkedSteps)")
-            #expect(memoizedSteps <= layers.count + windowAncestors(window), "steps: \(memoizedSteps), layers: \(layers.count)")
+            #expect(memoizedSteps <= bound, "steps: \(memoizedSteps), bound: \(bound)")
+            if appDefinedAt != nil {
+                #expect(memoizedSteps < walkedSteps, "memo: \(memoizedSteps), walk: \(walkedSteps)")
+            }
 
             CALayer.chainStepsForTesting = 0
             let rects = try #require(sut.integration.collectMaskableRects(in: window))
-            #expect(CALayer.chainStepsForTesting <= layers.count + windowAncestors(window), "walk steps: \(CALayer.chainStepsForTesting)")
+            #expect(CALayer.chainStepsForTesting <= bound, "walk steps: \(CALayer.chainStepsForTesting), bound: \(bound)")
             #expect(rects.count == Self.depth + Self.leafFields)
             if appDefinedAt != nil, animating {
                 #expect(rects.contains { $0.contains(window.bounds) }, "\(rects)")
@@ -396,9 +403,12 @@
             let child = CALayer()
             parent.addSublayer(child)
 
+            let appLayer = AppLayer()
+            appLayer.addSublayer(parent)
+
             let (onMain, offMain) = CALayer.memoizingChains { () -> (Bool, Bool) in
                 _ = child.hasAppDefinedLayerInChain
-                AppLayer().addSublayer(parent)
+                parent.removeFromSuperlayer()
                 nonisolated(unsafe) let child = child
                 nonisolated(unsafe) var offMain = false
                 let done = DispatchSemaphore(value: 0)
@@ -409,9 +419,9 @@
                 done.wait()
                 return (child.hasAppDefinedLayerInChain, offMain)
             }
-            #expect(!onMain, "the walk's memo answers on main")
-            #expect(offMain)
-            #expect(child.hasAppDefinedLayerInChain, "the memo ends with the walk")
+            #expect(onMain, "the walk's memo answers on main")
+            #expect(!offMain)
+            #expect(!child.hasAppDefinedLayerInChain, "the memo ends with the walk")
         }
     }
 

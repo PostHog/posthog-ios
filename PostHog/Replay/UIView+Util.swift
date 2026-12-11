@@ -507,9 +507,10 @@
             animationKeys() != nil || superlayer?.hasAnimationInChain == true
         }
 
-        /// Answers `hasAppDefinedLayerInChain` once per layer for the duration of `body`, so a walk that measures many
-        /// regions under the same ancestors pays for each ancestor once rather than once per region. The memo ends with
-        /// `body`, so the next walk reads the tree afresh. Off the main thread, or nested, `body` runs unmemoized.
+        /// Remembers each layer `hasAppDefinedLayerInChain` finds app-defined for the duration of `body`, so a walk that
+        /// measures many regions under the same app-defined ancestor pays for that chain once rather than once per region.
+        /// The memo ends with `body`, so the next walk reads the tree afresh. Off the main thread, or nested, `body` runs
+        /// unmemoized.
         static func memoizingChains<T>(_ body: () -> T) -> T {
             guard Thread.isMainThread, ChainMemo.active == nil else {
                 return body()
@@ -532,22 +533,26 @@
                 Thread.isMainThread ? active : nil
             }
 
+            // Only "app-defined" is kept. App code the walk calls (an `accessibilityIdentifier` getter, say) can move a
+            // layer under an app-defined one, and `presentation()` copies the chain the layer has now, so a stale "not
+            // app-defined" would copy that layer. A stale "app-defined" reads the model, as the walk does for any app-defined
+            // chain, and copies nothing.
             // Values retain their layer so an identifier can't be reused by a new layer inside the scope.
-            // A stale "not app-defined" after app code moves a layer during the walk is safe: the move isn't committed
-            // yet, so `presentation()` still reads the chain the cached answer describes.
-            private var appDefined: [ObjectIdentifier: (layer: CALayer, inChain: Bool)] = [:]
+            private var appDefined: [ObjectIdentifier: CALayer] = [:]
 
             func appDefinedInChain(_ layer: CALayer) -> Bool {
                 let key = ObjectIdentifier(layer)
-                if let cached = appDefined[key] {
-                    return cached.inChain
+                if appDefined[key] != nil {
+                    return true
                 }
                 #if TESTING
                     CALayer.chainStepsForTesting += 1
                 #endif
-                let inChain = layer.isAppDefined || layer.superlayer.map(appDefinedInChain) == true
-                appDefined[key] = (layer, inChain)
-                return inChain
+                guard layer.isAppDefined || layer.superlayer.map(appDefinedInChain) == true else {
+                    return false
+                }
+                appDefined[key] = layer
+                return true
             }
         }
 

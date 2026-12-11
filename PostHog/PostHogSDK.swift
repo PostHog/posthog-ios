@@ -4184,6 +4184,17 @@ let maxRetryDelay = 30.0
             return ["maskAllTextInputs": resolved.maskAllTextInputs, "maskAllImages": resolved.maskAllImages]
         }
 
+        /// Whether the project's remote config enables network timing capture for session replay
+        /// (`capturePerformance.network_timing`). First-party wrappers that record network samples
+        /// themselves read this, because they turn `captureNetworkTelemetry` off and so install no
+        /// network plugin. Does not read the local `captureNetworkTelemetry` flag.
+        /// Returns false when no remote config is cached.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkTimingEnabledRemotely() -> Bool {
+            PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig?.getRemoteConfig())
+        }
+
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers
         /// that evaluate trigger groups themselves. `0` means no minimum, `nil` goes back to the remote
         /// config value, and a negative value is ignored. Takes effect at once and survives session changes.

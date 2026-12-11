@@ -144,6 +144,54 @@
             #expect(PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: config) == false)
         }
 
+        // MARK: - Remote network timing SPI
+
+        private func makeSdk(cachedRemoteConfig: [String: Any]?, captureNetworkTelemetry: Bool = true) -> PostHogSDK {
+            let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+            config.sessionReplay = true
+            config.sessionReplayConfig.captureNetworkTelemetry = captureNetworkTelemetry
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            config.preloadFeatureFlags = false
+            config.disableRemoteConfigForTesting = true
+            if let cachedRemoteConfig {
+                PostHogStorage(config).setDictionary(forKey: .remoteConfig, contents: cachedRemoteConfig)
+            }
+            PostHogReplayIntegration.clearInstalls()
+            return PostHogSDK.with(config)
+        }
+
+        @Test("Remote network timing SPI returns false with no cached remote config")
+        func remoteNetworkTimingFalseWithoutCachedConfig() {
+            let sut = makeSdk(cachedRemoteConfig: nil)
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkTimingEnabledRemotely() == false)
+        }
+
+        @Test("Remote network timing SPI returns the cached capturePerformance value", arguments: [
+            (["network_timing": true] as Any, true),
+            (["network_timing": false] as Any, false),
+            (false as Any, false),
+        ])
+        func remoteNetworkTimingReadsCachedConfig(capturePerformance: Any, expected: Bool) {
+            let sut = makeSdk(cachedRemoteConfig: ["capturePerformance": capturePerformance])
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkTimingEnabledRemotely() == expected)
+        }
+
+        @Test("Remote network timing SPI ignores the local captureNetworkTelemetry flag", arguments: [true, false])
+        func remoteNetworkTimingIgnoresLocalFlag(remoteEnabled: Bool) {
+            let sut = makeSdk(
+                cachedRemoteConfig: ["capturePerformance": ["network_timing": remoteEnabled]],
+                captureNetworkTelemetry: false
+            )
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkTimingEnabledRemotely() == remoteEnabled)
+        }
+
         @Test("Network replay capture ignores PostHog ingestion requests", arguments: [
             IgnoredNetworkRequestCase(
                 name: "ignores snapshot ingestion on the configured host",

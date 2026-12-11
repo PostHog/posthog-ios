@@ -133,8 +133,8 @@ struct RRScreenshotFrameTest {
         ]
         /// Native scales, one non-integer.
         private static let scales: [CGFloat] = [2, 2.5, 3]
-        /// Upload scales: integer and non-integer downsampling ratios down to the `screenshotScale` floor (0.1 of
-        /// native), and at or above native scale.
+        /// Upload scales: integer and non-integer downsampling ratios, down to and past the `screenshotScale` floor (0.1
+        /// of native, so 0.2 at 2x), and at or above native scale.
         private static let pixelScales: [CGFloat] = [0.2, 0.3, 0.5, 1, 1.5, 2, 3]
 
         struct Bitmap: Equatable {
@@ -160,7 +160,9 @@ struct RRScreenshotFrameTest {
         }
 
         /// High-contrast noise. `secretSeed` re-rolls only the native pixels that any mask touches.
-        static func noise(scale: CGFloat, seed: UInt64, secretSeed: UInt64? = nil) throws -> UIImage {
+        static func noise(
+            scale: CGFloat, seed: UInt64, secretSeed: UInt64? = nil, displayP3: Bool = false, size: CGSize = size
+        ) throws -> UIImage {
             let width = Int(size.width * scale), height = Int(size.height * scale)
             var state = seed
             var secretState = secretSeed ?? 0
@@ -181,9 +183,10 @@ struct RRScreenshotFrameTest {
                 }
             }
             let provider = try #require(CGDataProvider(data: Data(rgba) as CFData))
+            let space = try #require(displayP3 ? CGColorSpace(name: CGColorSpace.displayP3) : CGColorSpaceCreateDeviceRGB())
             let cgImage = try #require(CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
             ))
             return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
@@ -229,6 +232,23 @@ struct RRScreenshotFrameTest {
         func maskedContentHasNoEffect(scale: CGFloat, pixelScale: CGFloat) throws {
             let first = try Self.masked(Self.noise(scale: scale, seed: 7, secretSeed: 11), pixelScale: pixelScale)
             let second = try Self.masked(Self.noise(scale: scale, seed: 7, secretSeed: 99), pixelScale: pixelScale)
+            #expect(first == second)
+        }
+
+        @Test("a Display P3 screenshot hides what's under its masks", arguments: scales, pixelScales)
+        func displayP3HidesMaskedContent(scale: CGFloat, pixelScale: CGFloat) throws {
+            let first = try Self.masked(Self.noise(scale: scale, seed: 7, secretSeed: 11, displayP3: true), pixelScale: pixelScale)
+            let second = try Self.masked(Self.noise(scale: scale, seed: 7, secretSeed: 99, displayP3: true), pixelScale: pixelScale)
+            #expect(first == second)
+            let leaks = Self.covered(first, scale: scale).filter { first.pixel($0) != [0, 0, 0, 255] }
+            #expect(leaks.isEmpty, "\(leaks.count) masked pixels are not black")
+        }
+
+        @Test("a full-screen 3x screenshot at the default upload scale hides what's under its masks")
+        func fullScreenHidesMaskedContent() throws {
+            let screen = CGSize(width: 390, height: 844)
+            let first = try Self.masked(Self.noise(scale: 3, seed: 7, secretSeed: 11, size: screen), pixelScale: 1)
+            let second = try Self.masked(Self.noise(scale: 3, seed: 7, secretSeed: 99, size: screen), pixelScale: 1)
             #expect(first == second)
         }
 

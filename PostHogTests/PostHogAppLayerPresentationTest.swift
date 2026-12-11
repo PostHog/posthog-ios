@@ -361,7 +361,7 @@
             defer { window.isHidden = true }
             let wrapper = AppLayerView(frame: window.bounds)
             window.addSubview(wrapper)
-            let container = change != .becomesAppDefined
+            let container = change == .startsAnimating
                 ? AppLayerView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
                 : UIView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
             let first = UITextField(frame: CGRect(x: 10, y: 10, width: 120, height: 30))

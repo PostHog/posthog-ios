@@ -3892,4 +3892,256 @@
             unsafeBitCast(AddressTypedContents.self as AnyClass, to: UInt.self)
         }
     }
+
+    /// The mask walk replays the views the GPU mirror's walk met, and reads a view's subviews only where its child records
+    /// aren't exactly them, in order.
+    @Suite("Mask walk replay of the GPU mirror's views", .serialized)
+    @MainActor
+    struct PostHogMaskWalkReplayTest: GPUCaptureTesting {
+        private struct Walked {
+            let replay: [ObjectIdentifier]
+            let live: [ObjectIdentifier]
+            let replays: Int
+            let guardFallbacks: Int
+        }
+
+        private let integration = PostHogReplayIntegration()
+
+        private func makeTree() -> (window: UIWindow, parent: UIView, plain: UIView, first: UIView, second: UIView) {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 300))
+            window.backgroundColor = .white
+            window.isHidden = false
+            let parent = UIView(frame: window.bounds)
+            window.addSubview(parent)
+            let plain = UIView(frame: CGRect(x: 10, y: 10, width: 100, height: 30))
+            let first = Self.noCapture(CGRect(x: 10, y: 60, width: 100, height: 30))
+            let second = Self.noCapture(CGRect(x: 10, y: 110, width: 100, height: 30))
+            plain.backgroundColor = .red
+            for view in [plain, first, second] {
+                parent.addSubview(view)
+            }
+            return (window, parent, plain, first, second)
+        }
+
+        private static func noCapture(_ frame: CGRect) -> UIView {
+            let view = UIView(frame: frame)
+            view.backgroundColor = .blue
+            view.accessibilityIdentifier = "ph-no-capture"
+            return view
+        }
+
+        /// Builds a frame of `window`, runs `afterBuild`, then collects its masks from the frame's records, edited by
+        /// `edit`, and live.
+        private func walk(_ window: UIWindow, afterBuild: () -> Void = {},
+                          editing edit: (inout [PostHogReplayIntegration.ViewRecord]) throws -> Void = { _ in },
+                          records otherRecords: [PostHogReplayIntegration.ViewRecord]? = nil) throws -> Walked
+        {
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            afterBuild()
+            var records = try otherRecords ?? #require(frame.viewRecords)
+            try edit(&records)
+            let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
+            let guardFallbacks = PostHogReplayIntegration.ViewReplay.guardFallbacksForTesting
+            let replayed = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                            containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                            layerCandidates: frame.layerCandidates, viewRecords: records) ?? []
+            let walkedReplays = PostHogReplayIntegration.ViewReplay.replaysForTesting - replays
+            let walkedFallbacks = PostHogReplayIntegration.ViewReplay.guardFallbacksForTesting - guardFallbacks
+            let live = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                        containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                        layerCandidates: frame.layerCandidates) ?? []
+            return Walked(replay: replayed.map(\.owner), live: live.map(\.owner), replays: walkedReplays, guardFallbacks: walkedFallbacks)
+        }
+
+        private func index(of view: UIView, in records: [PostHogReplayIntegration.ViewRecord]) throws -> Int {
+            try #require(records.firstIndex { $0.view === view })
+        }
+
+        @Test("replays the views the mirror met, masking what the live walk masks")
+        func replaysTheMirrorsViews() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("collecting twice from one frame's records gives the same masks")
+        func repeatedCollectsOnOneFrame() throws {
+            let tree = makeTree()
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            tree.window.layoutIfNeeded()
+            CATransaction.flush()
+            let frame = try #require(mirror.build(window: tree.window, scale: 1))
+            defer { frame.release() }
+            let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
+            let collect = {
+                integration.collectMaskedRegions(in: tree.window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                 containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                 layerCandidates: frame.layerCandidates, viewRecords: frame.viewRecords)?.map(\.owner) ?? []
+            }
+            let first = collect()
+            let second = collect()
+            #expect(PostHogReplayIntegration.ViewReplay.replaysForTesting - replays == 2)
+            #expect(first == second)
+            #expect(first == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+        }
+
+        // UIKit derives subviews from sublayers, so this can't leave the records out of order. Pinned here so an OS
+        // that stops doing it shows.
+        @Test("reordering sublayers reorders the subviews, and the replay follows")
+        func reorderedSublayers() throws {
+            let tree = makeTree()
+            tree.parent.layer.insertSublayer(tree.second.layer, below: tree.first.layer)
+            #expect(tree.parent.subviews == [tree.plain, tree.second, tree.first])
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.second), ObjectIdentifier(tree.first)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a view's layer moved under another view's layer makes it that view's subview, and the replay follows")
+        func layerMovedUnderAnotherView() throws {
+            let tree = makeTree()
+            tree.plain.layer.addSublayer(tree.first.layer)
+            #expect(tree.first.superview === tree.plain)
+            #expect(tree.plain.subviews == [tree.first])
+            #expect(tree.parent.subviews == [tree.plain, tree.second])
+            let walked = try walk(tree.window)
+            #expect(walked.guardFallbacks == 0)
+            #expect(Set(walked.replay) == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        // The walk records the view under the parent's, which the guard rejects. Neither walk reaches the view then, as
+        // before the replay.
+        @Test("a view's layer moved under a plain layer leaves the view with no superview, and the parent is walked live")
+        func layerMovedUnderAPlainLayer() throws {
+            let tree = makeTree()
+            let foreign = CALayer()
+            foreign.frame = tree.parent.bounds
+            tree.parent.layer.addSublayer(foreign)
+            foreign.addSublayer(tree.first.layer)
+            #expect(tree.first.superview == nil)
+            #expect(tree.parent.subviews == [tree.plain, tree.second])
+            let walked = try walk(tree.window)
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a zero-size clipping view the mirror can't place is skipped, as the live walk skips it")
+        func zeroSizeClippingViewUnderATransform() throws {
+            let tree = makeTree()
+            tree.parent.layer.sublayerTransform = CATransform3DMakeScale(1, 1, 1.5)
+            let clipping = UIView(frame: .zero)
+            clipping.clipsToBounds = true
+            let hidden = Self.noCapture(CGRect(x: 0, y: 0, width: 50, height: 20))
+            clipping.addSubview(hidden)
+            tree.parent.addSubview(clipping)
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(!walked.replay.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a zero-size clipping view that stops clipping after the mirror's walk is read again, so its private child is masked")
+        func zeroSizeClippingViewStopsClipping() throws {
+            let tree = makeTree()
+            tree.parent.layer.sublayerTransform = CATransform3DMakeScale(1, 1, 1.5)
+            let clipping = UIView(frame: .zero)
+            clipping.clipsToBounds = true
+            let hidden = Self.noCapture(CGRect(x: 0, y: 0, width: 50, height: 20))
+            clipping.addSubview(hidden)
+            tree.parent.addSubview(clipping)
+            let walked = try walk(tree.window, afterBuild: { clipping.clipsToBounds = false })
+            #expect(walked.live.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a subview added after the mirror's walk is found by the live walk of its superview")
+        func subviewAddedAfterTheWalk() throws {
+            let tree = makeTree()
+            let added = Self.noCapture(CGRect(x: 10, y: 160, width: 100, height: 30))
+            let walked = try walk(tree.window, afterBuild: { tree.parent.addSubview(added) })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay.contains(ObjectIdentifier(added)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a child record dropped from the records falls back to the live walk")
+        func droppedChildRecord() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                guard let first = try? index(of: tree.first, in: records), let plain = try? index(of: tree.plain, in: records) else { return }
+                records[plain].nextSibling = records[first].nextSibling
+            })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("child records out of order fall back to the live walk")
+        func reorderedChildRecords() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                guard let parent = try? index(of: tree.parent, in: records), let plain = try? index(of: tree.plain, in: records),
+                      let first = try? index(of: tree.first, in: records) else { return }
+                // plain, first, second becomes first, plain, second.
+                records[parent].firstChild = Int32(first)
+                records[plain].nextSibling = records[first].nextSibling
+                records[first].nextSibling = Int32(plain)
+            })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a visible view whose record says skipped is walked live, so its mask is still collected")
+        func skippedRecordOfAVisibleView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a skipped record whose view is hidden in this capture stays out of the masks")
+        func skippedRecordOfAHiddenView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, afterBuild: { tree.first.isHidden = true }, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("each window replays its own records, and another window's records are walked live")
+        func multipleWindows() throws {
+            let one = makeTree()
+            let other = makeTree()
+            let own = try walk(other.window)
+            #expect(own.replays == 1)
+            #expect(own.replay == own.live)
+
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            let frame = try #require(mirror.build(window: one.window, scale: 1))
+            defer { frame.release() }
+            let foreign = try walk(other.window, records: frame.viewRecords)
+            #expect(foreign.replays == 0)
+            #expect(foreign.replay == [ObjectIdentifier(other.first), ObjectIdentifier(other.second)])
+            #expect(foreign.replay == foreign.live)
+        }
+    }
 #endif

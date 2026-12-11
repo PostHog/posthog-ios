@@ -507,7 +507,8 @@
         }
 
         /// Remembers each layer `hasAppDefinedLayerInChain` finds app-defined while `body` runs, so masked regions under
-        /// the same app-defined ancestor pay for its chain once. Off the main thread, or nested, `body` runs unmemoized.
+        /// the same app-defined ancestor pay for its chain once. Off the main thread `body` runs unmemoized; nested, it shares the
+        /// outer walk's memo.
         static func memoizingChains<T>(_ body: () -> T) -> T {
             guard Thread.isMainThread, ChainMemo.active == nil else {
                 return body()

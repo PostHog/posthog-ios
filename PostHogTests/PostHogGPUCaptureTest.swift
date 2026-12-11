@@ -2636,6 +2636,42 @@
             #expect(pixels.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
         }
 
+        @Test("A drawn layer at a fractional window origin, partly covered for a postHogMask extent, tints no pixel past the cover with the covered pixels")
+        func partlyCoveredLayerAtFractionalOriginBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 160, height: 100))
+            // Magenta from window x 40 to 100, flush with the reporter's left and right edges.
+            paint.secretX = 19.5
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 40, y: 40, width: 60, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right part kept, so the layer was covered, not replaced")
+        }
+
+        @Test("A partly covered drawn layer too large to pin is replaced whole")
+        func partlyCoveredLayerTooLargeToPinIsReplacedWhole() async throws {
+            let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
+            defer { fixture.close() }
+            // Over the pinned bitmap budget even at one pixel per point.
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 1100, height: 1000))
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let rest = CGRect(x: 100, y: 0, width: 220, height: 640)
+            #expect(pixels.count(in: rest, where: Self.isBlack) == 220 * 640, "the layer was covered, not replaced")
+        }
+
         @Test(
             "Main-thread cost of pinning a partly covered layer's backing store, per layer (prints, doesn't assert)",
             .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")

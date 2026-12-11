@@ -264,11 +264,11 @@
         }
 
         /// The part of `rect` (window coordinates) to cover in a copy placed by `toWindow`, in its bounds coordinates:
-        /// out to whole output pixels at `scale`, and clipped to the bounds unless the content can spill past them.
-        static func hole(_ rect: CGRect, in copy: MirrorNode, toWindow: CGAffineTransform, scale: CGFloat) -> CGRect? {
+        /// out to whole output pixels at `scale` plus `outset` more, and clipped to the bounds unless the content can spill past them.
+        static func hole(_ rect: CGRect, in copy: MirrorNode, toWindow: CGAffineTransform, scale: CGFloat, outset: CGFloat = 0) -> CGRect? {
             guard abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c) > .ulpOfOne, scale > 0 else { return nil }
             // A cover edge inside a pixel would leave that pixel to rounding.
-            let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+            let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral.insetBy(dx: -outset, dy: -outset)
             let local = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale).concatenating(toWindow.inverted()))
             let hole = local.intersection(drawnRect(copy))
             return hole.isNull || hole.isEmpty ? nil : hole
@@ -482,9 +482,10 @@
         {
             guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
                   !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false),
-                  pinBackingStore(of: [entry.copy] + others, toWindow: toWindow)
+                  let resampled = pinBackingStore(of: [entry.copy] + others, toWindow: toWindow)
             else { return false }
-            apply(PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale), to: entry.copy, others: others)
+            let hole = PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale, outset: resampled ? 1 : 0)
+            apply(hole, to: entry.copy, others: others)
             return true
         }
 
@@ -508,20 +509,23 @@
 
         /// Main thread. Gives each copy sharing a backing store a bitmap of the buffer it shows now: a host redraw swaps
         /// the store's buffers in place, and the frame reads them only when the encode queue makes its layers, so a redraw
-        /// before then would show new content under covers placed for the old. False when one can't be drawn.
-        private func pinBackingStore(of copies: [MirrorNode], toWindow: CGAffineTransform) -> Bool {
+        /// before then would show new content under covers placed for the old. Nil when one can't be drawn; true when one
+        /// was drawn below its own scale, whose coarser pixels the frame can blend across the cover's edge.
+        private func pinBackingStore(of copies: [MirrorNode], toWindow: CGAffineTransform) -> Bool? {
             let windowScale = scale * sqrt(abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c))
+            var resampled = false
             for copy in copies {
                 guard let contents = copy.contents, PostHogGPUMirrorCapture.isBackingStore(contents) else { continue }
                 let pixelScale = min(copy.contentsScale, windowScale)
-                guard let pinned = PostHogInlineMask.bitmap(of: copy, scale: pixelScale) else { return false }
+                guard let pinned = PostHogInlineMask.bitmap(of: copy, scale: pixelScale) else { return nil }
+                resampled = resampled || pixelScale < copy.contentsScale
                 copy.contents = pinned
                 copy.contentsScale = pixelScale
                 copy.contentsGravity = .resize
                 copy.contentsRect = PostHogGPUMirrorCapture.unitRect
                 copy.contentsCenter = PostHogGPUMirrorCapture.unitRect
             }
-            return true
+            return resampled
         }
 
         private mutating func hide(_ copy: MirrorNode) {
@@ -531,11 +535,11 @@
     }
 
     extension PostHogInlineMask {
-        /// Main thread. `copy`'s contents as it shows them in its bounds, at `scale`.
+        /// Main thread. `copy`'s contents as it shows them in its bounds, at `scale`; nil past the bitmap budget.
         static func bitmap(of copy: MirrorNode, scale: CGFloat) -> CGImage? {
             let size = copy.bounds.size
             let width = Int((size.width * scale).rounded(.up)), height = Int((size.height * scale).rounded(.up))
-            guard width > 0, height > 0,
+            guard width > 0, height > 0, width * height * 4 <= maxBitmapBytes,
                   let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: sRGB, bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)
             else { return nil }

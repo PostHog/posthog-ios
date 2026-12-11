@@ -249,14 +249,12 @@ let maxRetryDelay = 30.0
             // available for flag requests. Seeded from the anonymous ID on first init.
             _ = config.storageManager?.getDeviceId()
 
-            let theRemoteConfig = PostHogRemoteConfig(config, theStorage, api, { [weak self] in
+            let theRemoteConfig = PostHogRemoteConfig(config, theStorage, api) { [weak self] in
                 self?.getDefaultPersonProperties() ?? [:]
-            }, { [weak self] flagKey, flagValue in
-                self?.reportFeatureFlagCalled(flagKey: flagKey, flagValue: flagValue)
-            }, currentSessionId: { [weak self] in
+            } currentSessionId: { [weak self] in
                 // Read-only: takes only the session manager's lock and never rotates.
                 self?.sessionManager.getSessionId(readOnly: true)
-            })
+            }
             remoteConfig = theRemoteConfig
 
             #if !os(watchOS)

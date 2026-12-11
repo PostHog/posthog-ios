@@ -347,6 +347,8 @@
             case startsAnimating
             /// The fields' container moves under an app-defined layer.
             case becomesAppDefined
+            /// The fields' container moves out from under an app-defined layer.
+            case leavesAppDefined
         }
 
         /// Two masked fields in a container; the second's `accessibilityIdentifier` getter, which the walk reads after
@@ -359,7 +361,7 @@
             defer { window.isHidden = true }
             let wrapper = AppLayerView(frame: window.bounds)
             window.addSubview(wrapper)
-            let container = change == .startsAnimating
+            let container = change != .becomesAppDefined
                 ? AppLayerView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
                 : UIView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
             let first = UITextField(frame: CGRect(x: 10, y: 10, width: 120, height: 30))
@@ -368,12 +370,12 @@
             second.text = "secret"
             container.addSubview(first)
             container.addSubview(second)
-            window.addSubview(container)
+            (change == .leavesAppDefined ? wrapper : window).addSubview(container)
             window.layoutIfNeeded()
             try await commit()
 
             var fired = 0
-            second.onMarkRead = { [weak container] in
+            second.onMarkRead = { [weak container, weak window] in
                 fired += 1
                 guard let container else { return }
                 switch change {
@@ -385,6 +387,8 @@
                     container.layer.add(animation, forKey: "midWalk")
                 case .becomesAppDefined:
                     wrapper.addSubview(container)
+                case .leavesAppDefined:
+                    window?.addSubview(container)
                 }
             }
             AppLayer.copies = 0
@@ -392,8 +396,14 @@
             let rects = try #require(sut.integration.collectMaskableRects(in: window))
             #expect(fired == 1)
             #expect(AppLayer.copies == 0)
-            if change == .startsAnimating {
+            switch change {
+            case .startsAnimating:
                 #expect(rects.contains { $0.contains(window.bounds) }, "\(rects)")
+            case .becomesAppDefined, .leavesAppDefined:
+                for field in [first, second] {
+                    let drawn = field.convert(field.bounds, to: window)
+                    #expect(rects.contains { $0.contains(drawn) }, "\(drawn) not in \(rects)")
+                }
             }
         }
 
@@ -422,6 +432,21 @@
             #expect(onMain, "the walk's memo answers on main")
             #expect(!offMain)
             #expect(!child.hasAppDefinedLayerInChain, "the memo ends with the walk")
+        }
+
+        @Test("A nested memo scope shares the outer walk's memo")
+        func nestedScopeSharesMemo() {
+            let child = CALayer()
+            let appLayer = AppLayer()
+            appLayer.addSublayer(child)
+
+            let nested = CALayer.memoizingChains { () -> Bool in
+                _ = child.hasAppDefinedLayerInChain
+                child.removeFromSuperlayer()
+                return CALayer.memoizingChains { child.hasAppDefinedLayerInChain }
+            }
+            #expect(nested, "the nested scope reads the outer memo")
+            #expect(!child.hasAppDefinedLayerInChain)
         }
     }
 

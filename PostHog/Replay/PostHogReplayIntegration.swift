@@ -218,6 +218,8 @@
             "SwiftUI.GradientLayer", // Views like LinearGradient, RadialGradient, or AngularGradient
         ].compactMap(NSClassFromString)
 
+        private let maskWalkClassKindCache = PostHogMaskWalkClassKindCache()
+
         static let dispatchQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration",
                                                  target: .global(qos: .utility))
 
@@ -1370,7 +1372,9 @@
                 return
             }
 
-            if let textView = view as? UITextView { // TextEditor, SwiftUI.TextEditorTextView, SwiftUI.UIKitTextView
+            let kinds = maskWalkClassKindCache.kinds(of: view, compute: maskWalkClassKinds(computedFor:))
+
+            if kinds.contains(.textView), let textView = view as? UITextView { // TextEditor, SwiftUI.TextEditorTextView, SwiftUI.UIKitTextView
                 if isTextViewSensitive(textView, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text view's mask
@@ -1380,7 +1384,7 @@
             }
 
             /// SwiftUI: `TextField`, `SecureField` will land here
-            if let textField = view as? UITextField {
+            if kinds.contains(.textField), let textField = view as? UITextField {
                 if isTextFieldSensitive(textField, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text field's mask
@@ -1389,22 +1393,18 @@
                 }
             }
 
-            if let reactNativeTextView = reactNativeTextView {
-                if view.isKind(of: reactNativeTextView), maskAllTextInputs {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeText), maskAllTextInputs {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeParagraphView = reactNativeParagraphView {
-                if view.isKind(of: reactNativeParagraphView), maskAllTextInputs {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeParagraph), maskAllTextInputs {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
             /// SwiftUI: Some control images like the ones in `Picker` view may land here
-            if let image = view as? UIImageView {
+            if kinds.contains(.imageView), let image = view as? UIImageView {
                 if isImageViewSensitive(image, noCapture: marks.noCapture) || showsReplacedImage(image, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // subviews can draw outside the image view's bounds, so its mask may not cover them
@@ -1413,21 +1413,17 @@
                 }
             }
 
-            if let reactNativeImageView = reactNativeImageView {
-                if view.isKind(of: reactNativeImageView), maskAllImages {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeImage), maskAllImages {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeImageComponentView = reactNativeImageComponentView {
-                if view.isKind(of: reactNativeImageComponentView), maskAllImages {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeImageComponent), maskAllImages {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeSvgView, view.isKind(of: reactNativeSvgView) {
+            if kinds.contains(.reactNativeSvg) {
                 let content = reactNativeSvgContent(in: view)
                 let shouldMaskText = content.hasText && maskAllTextInputs
                 let shouldMaskGraphics = content.hasGraphic && maskAllImages
@@ -1438,7 +1434,7 @@
                 }
             }
 
-            if let label = view as? UILabel { // Text, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
+            if kinds.contains(.label), let label = view as? UILabel { // Text, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
                 if isLabelSensitive(label, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the label's mask
@@ -1447,7 +1443,7 @@
                 }
             }
 
-            if let webView = view as? WKWebView { // Link, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
+            if kinds.contains(.webView) { // Link, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
                 // since we cannot mask the webview content, if masking texts or images are enabled
                 // we mask the whole webview as well
                 if isAnyInputSensitive(noCapture: marks.noCapture) {
@@ -1458,7 +1454,7 @@
 
             // Compose Multiplatform draws text fields, text and images into one surface with no UIKit
             // view per element, so like a web view, mask the whole of it
-            if Self.isComposeMultiplatformView(type(of: view)), isAnyInputSensitive(noCapture: marks.noCapture) {
+            if kinds.contains(.composeMultiplatform), isAnyInputSensitive(noCapture: marks.noCapture) {
                 maskableWidgets.append(.init(view, in: window))
                 // an unclipped subview, such as a UIKit interop view, can draw outside the view's mask
                 findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates)
@@ -1466,7 +1462,7 @@
             }
 
             /// SwiftUI: `SwiftUI.UIKitIconPreferringButton` and other subclasses will land here
-            if let button = view as? UIButton {
+            if kinds.contains(.button), let button = view as? UIButton {
                 if isButtonSensitive(button, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // title and image insets can lay the button's subviews out past its bounds
@@ -1476,7 +1472,7 @@
             }
 
             /// SwiftUI: `Toggle` (no text, labels are just rendered to Text (swiftUIImageTypes))
-            if let theSwitch = view as? UISwitch {
+            if kinds.contains(.uiSwitch), let theSwitch = view as? UISwitch {
                 if isSwitchSensitive(theSwitch, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1484,19 +1480,16 @@
             }
 
             // detect any views that don't belong to the current process (likely system views)
-            if config?.sessionReplayConfig.maskAllSandboxedViews == true,
-               let systemSandboxedView,
-               view.isKind(of: systemSandboxedView)
-            {
+            if kinds.contains(.sandboxed), config?.sessionReplayConfig.maskAllSandboxedViews == true {
                 maskableWidgets.append(.init(view, in: window))
                 return
             }
 
             // if its a generic type and has subviews, subviews have to be checked first
-            let hasSubViews = !view.subviews.isEmpty
+            let hasSubViews = !kinds.isDisjoint(with: .readsSubviews) && !view.subviews.isEmpty
 
             /// SwiftUI: `Picker` with .pickerStyle(.wheel) will land here
-            if let picker = view as? UIPickerView {
+            if kinds.contains(.picker), let picker = view as? UIPickerView {
                 if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(picker, in: window))
                     return
@@ -1504,7 +1497,7 @@
             }
 
             /// SwiftUI: Text based views like `Text`, `Button`, `TextEditor`
-            if Self.swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) {
+            if kinds.contains(.swiftUITextBased) {
                 if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1512,7 +1505,7 @@
             }
 
             /// SwiftUI: Image based views like `Image`, `AsyncImage`. (Note: We check the layer type here)
-            if Self.swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) {
+            if kinds.contains(.swiftUIImageLayer) {
                 if isSwiftUIImageSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1520,7 +1513,7 @@
             }
 
             /// SwiftUI: `.drawingGroup()` and `Canvas` content (up to iOS 18)
-            if maskFlattenedContent(view, noCapture: marks.noCapture, window, &maskableWidgets) { return }
+            if kinds.contains(.swiftUIFlattened), maskFlattenedContent(view, noCapture: marks.noCapture, window, &maskableWidgets) { return }
 
             // SwiftUI iOS 26 (new SwiftUI rendering engine in Xcode 26)
             //
@@ -1536,7 +1529,7 @@
             }
 
             // this can be anything, so better to be conservative
-            if swiftUIGenericTypes.contains(where: { view.isKind(of: $0) }), !isSwiftUILayerSafe(view.layer) {
+            if kinds.contains(.swiftUIGenericUnsafeLayer) {
                 if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
@@ -1993,6 +1986,43 @@
         private func isSwiftUILayerSafe(_ layer: CALayer) -> Bool {
             swiftUISafeLayerTypes.contains(where: { layer.isKind(of: $0) })
         }
+
+        /// The class checks `findMaskableWidgets` makes of `view`, uncached.
+        private func maskWalkClassKinds(computedFor view: UIView) -> PostHogMaskWalkClassKinds {
+            func isKind(of cls: AnyClass?) -> Bool {
+                cls.map { view.isKind(of: $0) } ?? false
+            }
+            var kinds: PostHogMaskWalkClassKinds = []
+            if view is UITextView { kinds.insert(.textView) }
+            if view is UITextField { kinds.insert(.textField) }
+            if isKind(of: reactNativeTextView) { kinds.insert(.reactNativeText) }
+            if isKind(of: reactNativeParagraphView) { kinds.insert(.reactNativeParagraph) }
+            if view is UIImageView { kinds.insert(.imageView) }
+            if isKind(of: reactNativeImageView) { kinds.insert(.reactNativeImage) }
+            if isKind(of: reactNativeImageComponentView) { kinds.insert(.reactNativeImageComponent) }
+            if isKind(of: reactNativeSvgView) { kinds.insert(.reactNativeSvg) }
+            if view is UILabel { kinds.insert(.label) }
+            if view is WKWebView { kinds.insert(.webView) }
+            if Self.isComposeMultiplatformView(type(of: view)) { kinds.insert(.composeMultiplatform) }
+            if view is UIButton { kinds.insert(.button) }
+            if view is UISwitch { kinds.insert(.uiSwitch) }
+            if isKind(of: systemSandboxedView) { kinds.insert(.sandboxed) }
+            if view is UIPickerView { kinds.insert(.picker) }
+            if Self.swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) { kinds.insert(.swiftUITextBased) }
+            if Self.swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) { kinds.insert(.swiftUIImageLayer) }
+            if Self.swiftUIFlattenedContentTypes.contains(where: view.isKind(of:)) { kinds.insert(.swiftUIFlattened) }
+            if swiftUIGenericTypes.contains(where: { view.isKind(of: $0) }), !isSwiftUILayerSafe(view.layer) {
+                kinds.insert(.swiftUIGenericUnsafeLayer)
+            }
+            return kinds
+        }
+
+        #if TESTING
+            /// `view`'s kinds from the walk's cache, and computed afresh.
+            func maskWalkClassKindsForTesting(_ view: UIView) -> (cached: PostHogMaskWalkClassKinds, uncached: PostHogMaskWalkClassKinds) {
+                (maskWalkClassKindCache.kinds(of: view, compute: maskWalkClassKinds(computedFor:)), maskWalkClassKinds(computedFor: view))
+            }
+        #endif
 
         private func hasText(_ text: String?) -> Bool {
             if let text = text, !text.isEmpty {
@@ -2989,7 +3019,8 @@
             let key = ObjectIdentifier(viewClass)
             if let cached = composeViewClasses[key] { return cached }
             let isCompose = NSStringFromClass(viewClass).contains("androidx.compose.ui.window.")
-            composeViewClasses[key] = isCompose
+            // A class made at run time can be disposed and its address reused by another class.
+            if class_getImageName(viewClass) != nil { composeViewClasses[key] = isCompose }
             return isCompose
         }
 
@@ -4055,6 +4086,11 @@
         }
     #endif
 
+    #if TESTING
+        extension PostHogReplayIntegration {
+            static var composeViewClassCountForTesting: Int { composeViewClasses.count }
+        }
+    #endif
 #elseif os(iOS)
     // SPM builds with the `SessionReplay` trait disabled don't compile the replay engine, libwebp or
     // the replay API. This type only namespaces the mask-region helpers in PostHogMaskSettleAnalysis.swift,

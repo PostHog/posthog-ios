@@ -182,6 +182,7 @@
 		D6C0A7002F8000010000C012 /* PostHogMirrorNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */; };
 		D6C0A7002F8000010000C008 /* PostHogInlineMask.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */; };
 		D6C0A7002F8000010000C0B2 /* PostHogInlineMaskExtent.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */; };
+		D6C0A7002F8000010000C0C2 /* PostHogMaskWalkClassKinds.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */; };
 		D6C0A7002F8000010000C00A /* PostHogGPUMirrorTarget.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */; };
 		D6C0A7002F8000010000C002 /* PostHogGPUMirrorCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C001 /* PostHogGPUMirrorCapture.swift */; };
 		D6C0A7002F8000010007D1B1 /* PostHogGPUMirrorCapture+Support.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010007D1B2 /* PostHogGPUMirrorCapture+Support.swift */; };
@@ -1098,6 +1099,7 @@
 		D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMirrorNode.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogInlineMask.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogInlineMaskExtent.swift; sourceTree = "<group>"; };
+		D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMaskWalkClassKinds.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUMirrorTarget.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C001 /* PostHogGPUMirrorCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUMirrorCapture.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010007D1B2 /* PostHogGPUMirrorCapture+Support.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PostHogGPUMirrorCapture+Support.swift"; sourceTree = "<group>"; };
@@ -2196,6 +2198,7 @@
 				D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */,
 				D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */,
 				D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */,
+				D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */,
 				D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */,
 				DA30AE682D3EFB4F00465A64 /* Optional+Util.swift */,
 				69F518192BAC81FC00F52C14 /* UITextInputTraits+Util.swift */,
@@ -3604,6 +3607,7 @@
 				D6C0A7002F8000010000C012 /* PostHogMirrorNode.swift in Sources */,
 				D6C0A7002F8000010000C008 /* PostHogInlineMask.swift in Sources */,
 				D6C0A7002F8000010000C0B2 /* PostHogInlineMaskExtent.swift in Sources */,
+				D6C0A7002F8000010000C0C2 /* PostHogMaskWalkClassKinds.swift in Sources */,
 				D6C0A7002F8000010000C00A /* PostHogGPUMirrorTarget.swift in Sources */,
 				69261D192AD9673500232EC7 /* PostHogUploadInfo.swift in Sources */,
 				DAC699EC2CCA73E5000D1D6B /* ForwardingPickerViewDelegate.swift in Sources */,

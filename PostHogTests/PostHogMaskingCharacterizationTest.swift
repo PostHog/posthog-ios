@@ -11,6 +11,7 @@
     import SwiftUI
     import Testing
     import UIKit
+    import WebKit
 
     /// Characterization tests pinning the CURRENT behavior of the SwiftUI masking
     /// machinery: the tag-view traversal (`getTargetViews` and its helpers) and the
@@ -791,6 +792,146 @@
 
             window.layoutIfNeeded()
             #expect(integration.collectMaskableRects(in: window) == [CGRect(x: 10, y: 100, width: 100, height: 40)])
+        }
+    }
+
+    /// A view whose layer class is chosen per instance, so one view class pairs with more than one layer class.
+    private final class ChosenLayerView: UIView {
+        static var nextLayerClass: AnyClass = CALayer.self
+        override class var layerClass: AnyClass { nextLayerClass }
+    }
+
+    private final class ObservedLabel: UILabel {
+        @objc dynamic var observed = 0
+    }
+
+    @Suite("Mask walk class kind cache", .serialized)
+    @MainActor
+    struct PostHogMaskWalkClassKindCacheTest {
+        private static func chosenLayerView(_ layerClass: AnyClass) -> ChosenLayerView {
+            ChosenLayerView.nextLayerClass = layerClass
+            defer { ChosenLayerView.nextLayerClass = CALayer.self }
+            return ChosenLayerView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+        }
+
+        private static func fixtureViews() -> [UIView] {
+            let frame = CGRect(x: 0, y: 0, width: 120, height: 40)
+            let label = UILabel(frame: frame)
+            label.text = "secret"
+            let secure = UITextField(frame: frame)
+            secure.isSecureTextEntry = true
+            let reactNative = ["RCTParagraphComponentView", "RCTImageComponentView", "RNSVGSvgView", "RNSVGText"]
+                .compactMap { NSClassFromString($0) as? UIView.Type }
+                .map { $0.init(frame: frame) }
+            let swiftUILayers = ["SwiftUI.ImageLayer", "_TtC7SwiftUIP33_E19F490D25D5E0EC8A24903AF958E34115ColorShapeLayer", "SwiftUI.GradientLayer"]
+                .compactMap(NSClassFromString)
+                .map(chosenLayerView)
+            return [label, secure, UITextView(frame: frame), UIImageView(image: UIImage(systemName: "star")),
+                    UIButton(type: .system), UISwitch(), UIPickerView(), WKWebView(frame: frame), UIView(frame: frame),
+                    chosenLayerView(CALayer.self), chosenLayerView(CAShapeLayer.self)] + reactNative + swiftUILayers
+        }
+
+        private static func window(with views: [UIView]) -> UIWindow {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            for (index, view) in views.enumerated() {
+                view.frame.origin = CGPoint(x: 0, y: CGFloat(index) * 44)
+                window.addSubview(view)
+            }
+            window.isHidden = false
+            return window
+        }
+
+        @Test("cached kinds equal the uncached ones for UIKit, React Native, SwiftUI-layer, KVO and layerClass fixtures")
+        func fixturesMatchUncached() {
+            let observed = ObservedLabel(frame: CGRect(x: 0, y: 0, width: 120, height: 40))
+            observed.text = "secret"
+            let observation = observed.observe(\.observed) { _, _ in }
+            defer { observation.invalidate() }
+            #expect(object_getClass(observed) != ObservedLabel.self, "KVO didn't subclass the label")
+
+            let window = Self.window(with: Self.fixtureViews() + [observed])
+            defer { window.isHidden = true }
+            let integration = PostHogReplayIntegration()
+            _ = integration.collectMaskableRects(in: window)
+            #expect(phMaskWalkKindMismatches(in: window, integration: integration).isEmpty)
+
+            // Fresh instances of the same classes are answered from the cache.
+            let again = Self.window(with: Self.fixtureViews())
+            defer { again.isHidden = true }
+            #expect(phMaskWalkKindMismatches(in: again, integration: integration).isEmpty)
+            #expect(integration.maskWalkClassKindsForTesting(observed).cached.contains(.label))
+        }
+
+        @Test("one view class answers per layer class", .enabled(if: NSClassFromString("SwiftUI.ImageLayer") != nil))
+        func layerClassIsPartOfTheKey() throws {
+            let imageLayer = try #require(NSClassFromString("SwiftUI.ImageLayer"))
+            let integration = PostHogReplayIntegration()
+            let plain = Self.chosenLayerView(CALayer.self)
+            let image = Self.chosenLayerView(imageLayer)
+            #expect(integration.maskWalkClassKindsForTesting(plain).cached.isEmpty)
+            #expect(integration.maskWalkClassKindsForTesting(image).cached == [.swiftUIImageLayer])
+            #expect(integration.maskWalkClassKindsForTesting(plain).cached.isEmpty)
+        }
+
+        @Test("a class made at run time is never cached, so a disposed class's reused address can't answer for another")
+        func runtimeClassAddressReuse() throws {
+            // Both Swift classes with no members, so the subclasses take the same size of allocation.
+            let plainBase = try #require(NSClassFromString("RNSVGRenderable"))
+            let paragraphClass = try #require(NSClassFromString("RCTParagraphComponentView"))
+            let integration = PostHogReplayIntegration()
+            for _ in 0 ..< 20 {
+                let plainClass = try #require(objc_allocateClassPair(plainBase, "PHMaskWalkPlain_\(UUID().uuidString)", 0))
+                objc_registerClassPair(plainClass)
+                weak var released: UIView?
+                var plainLayerClass: AnyClass?
+                autoreleasepool {
+                    let plain = (plainClass as! UIView.Type).init(frame: .zero)
+                    released = plain
+                    plainLayerClass = object_getClass(plain.layer)
+                    #expect(integration.maskWalkClassKindsForTesting(plain).cached.isEmpty)
+                }
+                try #require(released == nil, "the plain view outlived its pool")
+                objc_disposeClassPair(plainClass)
+
+                // Same layer class, so a reused address would give the same key.
+                let textClass = try #require(objc_allocateClassPair(paragraphClass, "PHMaskWalkText_\(UUID().uuidString)", 0))
+                objc_registerClassPair(textClass)
+                let text = (textClass as! UIView.Type).init(frame: .zero)
+                try #require(object_getClass(text.layer) == plainLayerClass)
+                let kinds = integration.maskWalkClassKindsForTesting(text)
+                #expect(kinds.cached == kinds.uncached)
+                #expect(kinds.cached.contains(.reactNativeParagraph))
+            }
+        }
+
+        @Test("a class made at run time is never kept in the Compose lookup, whatever it answers")
+        func runtimeClassIsNotInTheComposeLookup() throws {
+            let integration = PostHogReplayIntegration()
+            let before = PostHogReplayIntegration.composeViewClassCountForTesting
+            for name in ["PHComposePlain_\(UUID().uuidString)", "PH.androidx.compose.ui.window.Surface\(UUID().uuidString.prefix(8))"] {
+                let cls = try #require(objc_allocateClassPair(UIView.self, name, 0))
+                objc_registerClassPair(cls)
+                let view = (cls as! UIView.Type).init(frame: .zero)
+                let kinds = integration.maskWalkClassKindsForTesting(view)
+                #expect(kinds.cached == kinds.uncached)
+                #expect(kinds.cached.contains(.composeMultiplatform) == name.contains("androidx.compose.ui.window."))
+            }
+            #expect(PostHogReplayIntegration.composeViewClassCountForTesting == before)
+        }
+
+        @Test("a class registered after the integration resolved its by-name lookups answers as it would uncached")
+        func lateRegisteredClass() throws {
+            let name = "RCTTextView"
+            try #require(NSClassFromString(name) == nil, "\(name) is already registered")
+            let early = PostHogReplayIntegration()
+            let lateClass = try #require(objc_allocateClassPair(UIView.self, name, 0))
+            objc_registerClassPair(lateClass)
+            let view = (lateClass as! UIView.Type).init(frame: .zero)
+
+            let earlyKinds = early.maskWalkClassKindsForTesting(view)
+            #expect(earlyKinds.cached == earlyKinds.uncached)
+            #expect(!earlyKinds.cached.contains(.reactNativeText))
+            #expect(PostHogReplayIntegration().maskWalkClassKindsForTesting(view).cached.contains(.reactNativeText))
         }
     }
 #endif

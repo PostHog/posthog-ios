@@ -83,7 +83,7 @@
         }
 
         /// Fills `copy`, the mirror of the glass shape `source`.
-        static func fill(_ copy: CALayer, source: CALayer, kind: Kind) {
+        static func fill(_ copy: MirrorNode, source: CALayer, kind: Kind) {
             let view = source.delegate as? UIView
             let traits = nearestView(of: source)?.traitCollection ?? UITraitCollection.current
             let owner = owningControl(of: view)
@@ -119,9 +119,9 @@
         }
 
         /// A system blur material and its wash, filling the panel's bounds.
-        private static func panelMaterial(for shape: CALayer, style: UIUserInterfaceStyle) -> [CALayer] {
+        private static func panelMaterial(for shape: MirrorNode, style: UIUserInterfaceStyle) -> [MirrorNode] {
             let effectView = panelEffectView(style == .dark ? darkPanelBlur : lightPanelBlur, size: shape.bounds.size)
-            let wash = CALayer()
+            let wash = MirrorNode(kind: .plain)
             wash.frame = shape.bounds
             wash.backgroundColor = style == .dark ? darkPanelWash : lightPanelWash
             return [detachedCopy(of: effectView.layer), wash]
@@ -140,10 +140,14 @@
 
         /// The effect view's layers stay with the view: the mirror tears its layers down off the main thread, and a
         /// view frees its subviews' layers when it goes. `init(layer:)` keeps the class, which a backdrop needs to
-        /// blur, but none of the state.
-        private static func detachedCopy(of layer: CALayer) -> CALayer {
-            let copy = type(of: layer).init(layer: layer)
-            copy.delegate = nil
+        /// blur, but none of the state. Main thread, in the mirror's transaction: the node holds the layer, and
+        /// `materialize` sets the state recorded here on it.
+        private static func detachedCopy(of layer: CALayer) -> MirrorNode {
+            let prebuilt = type(of: layer).init(layer: layer)
+            prebuilt.delegate = nil
+            let chain = PostHogGPUMirrorCapture.classChain(type(of: layer))
+            let copy = MirrorNode(prebuilt: prebuilt, kind: MirrorNode.kind(ofClassChain: chain),
+                                  isBackdrop: chain.contains { PostHogGPUMirrorCapture.initLayerClasses.contains($0) })
             copy.bounds = layer.bounds
             copy.position = layer.position
             copy.anchorPoint = layer.anchorPoint
@@ -153,8 +157,8 @@
             copy.backgroundColor = layer.backgroundColor
             copy.cornerRadius = layer.cornerRadius
             copy.masksToBounds = layer.masksToBounds
-            copy.filters = layer.filters
-            copy.compositingFilter = layer.compositingFilter
+            copy.filters = layer.filters?.map(PostHogGPUMirrorCapture.detachedFilter)
+            copy.compositingFilter = layer.compositingFilter.map(PostHogGPUMirrorCapture.detachedFilter)
             copy.sublayers = layer.sublayers?.map(detachedCopy)
             copy.mask = layer.mask.map(detachedCopy)
             return copy
@@ -162,7 +166,7 @@
 
         /// Takes the copy, whose bounds come from the presentation layer: UIKit sizes these shapes with a
         /// match-bounds animation, so the model layer's bounds are empty.
-        private static func isPanel(_ shape: CALayer) -> Bool {
+        private static func isPanel(_ shape: MirrorNode) -> Bool {
             min(shape.bounds.width, shape.bounds.height) >= panelMinimumSide
         }
 

@@ -2734,6 +2734,7 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
+            frame.freeze()
             let images = mirror.copiesForTesting.allObjects.compactMap { $0.contents as AnyObject? }
                 .filter { CFGetTypeID($0) == CGImage.typeID }.map { $0 as! CGImage }
             let placeholder = try #require(images.first)
@@ -3206,6 +3207,7 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
+            frame.freeze()
             let copy = try #require(mirror.copiesForTesting.allObjects.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [6, 4] })
             #expect(copy.lineDashPhase == 3)
             #expect(copy.miterLimit == 2)
@@ -3257,6 +3259,7 @@
             defer { layer.removeFromSuperlayer() }
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
+            frame.freeze()
             return mirror.copiesForTesting.allObjects.contains { ($0.contents as AnyObject?) === contents }
         }
 

@@ -5,7 +5,7 @@
     extension PostHogInlineMask {
         /// A copy in an `ExtentTree`.
         struct ExtentEntry {
-            let copy: CALayer
+            let copy: MirrorNode
             /// Where the copy's own drawing can reach, in window coordinates: the bounding box when rotated, or Core
             /// Animation's conversion where the mirror couldn't place the copy (3D or flipped geometry, or through a
             /// portal). The whole window when that drawing can't be bounded.
@@ -40,9 +40,8 @@
         /// is painted before its reporter's overlay; UI above it, in any host, after.
         struct ExtentTree {
             private(set) var entries: [ExtentEntry] = []
-            private let root: CALayer
+            private let root: MirrorNode
             private let tracked: Set<ObjectIdentifier>
-            private let isBackdrop: (CALayer) -> Bool
             /// Where each drawn tracked copy sits in paint order.
             private var drawn: [ObjectIdentifier: Int] = [:]
             /// Entries with a non-zero `zPosition`, or moved in depth inside a `CATransformLayer`. Either reorders only
@@ -51,10 +50,9 @@
 
             /// nil when the root lands nowhere finite, so no extent can be located in it. `tracked` are the copies whose
             /// drawn place is looked up: reporters', and rect-only regions'.
-            init?(root: CALayer, copies: CopyIndex, tracked: Set<ObjectIdentifier>, isBackdrop: @escaping (CALayer) -> Bool) {
+            init?(root: MirrorNode, copies: CopyIndex, tracked: Set<ObjectIdentifier>) {
                 self.root = root
                 self.tracked = tracked
-                self.isBackdrop = isBackdrop
                 entries.reserveCapacity(copies.count)
                 let bounds = copies.windowFrame(of: root, root: root, local: root.bounds)
                 let frame = collect(root, parent: nil, from: Ancestry(isDrawn: true, fadesApart: false, clip: bounds, clipsToRect: true), copies: copies)
@@ -96,8 +94,8 @@
             }
 
             /// A `CATransformLayer` sorts its sublayers by depth, so a 3D transform reorders them as a `zPosition` does.
-            private static func movesInDepth(_ layer: CALayer) -> Bool {
-                guard layer.superlayer is CATransformLayer else { return false }
+            private static func movesInDepth(_ layer: MirrorNode) -> Bool {
+                guard layer.superlayer?.kind == .transform else { return false }
                 return layer.anchorPointZ != 0 || layer.transform.m43 != 0 || !CATransform3DIsAffine(layer.transform)
             }
 
@@ -108,7 +106,7 @@
 
             /// Appends the layer and its subtree in pre-order, and returns the subtree's frame. Hidden copies are kept: a
             /// portal hides the source it shows, and what's masked there has to be masked in the portal's copy too.
-            private mutating func collect(_ layer: CALayer, parent: Int?, from ancestry: Ancestry, copies: CopyIndex) -> CGRect {
+            private mutating func collect(_ layer: MirrorNode, parent: Int?, from ancestry: Ancestry, copies: CopyIndex) -> CGRect {
                 let isDrawn = ancestry.isDrawn && !layer.isHidden
                 // An ancestor's ungrouped opacity fades its descendants' covers apart from their content too.
                 let fadesApart = ancestry.fadesApart || PostHogInlineMask.fadesApart(layer)
@@ -142,13 +140,13 @@
             }
 
             /// Where the layer's own drawing can reach in the window.
-            private func reach(of layer: CALayer, copies: CopyIndex) -> CGRect {
+            private func reach(of layer: MirrorNode, copies: CopyIndex) -> CGRect {
                 copies.windowFrame(of: layer, root: root, local: PostHogInlineMask.drawnRect(layer))
             }
 
             /// Where `mask` lets `layer` show, in window coordinates: what the mask draws, mapped through its geometry. nil
             /// when it draws content or a shape path, whose shape the colour would take, or its transform isn't affine.
-            private func maskClip(_ mask: CALayer, of layer: CALayer, copies: CopyIndex) -> CGRect? {
+            private func maskClip(_ mask: MirrorNode, of layer: MirrorNode, copies: CopyIndex) -> CGRect? {
                 guard !PostHogInlineMask.maskDrawsContent(mask), !PostHogInlineMask.drawsContent(mask),
                       CATransform3DIsAffine(mask.transform) else { return nil }
                 let bounds = mask.bounds
@@ -161,7 +159,7 @@
 
             /// Where the layer's shadow can reach in the window: its `shadowPath`, or the window frame of everything it
             /// holds (`subtree`), offset and blurred. The whole window when that isn't finite; clipped away by `masksToBounds`.
-            private func shadowReach(of layer: CALayer, subtree: CGRect, copies: CopyIndex) -> CGRect? {
+            private func shadowReach(of layer: MirrorNode, subtree: CGRect, copies: CopyIndex) -> CGRect? {
                 guard !layer.masksToBounds, layer.shadowOpacity > 0, PostHogInlineMask.isVisible(layer.shadowColor) else { return nil }
                 let offset = layer.shadowOffset
                 // A Gaussian blur fades out within three radii.
@@ -212,31 +210,31 @@
         }
 
         /// Whether the copy draws content of its own: contents, a shape, text or a pattern background.
-        static func drawsContent(_ copy: CALayer) -> Bool {
-            copy.contents != nil || (copy as? CAShapeLayer)?.path != nil || (copy as? CATextLayer)?.string != nil
+        static func drawsContent(_ copy: MirrorNode) -> Bool {
+            copy.contents != nil || copy.path != nil || copy.string != nil
                 || copy.backgroundColor?.pattern != nil
         }
 
         /// Whether the copy shows colour of its own without content: a background, border, gradient or shadow.
-        static func drawsColor(_ copy: CALayer) -> Bool {
+        static func drawsColor(_ copy: MirrorNode) -> Bool {
             isVisible(copy.backgroundColor) || copy.borderWidth > 0 && isVisible(copy.borderColor)
-                || (copy as? CAGradientLayer)?.colors?.isEmpty == false || copy.shadowOpacity > 0 && isVisible(copy.shadowColor)
+                || copy.colors?.isEmpty == false || copy.shadowOpacity > 0 && isVisible(copy.shadowColor)
         }
 
         /// Whether a sublayer can cover the copy's content: a blend could let the content through it, and ungrouped
         /// opacity fades the two apart. A filter or a plain or shape mask applies to the cover and the content together. A
         /// mask drawn from content would cut the cover into that content's shape, so its copy is replaced whole instead.
-        static func layerAllowsCover(_ copy: CALayer) -> Bool {
+        static func layerAllowsCover(_ copy: MirrorNode) -> Bool {
             copy.compositingFilter == nil && (copy.mask.map { !maskDrawsContent($0) } ?? true) && !fadesApart(copy)
         }
 
         /// Whether the copy's opacity applies per sublayer rather than to their composite.
-        static func fadesApart(_ copy: CALayer) -> Bool {
+        static func fadesApart(_ copy: MirrorNode) -> Bool {
             copy.opacity < 1 && !copy.allowsGroupOpacity
         }
 
         /// Whether an ancestor's ungrouped opacity fades the copy's sublayers apart from its content.
-        static func ancestorFadesApart(_ copy: CALayer) -> Bool {
+        static func ancestorFadesApart(_ copy: MirrorNode) -> Bool {
             var ancestor = copy.superlayer
             while let layer = ancestor {
                 if fadesApart(layer) { return true }
@@ -247,18 +245,19 @@
 
         /// The rect, in bounds coordinates, the copy's own drawing can reach: its bounds, or past them for a shape's
         /// path and stroke and contents that don't scale to the bounds. A filter's spread (a blur's fringe) isn't counted.
-        private static func drawnRect(_ copy: CALayer) -> CGRect {
+        private static func drawnRect(_ copy: MirrorNode) -> CGRect {
             let bounds = copy.bounds
             guard !copy.masksToBounds else { return bounds }
             var rect = bounds
             let gravity = copy.contentsGravity
             if let contents = copy.contents, gravity != .resize, gravity != .resizeAspect {
-                rect = PostHogGPUMirrorCapture.contentsExtent(copy, contents: contents, gravity: gravity, bounds: bounds)
+                rect = PostHogGPUMirrorCapture.contentsExtent(contents, gravity: gravity, bounds: bounds, contentsScale: copy.contentsScale,
+                                                              contentsRect: copy.contentsRect)
             }
-            if let shape = copy as? CAShapeLayer, let path = shape.path {
+            if let path = copy.path {
                 // A stroke reaches half its width past the path, and a miter join up to `miterLimit` half-widths; a
                 // square cap stays within twice.
-                let outset = shape.lineWidth / 2 * max(shape.miterLimit, 2)
+                let outset = copy.lineWidth / 2 * max(copy.miterLimit, 2)
                 rect = rect.union(path.boundingBox.insetBy(dx: -outset, dy: -outset))
             }
             return rect
@@ -266,7 +265,7 @@
 
         /// The part of `rect` (window coordinates) to cover in a copy placed by `toWindow`, in its bounds coordinates:
         /// out to whole output pixels at `scale`, and clipped to the bounds unless the content can spill past them.
-        static func hole(_ rect: CGRect, in copy: CALayer, toWindow: CGAffineTransform, scale: CGFloat) -> CGRect? {
+        static func hole(_ rect: CGRect, in copy: MirrorNode, toWindow: CGAffineTransform, scale: CGFloat) -> CGRect? {
             guard abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c) > .ulpOfOne, scale > 0 else { return nil }
             // A cover edge inside a pixel would leave that pixel to rounding.
             let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
@@ -283,8 +282,8 @@
 
         /// Black over `hole`, painted over the copy's own background and content and under its sublayers. Its border
         /// and shadow are drawn past any sublayer, so they turn black and off all round.
-        static func cover(_ hole: CGRect, in copy: CALayer) {
-            let cover = CALayer()
+        static func cover(_ hole: CGRect, in copy: MirrorNode) {
+            let cover = MirrorNode(kind: .plain)
             cover.frame = hole
             cover.backgroundColor = black
             copy.insertSublayer(cover, at: 0)
@@ -308,7 +307,7 @@
             // Flattened once, and only when a region needs it.
             let tracked = (reporters + rectOnly).reduce(into: Set<ObjectIdentifier>()) { $0.formUnion($1.copies) }
             guard !tracked.isEmpty,
-                  let tree = PostHogInlineMask.ExtentTree(root: root, copies: index, tracked: tracked, isBackdrop: isBackdrop)
+                  let tree = PostHogInlineMask.ExtentTree(root: root, copies: index, tracked: tracked)
             else { return ([], [:]) }
             var drawnRects: [Int: [CGRect]] = [:]
             for region in rectOnly {
@@ -424,7 +423,7 @@
 
         /// Masks a backdrop, which the walk's redaction doesn't: covered over the extent, or hidden. Whether the copy's
         /// subtree was hidden.
-        private mutating func maskBackdrop(_ entry: PostHogInlineMask.ExtentEntry, under rect: CGRect, others: [CALayer]) -> Bool {
+        private mutating func maskBackdrop(_ entry: PostHogInlineMask.ExtentEntry, under rect: CGRect, others: [MirrorNode]) -> Bool {
             guard !coverPartially(entry, under: rect, kind: .container, others: others) else { return false }
             // Hidden only where no cover can be placed: hiding takes its sublayers, outside the extent too.
             ([entry.copy] + others).forEach { hide($0) }
@@ -432,7 +431,7 @@
         }
 
         /// Masks the whole copy and each other copy of its source not masked yet. Whether `copy`'s subtree was hidden.
-        private mutating func maskWhole(_ copy: CALayer, others: [CALayer], treatment: PostHogInlineMask.ExtentTreatment,
+        private mutating func maskWhole(_ copy: MirrorNode, others: [MirrorNode], treatment: PostHogInlineMask.ExtentTreatment,
                                         kind: PostHogInlineMask.Kind, replacing: Bool) -> Bool
         {
             let source = index.source(of: copy)
@@ -443,7 +442,7 @@
         }
 
         /// Masks the whole copy: black, or its content as the walk does. Whether its subtree was hidden with it.
-        private mutating func maskWhole(_ copy: CALayer, source: CALayer?, treatment: PostHogInlineMask.ExtentTreatment,
+        private mutating func maskWhole(_ copy: MirrorNode, source: CALayer?, treatment: PostHogInlineMask.ExtentTreatment,
                                         kind: PostHogInlineMask.Kind, replacing: Bool) -> Bool
         {
             guard case let .color(strippingFirst) = treatment else {
@@ -470,7 +469,7 @@
             if visited.contains(ObjectIdentifier(copy)) {
                 return drawsColor ? .color(strippingFirst: false) : nil
             }
-            if isBackdrop(copy) { return .backdrop }
+            if copy.isBackdrop { return .backdrop }
             let kind = kind(of: copy, source: source)
             if PostHogInlineMask.drawsContent(copy) || kind.isTextInput { return .redact(kind) }
             return drawsColor ? .color(strippingFirst: true) : nil
@@ -479,7 +478,7 @@
         /// Covers the part of a partly reached copy under `rect`, and the same part of its other copies; false when only
         /// replacing it whole is safe, as for contents written in place, which can move out from under the cover.
         private mutating func coverPartially(_ entry: PostHogInlineMask.ExtentEntry, under rect: CGRect, kind: PostHogInlineMask.Kind,
-                                             others: [CALayer]) -> Bool
+                                             others: [MirrorNode]) -> Bool
         {
             guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
                   !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false)
@@ -491,7 +490,7 @@
         /// Covers the hole in `copy` and in each other copy of its source: a hole in bounds coordinates is the same
         /// part of the source in every copy. A copy whose bounds or sublayer space differs, or that can't take a cover
         /// (an ancestor's ungrouped opacity included), is blacked out whole.
-        private mutating func apply(_ hole: CGRect?, to copy: CALayer, others: [CALayer]) {
+        private mutating func apply(_ hole: CGRect?, to copy: MirrorNode, others: [MirrorNode]) {
             guard let hole else { return }
             PostHogInlineMask.cover(hole, in: copy)
             for other in others {
@@ -506,7 +505,7 @@
             }
         }
 
-        private mutating func hide(_ copy: CALayer) {
+        private mutating func hide(_ copy: MirrorNode) {
             copy.isHidden = true
             visited.insert(ObjectIdentifier(copy))
         }

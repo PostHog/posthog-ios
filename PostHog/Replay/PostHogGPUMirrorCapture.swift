@@ -18,6 +18,8 @@
         final class Frame {
             private let target: Target
             var scale: CGFloat { target.scale }
+            /// The mirror's nodes until `freeze` turns them into layers.
+            private var rootNode: MirrorNode?
             /// The cached wrapper keeps the mirror alive until `release`; this only identifies it.
             private weak var root: CALayer?
             /// Source layers whose whole subtree the mirror left out (hidden, transparent, clipped away, far off
@@ -29,17 +31,24 @@
             /// `culledLayers`: culling describes where the source sits, not where the portal shows it.
             /// Emptied by `freeze`.
             private(set) var portalSources: [PostHogPortalSource]
-            /// Every copy in the mirror, for masking them in place. Emptied by `freeze`.
+            /// Every copy in the mirror, by source, for masking them in place. Emptied by `freeze`.
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
-            var rootCopy: CALayer? { stageLock.withLock { stage == .built } ? root : nil }
+            var rootCopy: MirrorNode? { stageLock.withLock { stage == .built } ? rootNode : nil }
             /// Held through the render, so a `release` on main waits for one in flight.
             private let stageLock = NSLock()
             private var stage = FrameStage.built
 
-            fileprivate init(target: Target, root: CALayer, walk: Walk) {
+            #if TESTING
+                private let madeForTesting: (CALayer) -> Void
+            #endif
+
+            fileprivate init(target: Target, root: MirrorNode, walk: Walk, madeForTesting: @escaping (CALayer) -> Void) {
                 self.target = target
-                self.root = root
+                rootNode = root
+                #if TESTING
+                    self.madeForTesting = madeForTesting
+                #endif
                 culledLayers = walk.culled
                 portalSources = walk.portalSources.map { drawn in
                     var source = drawn.source
@@ -49,14 +58,25 @@
                 copies = walk.copies
             }
 
-            /// Main thread. Commits the mirror so CARenderer sees it: host changes to layers after this don't reach the frame,
-            /// so its geometry and masks stay as walked. A copy shares its host layer's contents, which the render reads on
-            /// the encode queue. A host redraw doesn't reach the frame, as Core Animation draws it into a new backing store,
-            /// but an `IOSurface` the host writes in place before the render does. Call after the mask walk (the commit can
-            /// move host layers) and in the same turn as `build`.
+            /// Main thread. Makes the mirror's layers from its nodes and commits them so CARenderer sees them: host changes
+            /// to layers after `build` don't reach the frame, so its geometry and masks stay as walked. A copy shares its host
+            /// layer's contents, which the render reads on the encode queue. A host redraw doesn't reach the frame, as Core
+            /// Animation draws it into a new backing store, but an `IOSurface` the host writes in place before the render does.
+            /// Call after the mask walk (the commit can move host layers) and in the same turn as `build`.
             func freeze() {
-                guard stageLock.withLock({ stage == .built }) else { return }
+                guard stageLock.withLock({ stage == .built }), let rootNode else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let root = rootNode.materialize { node, layer in
+                    #if TESTING
+                        if node.source != nil { madeForTesting(layer) }
+                    #endif
+                }
+                target.wrapper.sublayers = [root]
+                CATransaction.commit()
                 CATransaction.flush()
+                self.root = root
+                self.rootNode = nil
                 culledLayers = []
                 portalSources = []
                 copies = .init()
@@ -98,8 +118,9 @@
                 }
                 guard !alreadyReleased else { return }
                 copies = .init()
+                rootNode = nil
                 let wrapper = target.wrapper
-                guard wrapper.sublayers?.first === root else { return }
+                guard let root, wrapper.sublayers?.first === root else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 let detached = wrapper.sublayers ?? []
@@ -121,15 +142,8 @@
             case built, frozen, encoded, released
         }
 
-        /// The CALayer subclass a plain copy is made with.
-        private enum LayerKind {
-            case plain, gradient, text, shape
-            /// Flattening one into a plain layer would draw its sublayers off the 3D places their masks are measured at.
-            case transform
-        }
-
         private struct ClassInfo {
-            let kind: LayerKind
+            let kind: MirrorNode.Kind
             let unmirrorable: Bool
             let portal: Bool
             let glassShape: Bool
@@ -170,6 +184,26 @@
             func reset(on layer: CALayer) {
                 if changedValue(in: layer) != nil { layer.setValue(defaultValue, forKey: name) }
             }
+
+            /// The node's value when it differs from a fresh layer's.
+            func changedValue(in node: MirrorNode) -> NSObject? {
+                guard let recorded = node.privateValue(for: self) else { return changedValue(in: node.defaults) }
+                guard let value = recorded, !value.isEqual(defaultValue) else { return nil }
+                return value
+            }
+
+            func set(_ value: NSObject, on node: MirrorNode) {
+                node.setPrivateValue(value, for: self)
+            }
+
+            func reset(on node: MirrorNode) {
+                if changedValue(in: node) != nil { node.setPrivateValue(defaultValue, for: self) }
+            }
+
+            /// Any thread: writes only the layer `materialize` makes.
+            func apply(_ value: NSObject?, to layer: CALayer) {
+                layer.setValue(value, forKey: name)
+            }
         }
 
         fileprivate struct Walk {
@@ -181,7 +215,7 @@
             /// Sources a portal draws in place of themselves: left out where they sit, without being culled.
             var hiddenSources: Set<ObjectIdentifier> = []
             /// Copies of view-backed layers outside any portal, for hiding a source mirrored before its portal.
-            var viewCopies: [ObjectIdentifier: CALayer] = [:]
+            var viewCopies: [ObjectIdentifier: MirrorNode] = [:]
             /// Layers with a copy outside any portal.
             var inPlaceCopied: Set<ObjectIdentifier> = []
             var portalsInProgress: Set<ObjectIdentifier> = []
@@ -224,7 +258,7 @@
         private static let glassShapeClass = "CASDFElementLayer"
         private static let signedDistanceFieldPrefix = "CASDF"
         /// Backdrop blur only renders through the layer's own class; every other layer is copied into a plain CALayer.
-        private static let initLayerClasses: Set<String> = ["UICABackdropLayer", "CABackdropLayer"]
+        static let initLayerClasses: Set<String> = ["UICABackdropLayer", "CABackdropLayer"]
         /// Private contents types safe to share, besides CGImage and IOSurface. Image-queue contents (CAMetalLayer,
         /// video) are excluded: handing them to a second renderer stops the on-screen layer from updating.
         private static let shareablePrivateContentTypes: Set<String> = ["CAIOSurface", backingStoreType]
@@ -367,35 +401,41 @@
             CATransaction.flush()
             var walk = Walk(scale: scale, root: window.layer)
             walk.copies.reserve(lastCopyCount)
+            // Explicit, so the layers made here from live ones (backdrops, glass panels) are committed by this thread.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             let root = mirrorRoot(window.layer, walk: &walk)
-            if target.wrapper.sublayers?.first !== root { target.wrapper.sublayers = root.map { [$0] } }
+            if root == nil, target.wrapper.sublayers?.first != nil { target.wrapper.sublayers = nil }
             CATransaction.commit()
             guard let root else { return nil }
             lastCopyCount = walk.copies.count
-            return Frame(target: target, root: root, walk: walk)
+            #if TESTING
+                let made: (CALayer) -> Void = { [weak self] copy in
+                    self?.copiesForTesting.add(copy)
+                    self?.copiesMadeForTesting += 1
+                }
+            #else
+                let made: (CALayer) -> Void = { _ in }
+            #endif
+            return Frame(target: target, root: root, walk: walk, madeForTesting: made)
         }
 
         /// Main thread, after the mask walk and before `freeze`. Returns the regions still needing the rect pass.
         func maskInline(_ regions: [PostHogReplayIntegration.MaskedRegion], in frame: Frame, usesPresentedBudget: Bool = true,
                         tag: (_ viewClass: AnyClass?, _ layerClass: AnyClass) -> PostHogInlineMask.Tag) -> [PostHogReplayIntegration.MaskedRegion]
         {
-            inlineMask.mask(regions, in: frame, usesPresentedBudget: usesPresentedBudget, tag: tag) {
-                classInfo(type(of: $0)).copiesWithInitLayer
-            }
+            inlineMask.mask(regions, in: frame, usesPresentedBudget: usesPresentedBudget, tag: tag)
         }
 
         #if TESTING
-            /// Every mirror copy made, held weakly: what's left in it is still alive.
+            /// Every mirror copy made (by `freeze`), held weakly: what's left in it is still alive.
             let copiesForTesting = NSHashTable<CALayer>.weakObjects()
             private(set) var copiesMadeForTesting = 0
 
             /// Whether a frame's mirror is still attached to a renderer, i.e. built and not yet released.
             var hasAttachedFrameForTesting: Bool {
                 targets.values.contains { !($0.wrapper.sublayers ?? []).isEmpty }
-            }
-        #endif
+            } #endif
 
         /// Main thread. Frees the cached renderers, their textures, the placeholders and the masked-text bitmaps; the next
         /// capture builds what it needs again. A frame in flight holds its own renderer until it's released, so this is
@@ -444,7 +484,7 @@
 
         // MARK: - Mirror
 
-        private func mirrorRoot(_ root: CALayer, walk: inout Walk) -> CALayer? {
+        private func mirrorRoot(_ root: CALayer, walk: inout Walk) -> MirrorNode? {
             let presentation = Self.presented(root)
             let isPlain = CATransform3DIsIdentity(presentation.sublayerTransform) && !presentation.isGeometryFlipped
             // Window coordinates are the root's bounds coordinates, the space mask rects are measured in.
@@ -460,7 +500,7 @@
         /// `parent` is the space the layer's position is expressed in. The root, which isn't placed, passes its
         /// sublayers' space as `childSpace`. Returns nil when nothing of the subtree renders.
         private func mirror(_ source: CALayer, parent: Space, childSpace rootChildSpace: Space? = nil, throughPortal: Bool = false,
-                            walk: inout Walk) -> CALayer?
+                            walk: inout Walk) -> MirrorNode?
         {
             let info = classInfo(type(of: source))
             if info.unmirrorable { return nil }
@@ -524,11 +564,11 @@
                 && CATransform3DEqualToTransform(lhs.transform, rhs.transform) && CATransform3DEqualToTransform(lhs.sublayerTransform, rhs.sublayerTransform)
         }
 
-        private func mirrorChildren(of source: CALayer, info: ClassInfo, space: Space, walk: inout Walk) -> [CALayer] {
+        private func mirrorChildren(of source: CALayer, info: ClassInfo, space: Space, walk: inout Walk) -> [MirrorNode] {
             let enclosingGlass = walk.glass
             if info.copiesWithInitLayer, PostHogGlassStandIn.isGlassBackground(source) { walk.glass = PostHogGlassStandIn.kind(of: source) }
             defer { walk.glass = enclosingGlass }
-            var children: [CALayer] = []
+            var children: [MirrorNode] = []
             for child in source.sublayers ?? [] {
                 if let childCopy = mirror(child, parent: space, walk: &walk) {
                     children.append(childCopy)
@@ -537,7 +577,7 @@
             return children
         }
 
-        private func mirrorPortal(_ portal: CALayer, presentation: CALayer, info: ClassInfo, walk: inout Walk) -> CALayer? {
+        private func mirrorPortal(_ portal: CALayer, presentation: CALayer, info: ClassInfo, walk: inout Walk) -> MirrorNode? {
             guard let content = portalContent(portal, walk: &walk) else { return nil }
             let copy = makeCopy(of: portal, presentation: presentation, info: info, walk: &walk)
             copy.sublayers = [content.layer]
@@ -554,7 +594,7 @@
         /// or culled where it sits yet still show through the portal. Any other portal stays out, as does a portal
         /// inside a source being drawn through another: its masks would only be found where the inner portal sits.
         /// `clips` is true when the portal shows its source on itself, so masks there can only cover the portal's bounds.
-        private func portalContent(_ portal: CALayer, walk: inout Walk) -> (layer: CALayer, clips: Bool)? {
+        private func portalContent(_ portal: CALayer, walk: inout Walk) -> (layer: MirrorNode, clips: Bool)? {
             guard walk.portalsInProgress.isEmpty,
                   let source = portal.value(forKey: "sourceLayer") as? CALayer,
                   let view = source.delegate as? UIView,
@@ -581,7 +621,7 @@
             case let .inPlace(toPortal):
                 walk.portalSources.append((PostHogPortalSource(view: view, portal: portal, portalRect: nil), copies))
                 // Puts the source's copy, positioned in its superlayer's space, where that space sits in the portal.
-                let space = CALayer()
+                let space = MirrorNode(kind: .plain)
                 space.anchorPoint = .zero
                 space.transform = CATransform3DMakeAffineTransform(toPortal)
                 space.sublayers = [content]
@@ -599,20 +639,19 @@
         }
 
         private func makeCopy(of source: CALayer, presentation: CALayer, info: ClassInfo, placement: PostHogInlineMask.Placement? = nil,
-                              walk: inout Walk) -> CALayer
+                              walk: inout Walk) -> MirrorNode
         {
             // CARenderer drops a glass background's whole subtree, so it's copied as a plain layer without its filters.
             let glassBackground = info.copiesWithInitLayer && PostHogGlassStandIn.isGlassBackground(source)
-            let copy = (info.copiesWithInitLayer && !glassBackground ? initLayerCopy(source) : nil) ?? plainCopy(presentation, kind: info.kind)
-            #if TESTING
-                copiesForTesting.add(copy)
-                copiesMadeForTesting += 1
-            #endif
+            let prebuilt = info.copiesWithInitLayer && !glassBackground ? initLayerCopy(source) : nil
+            let copy = prebuilt.map { MirrorNode(prebuilt: $0, kind: info.kind, isBackdrop: true, source: source) }
+                ?? plainCopy(presentation, kind: info.kind, source: source)
+            copy.placement = placement
             if walk.portalsInProgress.isEmpty {
                 walk.inPlaceCopied.insert(ObjectIdentifier(source))
                 if source.delegate is UIView { walk.viewCopies[ObjectIdentifier(source)] = copy }
             }
-            walk.copies.record(copy, of: source, placement: placement)
+            walk.copies.record(copy)
             copyGeometry(from: presentation, source: source, to: copy)
             // A transform layer renders none of its own style, contents, effects or mask, and warns when they're set.
             if info.kind == .transform {
@@ -645,7 +684,7 @@
             return copy
         }
 
-        private func copyMask(of source: CALayer, to copy: CALayer, walk: inout Walk) {
+        private func copyMask(of source: CALayer, to copy: MirrorNode, walk: inout Walk) {
             guard let mask = source.mask else { return }
             // A mask that renders nothing (hidden, transparent) shows nothing of the layer. The copy is hidden
             // rather than left out, since `walk.viewCopies` may already hold it.
@@ -698,11 +737,13 @@
             let bounds = layer.bounds
             let gravity = layer.contentsGravity
             guard !info.metal, let contents = layer.contents, gravity != .resize, gravity != .resizeAspect else { return bounds }
-            return Self.contentsExtent(layer, contents: contents, gravity: gravity, bounds: bounds)
+            return Self.contentsExtent(contents, gravity: gravity, bounds: bounds, contentsScale: layer.contentsScale, contentsRect: layer.contentsRect)
         }
 
         /// `ownExtent` for contents drawn with a gravity that doesn't scale them to the bounds.
-        static func contentsExtent(_ layer: CALayer, contents: Any, gravity: CALayerContentsGravity, bounds: CGRect) -> CGRect {
+        static func contentsExtent(_ contents: Any, gravity: CALayerContentsGravity, bounds: CGRect, contentsScale: CGFloat,
+                                   contentsRect: CGRect) -> CGRect
+        {
             let object = contents as AnyObject
             let typeID = CFGetTypeID(object)
             var size: CGSize
@@ -716,8 +757,8 @@
                 // Backing stores are drawn by the layer itself at its own size.
                 return bounds
             }
-            let scale = layer.contentsScale > 0 ? layer.contentsScale : 1
-            size = CGSize(width: size.width / scale * layer.contentsRect.width, height: size.height / scale * layer.contentsRect.height)
+            let scale = contentsScale > 0 ? contentsScale : 1
+            size = CGSize(width: size.width / scale * contentsRect.width, height: size.height / scale * contentsRect.height)
             if gravity == .resizeAspectFill, size.width > 0, size.height > 0 {
                 let fill = max(bounds.width / size.width, bounds.height / size.height)
                 size = CGSize(width: size.width * fill, height: size.height * fill)
@@ -728,7 +769,7 @@
         // The copy helpers set only what differs from a fresh layer's defaults: each set is a transaction write,
         // and most layers in a UI tree are plain, unrounded, unshadowed rectangles.
 
-        private func copyGeometry(from presentation: CALayer, source: CALayer, to copy: CALayer) {
+        private func copyGeometry(from presentation: CALayer, source: CALayer, to copy: MirrorNode) {
             copy.bounds = presentation.bounds
             copy.position = presentation.position
             if presentation.anchorPoint != Self.defaultAnchor { copy.anchorPoint = presentation.anchorPoint }
@@ -740,16 +781,16 @@
                 if presentation.transform.m12 != 0 || presentation.transform.m21 != 0 { copy.allowsEdgeAntialiasing = true }
             }
             if !CATransform3DIsIdentity(presentation.sublayerTransform) { copy.sublayerTransform = presentation.sublayerTransform }
-            if presentation.masksToBounds, !(copy is CATransformLayer) { copy.masksToBounds = true }
+            if presentation.masksToBounds, copy.kind != .transform { copy.masksToBounds = true }
             if !presentation.isDoubleSided { copy.isDoubleSided = false }
             if source.isGeometryFlipped { copy.isGeometryFlipped = true }
         }
 
-        private func copyOpacity(from presentation: CALayer, to copy: CALayer) {
+        private func copyOpacity(from presentation: CALayer, to copy: MirrorNode) {
             if presentation.opacity != 1 { copy.opacity = presentation.opacity }
         }
 
-        private func copyStyle(from presentation: CALayer, to copy: CALayer) {
+        private func copyStyle(from presentation: CALayer, to copy: MirrorNode) {
             copyOpacity(from: presentation, to: copy)
             if let color = presentation.backgroundColor { copy.backgroundColor = color }
             let cornerRadii = Self.cornerRadiiKey?.changedValue(in: presentation)
@@ -773,11 +814,11 @@
                 copy.shadowOpacity = presentation.shadowOpacity
                 copy.shadowOffset = presentation.shadowOffset
                 copy.shadowRadius = presentation.shadowRadius
-                copy.shadowPath = presentation.shadowPath
+                copy.shadowPath = presentation.shadowPath.map(Self.detachedPath)
             }
         }
 
-        private func copyContents(from presentation: CALayer, source: CALayer, info: ClassInfo, scale: CGFloat, to copy: CALayer) {
+        private func copyContents(from presentation: CALayer, source: CALayer, info: ClassInfo, scale: CGFloat, to copy: MirrorNode) {
             // Also sets the rasterization scale of text and shape layers, which have no contents.
             if source.contentsScale != 1 { copy.contentsScale = source.contentsScale }
             let contents = presentation.contents ?? source.contents
@@ -799,28 +840,41 @@
             }
         }
 
-        private func copyEffects(from presentation: CALayer, source: CALayer, to copy: CALayer) {
+        private func copyEffects(from presentation: CALayer, source: CALayer, to copy: MirrorNode) {
             if source.allowsEdgeAntialiasing { copy.allowsEdgeAntialiasing = true }
             if !source.allowsGroupOpacity { copy.allowsGroupOpacity = false }
-            if let filters = presentation.filters { copy.filters = filters }
-            if let filters = presentation.backgroundFilters { copy.backgroundFilters = filters }
-            if let filter = presentation.compositingFilter { copy.compositingFilter = filter }
+            if let filters = presentation.filters { copy.filters = filters.map(Self.detachedFilter) }
+            if let filters = presentation.backgroundFilters { copy.backgroundFilters = filters.map(Self.detachedFilter) }
+            if let filter = presentation.compositingFilter { copy.compositingFilter = Self.detachedFilter(filter) }
         }
 
-        private func plainCopy(_ presentation: CALayer, kind: LayerKind) -> CALayer {
+        /// A copy of a filter the host can still change (filters are mutable through KVC) before the mirror is
+        /// rendered. Values that can't be copied, such as a blend mode's name, are kept.
+        static func detachedFilter(_ filter: Any) -> Any {
+            guard let object = filter as? NSObject, object.responds(to: copyWithZone) else { return filter }
+            return object.copy()
+        }
+
+        private static let copyWithZone = NSSelectorFromString("copyWithZone:")
+
+        /// A path the host can't change before the mirror is rendered: it may be a `CGMutablePath`. Copying an
+        /// immutable path retains it.
+        static func detachedPath(_ path: CGPath) -> CGPath {
+            path.copy() ?? path
+        }
+
+        private func plainCopy(_ presentation: CALayer, kind: MirrorNode.Kind, source: CALayer) -> MirrorNode {
+            let copy = MirrorNode(kind: kind, source: source)
             switch kind {
             case .gradient:
                 let gradient = presentation as! CAGradientLayer
-                let copy = CAGradientLayer()
                 copy.colors = gradient.colors
                 copy.locations = gradient.locations
                 copy.startPoint = gradient.startPoint
                 copy.endPoint = gradient.endPoint
                 copy.type = gradient.type
-                return copy
             case .text:
                 let text = presentation as! CATextLayer
-                let copy = CATextLayer()
                 copy.string = text.string
                 copy.font = text.font
                 copy.fontSize = text.fontSize
@@ -828,11 +882,9 @@
                 copy.alignmentMode = text.alignmentMode
                 copy.isWrapped = text.isWrapped
                 copy.truncationMode = text.truncationMode
-                return copy
             case .shape:
                 let shape = presentation as! CAShapeLayer
-                let copy = CAShapeLayer()
-                copy.path = shape.path
+                copy.path = shape.path.map(Self.detachedPath)
                 copy.fillColor = shape.fillColor
                 copy.strokeColor = shape.strokeColor
                 copy.lineWidth = shape.lineWidth
@@ -844,12 +896,10 @@
                 copy.miterLimit = shape.miterLimit
                 copy.strokeStart = shape.strokeStart
                 copy.strokeEnd = shape.strokeEnd
-                return copy
-            case .plain:
-                return CALayer()
-            case .transform:
-                return CATransformLayer()
+            case .plain, .transform:
+                break
             }
+            return copy
         }
 
         /// `[cls alloc]` + `initWithLayer:` through the runtime: Swift can't call a non-required initializer on a
@@ -867,25 +917,8 @@
         private func classInfo(_ cls: AnyClass) -> ClassInfo {
             let key = ObjectIdentifier(cls)
             if let cached = classInfoCache[key] { return cached }
-            var chain: [String] = []
-            var current: AnyClass? = cls
-            while let next = current {
-                chain.append(NSStringFromClass(next))
-                current = class_getSuperclass(next)
-            }
-            let kind: LayerKind
-            if chain.contains("CAGradientLayer") {
-                kind = .gradient
-            } else if chain.contains("CATextLayer") {
-                kind = .text
-            } else if chain.contains("CAShapeLayer") {
-                kind = .shape
-            } else if chain.contains("CATransformLayer") {
-                kind = .transform
-            } else {
-                kind = .plain
-            }
-            let info = ClassInfo(kind: kind,
+            let chain = Self.classChain(cls)
+            let info = ClassInfo(kind: MirrorNode.kind(ofClassChain: chain),
                                  unmirrorable: chain.contains { Self.unmirrorableClasses.contains($0) },
                                  portal: chain.contains(Self.portalClass),
                                  glassShape: chain.contains(Self.glassShapeClass),
@@ -895,6 +928,17 @@
                                  presentationSafe: Self.isPresentationSafe(cls))
             classInfoCache[key] = info
             return info
+        }
+
+        /// The names of `cls` and its superclasses, matched by name since most are private.
+        static func classChain(_ cls: AnyClass) -> [String] {
+            var chain: [String] = []
+            var current: AnyClass? = cls
+            while let next = current {
+                chain.append(NSStringFromClass(next))
+                current = class_getSuperclass(next)
+            }
+            return chain
         }
 
         /// The presentation copy when `isPresentationSafe` allows one, else the model layer.

@@ -65,10 +65,7 @@ class RRScreenshotFrame {
         // Shared so tests can redact through the exact production path instead of reimplementing it.
         static func maskImage(_ image: UIImage, maskableWidgets: [CGRect], pixelScale: CGFloat = 1) -> UIImage? {
             guard !maskableWidgets.isEmpty else { return nil }
-            return autoreleasepool {
-                // Mask at native resolution so resampling can't blend what a mask covers into the output.
-                paintMasks(maskableWidgets, on: image).flatMap { resample($0, pixelScale: pixelScale) }
-            }
+            return autoreleasepool { paintMasks(maskableWidgets, on: image, pixelScale: pixelScale) }
         }
 
         /// Nothing to hide, so unlike masking a failed resample can fall back to the native image.
@@ -86,17 +83,40 @@ class RRScreenshotFrame {
             }
         }
 
-        private static func paintMasks(_ masks: [CGRect], on image: UIImage) -> UIImage? {
-            PostHogGraphicsImageRenderer(size: image.size, scale: image.scale, roundingUp: true).image { context in
-                image.draw(at: .zero)
-                // Whole pixels, so a mask edge that falls mid-pixel can't leave part of it showing.
-                let toPixels = context.userSpaceToDeviceSpaceTransform
-                let toPoints = toPixels.inverted()
-                UIColor.black.setFill()
-                for rect in masks {
-                    UIRectFill(rect.applying(toPixels).integral.applying(toPoints))
+        /// Resamples and masks in one pass, filling every upload pixel that a masked native pixel falls in. That hides
+        /// what a mask covers only because `.medium` downsampling reads no native pixel outside an upload pixel's own
+        /// area (`.high` and `.default` do; `RRScreenshotFrameOnePassMaskTest` checks it). `.copy` skips the alpha
+        /// blend, which on a transparent bitmap gives the same result.
+        private static func paintMasks(_ masks: [CGRect], on image: UIImage, pixelScale: CGFloat) -> UIImage? {
+            let downsampling = pixelScale < image.scale
+            // A native pixel a mask edge only partly covers still holds some of what the mask covers.
+            let toNative = downsampling ? nativePixelMapping(of: image) : nil
+            return PostHogGraphicsImageRenderer(size: image.size, scale: downsampling ? pixelScale : image.scale, roundingUp: true)
+                .image { context in
+                    if downsampling {
+                        // Nearest-neighbour drops thin glyph stems when downsampling.
+                        context.interpolationQuality = .medium
+                    }
+                    image.draw(at: .zero, blendMode: .copy, alpha: 1)
+                    // Whole pixels, so a mask edge that falls mid-pixel can't leave part of it showing.
+                    let toPixels = context.userSpaceToDeviceSpaceTransform
+                    let toPoints = toPixels.inverted()
+                    UIColor.black.setFill()
+                    for rect in masks {
+                        let covered = toNative.map { rect.applying($0).integral.applying($0.inverted()) } ?? rect
+                        UIRectFill(covered.applying(toPixels).integral.applying(toPoints))
+                    }
                 }
-            }
+        }
+
+        /// Points to native pixels: the image's bitmap stretched over its size.
+        private static func nativePixelMapping(of image: UIImage) -> CGAffineTransform? {
+            guard image.size.width > 0, image.size.height > 0 else { return nil }
+            guard let cgImage = image.cgImage else { return CGAffineTransform(scaleX: image.scale, y: image.scale) }
+            // A quarter-turn orientation swaps the bitmap's axes against the image's size.
+            let turned = [.left, .leftMirrored, .right, .rightMirrored].contains(image.imageOrientation)
+            let width = turned ? cgImage.height : cgImage.width, height = turned ? cgImage.width : cgImage.height
+            return CGAffineTransform(scaleX: CGFloat(width) / image.size.width, y: CGFloat(height) / image.size.height)
         }
     #endif
 

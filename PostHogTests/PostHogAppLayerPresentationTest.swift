@@ -342,8 +342,8 @@
             case becomesAppDefined
         }
 
-        /// Two masked fields in a container; the second's `text` getter, which the walk reads after it measured the
-        /// first, makes the change. The walk must answer the second field's chain afresh.
+        /// Two masked fields in a container; the second's `accessibilityIdentifier` getter, which the walk reads after
+        /// it measured the first, makes the change. The walk must answer the second field's chain afresh.
         @Test("A chain change made by app code during a walk reaches the fields measured after it", arguments: MidWalkChange.allCases)
         func midWalkChainChange(change: MidWalkChange) async throws {
             let sut = makeSut()
@@ -357,7 +357,7 @@
                 : UIView(frame: CGRect(x: 20, y: 20, width: 160, height: 200))
             let first = UITextField(frame: CGRect(x: 10, y: 10, width: 120, height: 30))
             first.text = "secret"
-            let second = TextReadTriggerField(frame: CGRect(x: 10, y: 60, width: 120, height: 30))
+            let second = MarkReadTriggerField(frame: CGRect(x: 10, y: 60, width: 120, height: 30))
             second.text = "secret"
             container.addSubview(first)
             container.addSubview(second)
@@ -366,7 +366,7 @@
             try await commit()
 
             var fired = 0
-            second.onTextRead = { [weak container] in
+            second.onMarkRead = { [weak container] in
                 fired += 1
                 guard let container else { return }
                 switch change {
@@ -415,19 +415,19 @@
         }
     }
 
-    /// A text field that runs `onTextRead` once, the first time its text is read.
-    private final class TextReadTriggerField: UITextField {
-        var onTextRead: (() -> Void)?
+    /// A text field that runs `onMarkRead` once, the first time the walk reads its masking marks.
+    private final class MarkReadTriggerField: UITextField {
+        var onMarkRead: (() -> Void)?
 
-        override var text: String? {
+        override var accessibilityIdentifier: String? {
             get {
-                if let onTextRead {
-                    self.onTextRead = nil
-                    onTextRead()
+                if let onMarkRead {
+                    self.onMarkRead = nil
+                    onMarkRead()
                 }
-                return super.text
+                return super.accessibilityIdentifier
             }
-            set { super.text = newValue }
+            set { super.accessibilityIdentifier = newValue }
         }
     }
 

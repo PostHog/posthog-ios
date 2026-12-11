@@ -501,16 +501,13 @@
         }
 
         /// Whether this layer or an ancestor has an animation, so the model may not match the screen.
-        /// Never memoized: app code a walk calls (a `text` getter, say) can start an animation, and a stale "not
-        /// animating" would keep a moving view's mask where the model is instead of failing closed.
+        /// Not memoized: app code the walk calls can start an animation, and a stale "not animating" must not survive.
         var hasAnimationInChain: Bool {
             animationKeys() != nil || superlayer?.hasAnimationInChain == true
         }
 
-        /// Remembers each layer `hasAppDefinedLayerInChain` finds app-defined for the duration of `body`, so a walk that
-        /// measures many regions under the same app-defined ancestor pays for that chain once rather than once per region.
-        /// The memo ends with `body`, so the next walk reads the tree afresh. Off the main thread, or nested, `body` runs
-        /// unmemoized.
+        /// Remembers each layer `hasAppDefinedLayerInChain` finds app-defined while `body` runs, so masked regions under
+        /// the same app-defined ancestor pay for its chain once. Off the main thread, or nested, `body` runs unmemoized.
         static func memoizingChains<T>(_ body: () -> T) -> T {
             guard Thread.isMainThread, ChainMemo.active == nil else {
                 return body()
@@ -521,7 +518,6 @@
         }
 
         #if TESTING
-            /// Layers `hasAppDefinedLayerInChain` has classified, memoized or not.
             static var chainStepsForTesting = 0
         #endif
 
@@ -533,12 +529,9 @@
                 Thread.isMainThread ? active : nil
             }
 
-            // Only "app-defined" is kept. App code the walk calls (an `accessibilityIdentifier` getter, say) can move a
-            // layer under an app-defined one, and `presentation()` copies the chain the layer has now, so a stale "not
-            // app-defined" would copy that layer. A stale "app-defined" reads the model, as the walk does for any app-defined
-            // chain, and copies nothing.
-            // Values retain their layer so an identifier can't be reused by a new layer inside the scope.
-            private var appDefined: [ObjectIdentifier: CALayer] = [:]
+            // Only "app-defined" is kept: app code the walk calls can move a layer under an app-defined one, and a stale
+            // "not app-defined" would let `presentation()` copy it. A stale "app-defined" reads the model and copies nothing.
+            private var appDefined: [ObjectIdentifier: CALayer] = [:] // retains each layer so its identifier isn't reused
 
             func appDefinedInChain(_ layer: CALayer) -> Bool {
                 let key = ObjectIdentifier(layer)
@@ -569,7 +562,7 @@
             return appDefined
         }
 
-        /// Main-thread copy of `appDefinedClasses`, read without the lock.
+        /// Main thread only, so no lock.
         private static var mainAppDefinedClasses: [ObjectIdentifier: Bool] = [:]
 
         private static func lockedIsAppDefined(_ cls: AnyClass, _ key: ObjectIdentifier) -> Bool {

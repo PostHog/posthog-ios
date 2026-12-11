@@ -252,8 +252,6 @@
                 let currentEnd = end ?? getMonotonicTimeInMilliseconds()
 
                 PostHogReplayIntegration.dispatchQueue.async {
-                    var snapshotsData: [Any] = []
-
                     var requestsData: [String: Any] = ["duration": currentEnd - start,
                                                        "method": request?.httpMethod ?? "GET",
                                                        "name": request?.url?.absoluteString ?? (response?.url?.absoluteString ?? ""),
@@ -275,17 +273,8 @@
                     let pluginData: [String: Any] = ["plugin": "rrweb/network@1", "payload": payloadData]
 
                     let recordingData: [String: Any] = ["type": 6, "data": pluginData, "timestamp": timestamp.toMillis()]
-                    snapshotsData.append(recordingData)
 
-                    instance.capture(
-                        "$snapshot",
-                        properties: [
-                            "$snapshot_source": "mobile",
-                            "$snapshot_data": snapshotsData,
-                            "$session_id": sessionId,
-                        ],
-                        timestamp: timestamp
-                    )
+                    instance.captureReplayEvents([recordingData], sessionId: sessionId, date: timestamp)
                 }
             #endif
         }

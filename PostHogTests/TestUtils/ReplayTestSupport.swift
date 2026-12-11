@@ -9,6 +9,7 @@
         private let lock = NSLock()
         private var values: [[String: Any]] = []
         private var recordedPosts: [(sessionId: String?, data: [[String: Any]])] = []
+        private var recordedTimestamps: [Date] = []
 
         func record(_ event: PostHogEvent) {
             guard event.event == "$snapshot",
@@ -17,12 +18,18 @@
             lock.withLock {
                 values.append(contentsOf: data)
                 recordedPosts.append((event.properties["$session_id"] as? String, data))
+                recordedTimestamps.append(event.timestamp)
             }
         }
 
         /// Each `$snapshot` event with the session it was sent under, in the order they were sent.
         var posts: [(sessionId: String?, data: [[String: Any]])] {
             lock.withLock { recordedPosts }
+        }
+
+        /// Each `$snapshot` event's timestamp, in the same order as `posts`.
+        var timestamps: [Date] {
+            lock.withLock { recordedTimestamps }
         }
 
         var touches: [[String: Any]] {
@@ -123,6 +130,36 @@
     func drainReplayQueue() async {
         await withCheckedContinuation { continuation in
             PostHogReplayIntegration.dispatchQueue.async { continuation.resume() }
+        }
+    }
+
+    /// `root` and every view under it, depth first.
+    @MainActor
+    func phAllViews(in root: UIView) -> [UIView] {
+        [root] + root.subviews.flatMap(phAllViews(in:))
+    }
+
+    /// The questions in `kinds`, by name, for a failure message.
+    func phMaskWalkKindNames(_ kinds: PostHogMaskWalkClassKinds) -> [String] {
+        let names: [(String, PostHogMaskWalkClassKinds)] = [
+            ("textView", .textView), ("textField", .textField), ("reactNativeText", .reactNativeText),
+            ("reactNativeParagraph", .reactNativeParagraph), ("imageView", .imageView), ("reactNativeImage", .reactNativeImage),
+            ("reactNativeImageComponent", .reactNativeImageComponent), ("reactNativeSvg", .reactNativeSvg), ("label", .label),
+            ("webView", .webView), ("composeMultiplatform", .composeMultiplatform), ("button", .button), ("uiSwitch", .uiSwitch),
+            ("sandboxed", .sandboxed), ("picker", .picker), ("swiftUITextBased", .swiftUITextBased),
+            ("swiftUIImageLayer", .swiftUIImageLayer), ("swiftUIFlattened", .swiftUIFlattened),
+            ("swiftUIGenericUnsafeLayer", .swiftUIGenericUnsafeLayer),
+        ]
+        return names.filter { kinds.contains($0.1) }.map(\.0)
+    }
+
+    /// Mismatches between the walk's cached class kinds and the uncached ones, for each view under `root`.
+    @MainActor
+    func phMaskWalkKindMismatches(in root: UIView, integration: PostHogReplayIntegration) -> [String] {
+        phAllViews(in: root).compactMap { view in
+            let kinds = integration.maskWalkClassKindsForTesting(view)
+            guard kinds.cached != kinds.uncached else { return nil }
+            return "\(type(of: view)): \(phMaskWalkKindNames(kinds.cached.symmetricDifference(kinds.uncached)))"
         }
     }
 #endif

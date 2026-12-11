@@ -1286,6 +1286,103 @@ enum PostHogFeatureFlagsTest {
             sut.close()
         }
 
+        @Test("reports a flag read while opted out once the user opts in and reads it again")
+        func reportsFlagReadAfterOptIn() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 10
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            server.reset(batchCount: 1)
+            sut.optIn()
+
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            let calls = events.filter { $0.event == "$feature_flag_called" }
+            #expect(calls.count == 1)
+            #expect(calls.first?.properties["$feature_flag"] as? String == "bool-value")
+
+            sut.close()
+        }
+
+        @Test("does not report a flag read while opted out when the user opts in")
+        func skipsFlagReadMadeWhileOptedOut() async throws {
+            config.sendFeatureFlagEvent = true
+            config.flushAt = 10
+            let sut = track(PostHogSDK.with(config))
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in
+                    continuation.resume()
+                }
+            }
+
+            sut.optOut()
+            #expect(sut.getFeatureFlagResult("bool-value") != nil)
+            server.reset(batchCount: 1)
+            sut.optIn()
+            sut.capture("marker")
+            sut.flush()
+
+            let events = try await getServerEvents(server)
+            #expect(events.contains { $0.event == "marker" })
+            #expect(!events.contains { $0.event == "$feature_flag_called" })
+
+            sut.close()
+        }
+
+        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+            private func launchOptedOutWithLinkedFlag() -> PostHogSDK {
+                config.sendFeatureFlagEvent = true
+                config.flushAt = 10
+                config.optOut = true
+                config.sessionReplay = true
+                config.disableRemoteConfigForTesting = true
+                // Cached /config with replay linked to "bool-value" (true in the mock /flags response).
+                PostHogStorage(config).setDictionary(forKey: .remoteConfig, contents: [
+                    "sessionRecording": ["endpoint": "/s/", "linkedFlag": "bool-value"],
+                ])
+                return track(PostHogSDK.with(config))
+            }
+
+            private func reloadFlags(_ sut: PostHogSDK) async {
+                await withCheckedContinuation { continuation in
+                    sut.reloadFeatureFlags { _ in continuation.resume() }
+                }
+            }
+
+            @Test("reports the replay linked flag on the first flags load after opt in")
+            func reportsLinkedFlagOnFlagsLoadAfterOptIn() async throws {
+                // reset() keeps .remoteConfig and this suite shares one storage, so don't leak the linked flag.
+                defer { PostHogStorage(config).remove(key: .remoteConfig) }
+                let sut = launchOptedOutWithLinkedFlag()
+                await reloadFlags(sut)
+
+                sut.optIn()
+                server.reset(batchCount: 1)
+                await reloadFlags(sut)
+                sut.capture("marker")
+                sut.flush()
+
+                let events = try await getServerEvents(server)
+                #expect(events.contains { $0.event == "marker" })
+                let calls = events.filter {
+                    $0.event == "$feature_flag_called" && $0.properties["$feature_flag"] as? String == "bool-value"
+                }
+                #expect(calls.count == 1)
+                sut.close()
+            }
+        #endif
+
         @Test("getFeatureFlag returns consistent values with getFeatureFlagResult")
         func getFeatureFlagReturnsSameValue() async throws {
             let sut = track(PostHogSDK.with(config))

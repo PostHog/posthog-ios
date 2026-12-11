@@ -8,6 +8,7 @@
 //
 #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
+    import os
     import PhotosUI
     import UIKit
     import WebKit
@@ -55,7 +56,10 @@
         private var applicationEventToken: RegistrationToken?
         private var applicationBackgroundedToken: RegistrationToken?
         private var applicationForegroundedToken: RegistrationToken?
+        // Set while recording. Removed in `tearDownRecording()`.
+        private var memoryWarningSendObserver: NSObjectProtocol?
         private var captureOpportunityToken: RegistrationToken?
+        private var frameAlignedStarter: PostHogFrameAlignedStarter?
         private let captureBackoff = PostHogReplayCaptureBackoff()
         // Confined to dispatchQueue.
         private weak var lastSentSnapshotStatus: ViewTreeSnapshotStatus?
@@ -66,6 +70,17 @@
         private var installedPlugins: [PostHogSessionReplayPlugin] = []
         // Touches that began inside an explicit mask. Main thread only.
         private var suppressedTouches = Set<ObjectIdentifier>()
+        // Replay records waiting to be sent as one `$snapshot`, see `bufferEvents`. Confined to dispatchQueue.
+        private var pendingEvents: [Any] = []
+        private var pendingEventsSessionId: String?
+        private var pendingEventsEpoch: Int?
+        private var pendingEventsDate: Date?
+        private var pendingEventsDeadline: DispatchTime = .now()
+        private var pendingEventsSend: DispatchWorkItem?
+        // Whether the pending records are in the crash report, see `mirrorPendingEvents`. Confined to dispatchQueue.
+        private var pendingEventsMirrored = false
+        // The session an explicit stop ended, whose pending records are still sent. Guarded by bufferingLock.
+        private var stoppedSessionId: String?
 
         private let screenshotRenderLock = NSLock()
         private var isScreenshotRenderInFlight = false
@@ -76,6 +91,9 @@
             lazy var gpuMirror = PostHogGPUMirrorCapture.shared
             /// Set while installed with GPU capture configured.
             private var memoryWarningObserver: NSObjectProtocol?
+            /// Set while installed with GPU capture configured.
+            private var willEnterForegroundObserver: NSObjectProtocol?
+            private var gpuEncodeDrainToken: RegistrationToken?
         #endif
 
         private let eventTriggersLock = NSLock()
@@ -102,6 +120,12 @@
         // after a failed attempt. Lets a buffer still awaiting after a failed first `/config` resolve from
         // a later flags reload.
         private var didResolveRemoteConfig: Bool = false
+        // For linked-flag recording, a `/config` only counts as a later one, whose flag-off is a genuine
+        // mid-session disable, once a flags load has followed a live `/config`. Until then the flag isn't
+        // fresh: a retried `/config` after a failed first one, or a surveys reload racing the first one,
+        // would otherwise stop recording that nothing restarts.
+        private var didApplyRemoteConfig: Bool = false
+        private var didLoadFlagsAfterRemoteConfig: Bool = false
 
         /**
          ### Mapping of SwiftUI Views to UIKit (up until iOS 18)
@@ -159,12 +183,12 @@
          */
 
         /// `AsyncImage` and `Image`
-        private let swiftUIImageLayerTypes = [
+        private static let swiftUIImageLayerTypes = [
             "SwiftUI.ImageLayer",
         ].compactMap(NSClassFromString)
 
         /// `Text`, `Button`, `TextEditor` views
-        private let swiftUITextBasedViewTypes = (iOS26OnlyClassNames([
+        private static let swiftUITextBasedViewTypes = (iOS26OnlyClassNames([
             "_TtC7SwiftUIP33_863CCF9D49B535DAEB1C7D61BEE53B5914CGDrawingLayer", // Text, Button
         ]) + [
             "SwiftUI.CGDrawingView", // Text, Button
@@ -194,6 +218,8 @@
             "_TtC7SwiftUIP33_E19F490D25D5E0EC8A24903AF958E34115ColorShapeLayer", // Solid-color filled shapes (Circle, Rectangle, SF Symbols etc.)
             "SwiftUI.GradientLayer", // Views like LinearGradient, RadialGradient, or AngularGradient
         ].compactMap(NSClassFromString)
+
+        private let maskWalkClassKindCache = PostHogMaskWalkClassKindCache()
 
         static let dispatchQueue = DispatchQueue(label: "com.posthog.PostHogReplayIntegration",
                                                  target: .global(qos: .utility))
@@ -248,7 +274,7 @@
                 sessionIdChangedToken = postHog.sessionManager.onSessionIdChanged.subscribe { [weak self] in
                     self?.handleSessionChanged()
                 }
-                observeMemoryWarnings(postHog)
+                observeGPUCaptureLifecycle(postHog)
 
                 start()
             }
@@ -342,12 +368,13 @@
                 // Recording is back on, so the stop no longer describes it: left set, the marker would
                 // keep a later sampled-out session from handing over to the next sampled-in one.
                 explicitlyStopped = false
+                stoppedSessionId = nil
                 hasPassedMinimumDuration = false
                 awaitingFirstRemoteConfig = awaiting
                 return true
             }
             if claimed {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             return claimed
         }
@@ -417,6 +444,7 @@
             let applicationLifecyclePublisher = DI.main.appLifecyclePublisher
             applicationBackgroundedToken = applicationLifecyclePublisher.onDidEnterBackground.subscribe { [weak self] in
                 self?.pauseAllPlugins()
+                self?.sendPendingEvents(flush: true)
             }
 
             // Start listening to application foreground events and resume all plugins
@@ -425,6 +453,15 @@
                 // back must not wait out an idle interval accrued before backgrounding.
                 self?.captureBackoff.wake()
                 self?.didBecomeActive()
+            }
+
+            // An out-of-memory kill often follows a memory warning and runs no crash handler, so write the pending
+            // touches to the replay queue's files now. No flush: the upload would allocate while memory is short, and
+            // the queued files are sent on the next launch.
+            memoryWarningSendObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                                                               object: nil, queue: nil)
+            { [weak self] _ in
+                self?.sendPendingEvents()
             }
 
             prewarmGPUCapture(postHog)
@@ -437,6 +474,8 @@
         /// holding `bufferingLock`: it re-enters `debugProperties()`.
         private func notifyRecordingStatusChanged() {
             guard let postHog else { return }
+            // Every recording-state change comes through here: a stop, a remote disable or a released hold.
+            revalidatePendingEvents()
 
             let key = Self.statusKey(debugProperties())
             let changed = statusNotifyLock.withLock { () -> Bool in
@@ -453,17 +492,25 @@
         /// forgets any manual start, so with `config.sessionReplay == false` nothing restarts until the app
         /// calls `start()` again. Internal stops call `stopRecording()` so a manual recording can resume.
         func stop() {
+            // `stop()` may hold the SDK's setup lock: reading the session only takes the session manager's own lock.
+            let sessionId = postHog?.sessionManager.getSessionId(readOnly: true)
             // One acquisition with the `isEnabled` flip: an automatic start claiming between the two
-            // would clear `explicitlyStopped` and then be stopped here with no marker left.
+            // would clear `explicitlyStopped` and then be stopped here with no marker left. Marking the stopped
+            // session in it too means a batch timer that runs before the final send below still keeps the
+            // records. Records of a session whose first remote config is pending would be cleared with its frames.
             let wasEnabled = bufferingLock.withLock { () -> Bool in
                 startedWithAutomaticDisabled = false
                 stoppedByReactNative = !isNotReactNative()
                 explicitlyStopped = true
                 let wasEnabled = isEnabled
                 isEnabled = false
+                stoppedSessionId = wasEnabled && !awaitingFirstRemoteConfig ? sessionId : nil
                 return wasEnabled
             }
-            if wasEnabled { tearDownRecording() }
+            if wasEnabled {
+                tearDownRecording()
+                sendPendingEvents(flush: true)
+            }
             // Also stops plugins installed while the recorder was off, which `tearDownRecording()` never sees.
             stopInstalledPlugins()
             notifyRecordingStatusChanged()
@@ -497,6 +544,10 @@
             // stop listening to Application lifecycle events
             applicationBackgroundedToken = nil
             applicationForegroundedToken = nil
+            if let observer = memoryWarningSendObserver {
+                NotificationCenter.default.removeObserver(observer)
+                memoryWarningSendObserver = nil
+            }
             // drop replay's demand on the shared run-loop publisher
             stopCaptureScheduler()
             stopInstalledPlugins()
@@ -578,6 +629,8 @@
         /// sampling re-evaluation, and trigger state management.
         private func handleSessionChanged() {
             guard let postHog else { return }
+            // Also when the session ends: the pending touches belong to the old one.
+            revalidatePendingEvents()
 
             guard let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true) else {
                 return
@@ -656,7 +709,7 @@
             }
 
             // Clear any buffered events from previous session
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
         }
 
         private func shouldAwaitFirstRemoteConfig() -> Bool {
@@ -683,8 +736,10 @@
 
             // Mark the authoritative `/config` as resolved (lets the feature-flags path resolve the
             // buffer after a failed first attempt), remembering whether this was the first one.
+            let gatedOnLinkedFlag = postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false
             let wasFirstRemoteConfig = bufferingLock.withLock { () -> Bool in
-                let first = !didResolveRemoteConfig
+                let first = !didApplyRemoteConfig || (gatedOnLinkedFlag && !didLoadFlagsAfterRemoteConfig)
+                didApplyRemoteConfig = true
                 didResolveRemoteConfig = true
                 return first
             }
@@ -697,7 +752,7 @@
             // drop the whole session).
             let deferToFeatureFlags = wasFirstRemoteConfig
                 && (postHog?.config.preloadFeatureFlags ?? false)
-                && (postHog?.remoteConfig?.isRecordingGatedOnLinkedFlag() ?? false)
+                && gatedOnLinkedFlag
 
             if !deferToFeatureFlags {
                 resolveFirstRemoteConfigBuffer(flagActive: flagActive, droppedForMasking: droppedForMasking)
@@ -750,7 +805,7 @@
             if recordingPermitted, flagActive, isCurrentSessionSampledIn(), !shouldWaitForEventTriggers(), let replayQueue {
                 migrateBufferIfMinimumDurationMet(replayQueue)
             } else {
-                replayQueue?.clearBuffer()
+                discardReplayBuffer()
             }
             notifyRecordingStatusChanged()
         }
@@ -809,6 +864,9 @@
         /// Only acts once a `/config` attempt has completed, so it never resolves from a
         /// pre-`/config` cache. The capturer self-gates on flag-off, so no stopRecording() is needed here.
         private func resolveBufferFromFeatureFlags() {
+            bufferingLock.withLock {
+                if didApplyRemoteConfig { didLoadFlagsAfterRemoteConfig = true }
+            }
             reevaluateTriggerGroups(respectExplicitStop: true)
             // A flags reload can activate a flag-conditioned group with a lower minimum.
             releaseHeldWindowIfDue()
@@ -898,8 +956,9 @@
             guard let sessionId = postHog.sessionManager.getSessionId(at: date) else {
                 return
             }
+            let epoch = postHog.replayQueue?.bufferEpoch
 
-            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak postHog = postHog] in
+            PostHogReplayIntegration.dispatchQueue.async { [touchInfo, weak self, weak postHog = postHog] in
                 // captured weakly since integration may have uninstalled by now
                 guard let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
 
@@ -922,15 +981,165 @@
                     snapshotsData.append(data)
                 }
                 if !snapshotsData.isEmpty {
-                    postHog.capture(
-                        "$snapshot",
-                        properties: [
-                            "$snapshot_source": "mobile",
-                            "$snapshot_data": snapshotsData,
-                            "$session_id": sessionId,
-                        ],
-                        timestamp: date
-                    )
+                    self?.bufferEvents(snapshotsData, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog)
+                }
+            }
+        }
+
+        /// Sends rrweb records (console logs, network requests) as a replay `$snapshot` now, together with any
+        /// touches still waiting in the batch. Any thread. `date` is when they happened, and `sessionId` the session
+        /// they belong to. Not batched, so a log line or request doesn't wait in memory for up to the batch delay and
+        /// get lost if the app crashes meanwhile. Capture is still asynchronous: a crash immediately after the record,
+        /// such as in the request's own completion handler, can still lose it.
+        func captureEvents(_ records: [Any], sessionId: String, date: Date) {
+            let epoch = postHog?.replayQueue?.bufferEpoch
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
+                bufferEvents(records, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog, sendNow: true)
+            }
+        }
+
+        /// How long a batch waits for another record before it is sent (`idle`), and how long it can wait after
+        /// its first record (`max`), so a steady stream still sends regularly.
+        #if TESTING
+            static var batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #else
+            static let batchDelays: (idle: TimeInterval, max: TimeInterval) = (idle: 0.5, max: 2)
+        #endif
+        /// A batch is sent once it holds this many records, so a long stream of touches can't grow one event past
+        /// the upload size limit, where the queue drops it along with the touches in it.
+        static let maxBatchRecords = 100
+
+        /// Holds touches and sends them as one `$snapshot`, instead of one event per touch. The queue writes each
+        /// event to its own file, and touch-heavy use (Apple Pencil) would write thousands of them. Each record keeps
+        /// its own timestamp. A batch never mixes sessions or recording windows. Records still pending when their
+        /// session changes, their window is discarded, or remote config disallows them are dropped. `sendNow` adds
+        /// `records` and sends the batch right away instead of scheduling it. Dispatch queue only.
+        private func bufferEvents(_ records: [Any], sessionId: String, epoch: Int?, date: Date, postHog: PostHogSDK,
+                                  sendNow: Bool = false)
+        {
+            if pendingEventsSessionId != sessionId || pendingEventsEpoch != epoch {
+                sendBufferedEvents(postHog: postHog)
+            }
+            if pendingEvents.isEmpty {
+                pendingEventsSessionId = sessionId
+                pendingEventsEpoch = epoch
+                pendingEventsDate = date
+                pendingEventsDeadline = .now() + Self.batchDelays.max
+            }
+            pendingEvents.append(contentsOf: records)
+            if sendNow || pendingEvents.count >= Self.maxBatchRecords {
+                sendBufferedEvents(postHog: postHog)
+                return
+            }
+
+            pendingEventsSend?.cancel()
+            let send = DispatchWorkItem { [weak self, weak postHog] in
+                self?.sendBufferedEvents(postHog: postHog)
+            }
+            pendingEventsSend = send
+            Self.dispatchQueue.asyncAfter(deadline: min(.now() + Self.batchDelays.idle, pendingEventsDeadline), execute: send)
+            mirrorPendingEvents(postHog: postHog)
+        }
+
+        /// Hands the pending records (only touches: other records are sent at once) to the crash report, so a crash
+        /// before the batch is sent still delivers them on the next launch. Only records the send would keep, and
+        /// not while the recording is held back (minimum duration, first remote config), so a crashed session that
+        /// sent no frames doesn't get touches alone. Dispatch queue only.
+        private func mirrorPendingEvents(postHog: PostHogSDK) {
+            guard let sessionId = pendingEventsSessionId, let date = pendingEventsDate,
+                  pendingEventsEpoch == postHog.replayQueue?.bufferEpoch, !isBuffering,
+                  postHog.isRecordingReplay(in: sessionId)
+            else {
+                clearPendingEventsMirror(postHog: postHog)
+                return
+            }
+            pendingEventsMirrored = true
+            postHog.onPendingReplayTouchesChanged.invoke([
+                // The user the send would use: a reset that changes it also changes the session, which drops the batch.
+                "distinct_id": postHog.getDistinctId(),
+                "$session_id": sessionId,
+                "timestamp": date.toMillis(),
+                "records": pendingEvents,
+            ])
+        }
+
+        /// Re-checks the pending records after the recording state changed: drops them, and their copy in the crash
+        /// report, once the send would drop them (stopped, disallowed, window discarded), and copies them to the crash
+        /// report once a hold is released. Any thread.
+        private func revalidatePendingEvents() {
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog, let sessionId = pendingEventsSessionId else { return }
+                if isSendable(sessionId: sessionId, epoch: pendingEventsEpoch, postHog: postHog) {
+                    mirrorPendingEvents(postHog: postHog)
+                } else {
+                    sendBufferedEvents(postHog: postHog)
+                }
+            }
+        }
+
+        /// Whether a batch of `sessionId` recorded in `epoch` can still be sent. The replay queue decides from its
+        /// state on arrival, so a batch sent after its session stopped recording, changed, had its window discarded or
+        /// was disallowed by remote config would leak or land in the wrong buffer.
+        private func isSendable(sessionId: String, epoch: Int?, postHog: PostHogSDK) -> Bool {
+            guard epoch == postHog.replayQueue?.bufferEpoch else { return false }
+            let stopped = bufferingLock.withLock { stoppedSessionId }
+            let finalizesStop = sessionId == stopped
+                && postHog.sessionManager.getSessionId(readOnly: true) == sessionId
+                && postHog.remoteConfig?.isSessionReplayFlagActive() == true
+            return finalizesStop || postHog.isRecordingReplay(in: sessionId)
+        }
+
+        /// Discards the held replay window, and the pending records recorded in it.
+        private func discardReplayBuffer() {
+            replayQueue?.clearBuffer()
+            revalidatePendingEvents()
+        }
+
+        /// Dispatch queue only.
+        private func clearPendingEventsMirror(postHog: PostHogSDK?) {
+            guard pendingEventsMirrored else { return }
+            pendingEventsMirrored = false
+            postHog?.onPendingReplayTouchesChanged.invoke(nil)
+        }
+
+        /// Dispatch queue only.
+        private func sendBufferedEvents(postHog: PostHogSDK?) {
+            pendingEventsSend?.cancel()
+            pendingEventsSend = nil
+            let records = pendingEvents
+            let sessionId = pendingEventsSessionId
+            let epoch = pendingEventsEpoch
+            let date = pendingEventsDate
+            pendingEvents = []
+            pendingEventsSessionId = nil
+            pendingEventsEpoch = nil
+            pendingEventsDate = nil
+            // After the capture below, which queues the records, so a crash in between still has them in the report.
+            defer { clearPendingEventsMirror(postHog: postHog) }
+
+            guard let postHog, let sessionId, let date, !records.isEmpty,
+                  isSendable(sessionId: sessionId, epoch: epoch, postHog: postHog) else { return }
+            postHog.capture(
+                "$snapshot",
+                properties: [
+                    "$snapshot_source": "mobile",
+                    "$snapshot_data": records,
+                    "$session_id": sessionId,
+                ],
+                timestamp: date
+            )
+        }
+
+        /// Sends buffered records without waiting for the batch delay, then optionally flushes the replay queue,
+        /// which a stop or backgrounding flushes before this send lands. Any thread. Reads the SDK's replay queue,
+        /// not this integration's, which uninstall clears from another thread.
+        func sendPendingEvents(flush: Bool = false) {
+            Self.dispatchQueue.async { [weak self] in
+                guard let self, let postHog else { return }
+                sendBufferedEvents(postHog: postHog)
+                if flush {
+                    postHog.replayQueue?.flush()
                 }
             }
         }
@@ -1151,71 +1360,72 @@
             return (hasText, hasGraphic)
         }
 
-        private func findMaskableWidgets(_ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ maskChildren: Bool, _ culled: Culled) {
+        /// `replay`: the view's record in a GPU capture's walk, to visit its children from; nil reads its subviews.
+        private func findMaskableWidgets(_ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ maskChildren: Bool, _ culled: Culled,
+                                         _ candidates: LayerCandidates?, _ replay: ViewReplay? = nil)
+        {
+            // One read of the accessibility identifier and label answers both.
+            let marks = view.noMaskAndNoCapture()
             // Checked first so an explicit unmask wins over the sensitive-type early-returns
             // below, matching the modifier's precedence.
-            if view.isNoMask() {
+            if marks.noMask {
                 // Secure-entry fields stay masked even under an explicit unmask.
                 findSecureTextEntries(view, window, &maskableWidgets)
                 return
             }
 
-            if let textView = view as? UITextView { // TextEditor, SwiftUI.TextEditorTextView, SwiftUI.UIKitTextView
-                if isTextViewSensitive(textView) {
+            let kinds = maskWalkClassKindCache.kinds(of: view, compute: maskWalkClassKinds(computedFor:))
+
+            if kinds.contains(.textView), let textView = view as? UITextView { // TextEditor, SwiftUI.TextEditorTextView, SwiftUI.UIKitTextView
+                if isTextViewSensitive(textView, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the text view's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                     return
                 }
             }
 
             /// SwiftUI: `TextField`, `SecureField` will land here
-            if let textField = view as? UITextField {
-                if isTextFieldSensitive(textField) {
+            if kinds.contains(.textField), let textField = view as? UITextField {
+                if isTextFieldSensitive(textField, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
+                    // an unclipped subview can draw outside the text field's mask
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                     return
                 }
             }
 
-            if let reactNativeTextView = reactNativeTextView {
-                if view.isKind(of: reactNativeTextView), maskAllTextInputs {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeText), maskAllTextInputs {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeParagraphView = reactNativeParagraphView {
-                if view.isKind(of: reactNativeParagraphView), maskAllTextInputs {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeParagraph), maskAllTextInputs {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
             /// SwiftUI: Some control images like the ones in `Picker` view may land here
-            if let image = view as? UIImageView {
-                if isImageViewSensitive(image) || showsReplacedImage(image) {
+            if kinds.contains(.imageView), let image = view as? UIImageView {
+                if isImageViewSensitive(image, noCapture: marks.noCapture) || showsReplacedImage(image, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // subviews can draw outside the image view's bounds, so its mask may not cover them
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                     return
                 }
             }
 
-            if let reactNativeImageView = reactNativeImageView {
-                if view.isKind(of: reactNativeImageView), maskAllImages {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeImage), maskAllImages {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeImageComponentView = reactNativeImageComponentView {
-                if view.isKind(of: reactNativeImageComponentView), maskAllImages {
-                    maskableWidgets.append(.init(view, in: window))
-                    return
-                }
+            if kinds.contains(.reactNativeImageComponent), maskAllImages {
+                maskableWidgets.append(.init(view, in: window))
+                return
             }
 
-            if let reactNativeSvgView, view.isKind(of: reactNativeSvgView) {
+            if kinds.contains(.reactNativeSvg) {
                 let content = reactNativeSvgContent(in: view)
                 let shouldMaskText = content.hasText && maskAllTextInputs
                 let shouldMaskGraphics = content.hasGraphic && maskAllImages
@@ -1226,19 +1436,19 @@
                 }
             }
 
-            if let label = view as? UILabel { // Text, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
-                if isLabelSensitive(label) {
+            if kinds.contains(.label), let label = view as? UILabel { // Text, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
+                if isLabelSensitive(label, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // an unclipped subview can draw outside the label's mask
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                     return
                 }
             }
 
-            if let webView = view as? WKWebView { // Link, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
+            if kinds.contains(.webView) { // Link, this code might never be reachable in SwiftUI, see swiftUIImageTypes instead
                 // since we cannot mask the webview content, if masking texts or images are enabled
                 // we mask the whole webview as well
-                if isAnyInputSensitive(webView) {
+                if isAnyInputSensitive(noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1246,69 +1456,66 @@
 
             // Compose Multiplatform draws text fields, text and images into one surface with no UIKit
             // view per element, so like a web view, mask the whole of it
-            if Self.isComposeMultiplatformView(type(of: view)), isAnyInputSensitive(view) {
+            if kinds.contains(.composeMultiplatform), isAnyInputSensitive(noCapture: marks.noCapture) {
                 maskableWidgets.append(.init(view, in: window))
                 // an unclipped subview, such as a UIKit interop view, can draw outside the view's mask
-                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                 return
             }
 
             /// SwiftUI: `SwiftUI.UIKitIconPreferringButton` and other subclasses will land here
-            if let button = view as? UIButton {
-                if isButtonSensitive(button) {
+            if kinds.contains(.button), let button = view as? UIButton {
+                if isButtonSensitive(button, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     // title and image insets can lay the button's subviews out past its bounds
-                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || marks.noCapture, culled, candidates, replay)
                     return
                 }
             }
 
             /// SwiftUI: `Toggle` (no text, labels are just rendered to Text (swiftUIImageTypes))
-            if let theSwitch = view as? UISwitch {
-                if isSwitchSensitive(theSwitch) {
+            if kinds.contains(.uiSwitch), let theSwitch = view as? UISwitch {
+                if isSwitchSensitive(theSwitch, noCapture: marks.noCapture) {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
             }
 
             // detect any views that don't belong to the current process (likely system views)
-            if config?.sessionReplayConfig.maskAllSandboxedViews == true,
-               let systemSandboxedView,
-               view.isKind(of: systemSandboxedView)
-            {
+            if kinds.contains(.sandboxed), config?.sessionReplayConfig.maskAllSandboxedViews == true {
                 maskableWidgets.append(.init(view, in: window))
                 return
             }
 
             // if its a generic type and has subviews, subviews have to be checked first
-            let hasSubViews = !view.subviews.isEmpty
+            let hasSubViews = !kinds.isDisjoint(with: .readsSubviews) && !view.subviews.isEmpty
 
             /// SwiftUI: `Picker` with .pickerStyle(.wheel) will land here
-            if let picker = view as? UIPickerView {
-                if isTextInputSensitive(picker), !hasSubViews {
+            if kinds.contains(.picker), let picker = view as? UIPickerView {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(picker, in: window))
                     return
                 }
             }
 
             /// SwiftUI: Text based views like `Text`, `Button`, `TextEditor`
-            if swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) {
-                if isTextInputSensitive(view), !hasSubViews {
+            if kinds.contains(.swiftUITextBased) {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
             }
 
             /// SwiftUI: Image based views like `Image`, `AsyncImage`. (Note: We check the layer type here)
-            if swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) {
-                if isSwiftUIImageSensitive(view), !hasSubViews {
+            if kinds.contains(.swiftUIImageLayer) {
+                if isSwiftUIImageSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
             }
 
             /// SwiftUI: `.drawingGroup()` and `Canvas` content (up to iOS 18)
-            if maskFlattenedContent(view, drawnBy: view, window, &maskableWidgets) { return }
+            if kinds.contains(.swiftUIFlattened), maskFlattenedContent(view, noCapture: marks.noCapture, window, &maskableWidgets) { return }
 
             // SwiftUI iOS 26 (new SwiftUI rendering engine in Xcode 26)
             //
@@ -1320,12 +1527,12 @@
             // I could not find a consistent pattern to limit this layer search approach,
             // so for iOS 26 we'll need to iterate over the view's sublayers as well to find maskable elements.
             if #available(iOS 26.0, *) {
-                findMaskableLayers(view.layer, view, window, &maskableWidgets, culled)
+                findMaskableLayers(view.layer, view, noCapture: marks.noCapture, window, &maskableWidgets, culled, candidates)
             }
 
             // this can be anything, so better to be conservative
-            if swiftUIGenericTypes.contains(where: { view.isKind(of: $0) }), !isSwiftUILayerSafe(view.layer) {
-                if isTextInputSensitive(view), !hasSubViews {
+            if kinds.contains(.swiftUIGenericUnsafeLayer) {
+                if isTextInputSensitive(noCapture: marks.noCapture), !hasSubViews {
                     maskableWidgets.append(.init(view, in: window))
                     return
                 }
@@ -1333,23 +1540,46 @@
 
             // Masked whole, even when it fills the window, and so is every descendant: an
             // unclipped descendant can draw outside the view's rect.
-            let maskDescendants = view.isNoCapture() || maskChildren
+            let maskDescendants = marks.noCapture || maskChildren
             if maskDescendants {
                 maskableWidgets.append(.init(view, in: window))
             }
 
-            findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskDescendants, culled)
+            findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskDescendants, culled, candidates, replay)
         }
 
         private func findMaskableWidgets(inSubviewsOf view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
-                                         _ maskChildren: Bool, _ culled: Culled)
+                                         _ maskChildren: Bool, _ culled: Culled, _ candidates: LayerCandidates?, _ replay: ViewReplay?)
         {
+            if let replay {
+                if replay.childrenMatchSubviews() {
+                    // Skipped records are checked again with the live loop's rule and walked live.
+                    let records = replay.records
+                    var next = records[replay.index].firstChild
+                    while next >= 0 {
+                        let index = Int(next)
+                        next = records[index].nextSibling
+                        let child = records[index].view
+                        switch records[index].walk {
+                        case .replayed:
+                            findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates, ViewReplay(records: records, index: index))
+                        case .skipped, .live:
+                            if !child.isVisibleForMasking() || isCulled(child.layer, culled) { continue }
+                            findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates)
+                        }
+                    }
+                    return
+                }
+                #if TESTING
+                    ViewReplay.guardFallbacksForTesting += 1
+                #endif
+            }
             for child in view.subviews {
                 if !child.isVisibleForMasking() || isCulled(child.layer, culled) {
                     continue
                 }
 
-                findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled)
+                findMaskableWidgets(child, window, &maskableWidgets, maskChildren, culled, candidates)
             }
         }
 
@@ -1371,47 +1601,104 @@
         /// heuristics below inspect layers as well. (`.postHogMask()` regions are collected
         /// separately via the mask-reporter registry.)
         @available(iOS 26.0, *)
-        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled) {
-            for sublayer in layer.sublayers ?? [] {
+        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
+                                        _ culled: Culled)
+        {
+            layer.forEachSublayer { sublayer in
                 // Skip layers tagged with .postHogNoMask(), and layers the GPU capture left out of the frame
                 if sublayer.postHogNoMask || isCulled(sublayer, culled) {
-                    continue
+                    return
                 }
 
                 // Skip backing layers for child UIViews. Those are visited when
                 // findMaskableWidgets recurses into the child view, so traversing
                 // them here would duplicate large layer subtrees on iOS 26.
                 if let sublayerView = sublayer.delegate as? UIView, sublayerView !== view {
-                    continue
+                    return
                 }
 
-                // Text-based layers
-                if swiftUITextBasedViewTypes.contains(where: sublayer.isKind(of:)) {
-                    if isTextInputSensitive(view) {
-                        maskableWidgets.append(.init(sublayer, in: window))
-                    }
-                }
-
-                // Image layers
-                if swiftUIImageLayerTypes.contains(where: sublayer.isKind(of:)) {
-                    if isSwiftUIImageSensitive(view) {
-                        maskableWidgets.append(.init(sublayer, in: window))
-                    }
-                }
-
-                // `.drawingGroup()` and `Canvas` layers
-                maskFlattenedContent(sublayer, drawnBy: view, window, &maskableWidgets)
-
-                // Recursively check sublayers
-                if let sublayers = sublayer.sublayers, !sublayers.isEmpty {
-                    findMaskableLayers(sublayer, view, window, &maskableWidgets, culled)
-                }
+                findMaskableLayers(at: sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
             }
         }
 
-        private func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
+        /// One layer `findMaskableLayers` visits, and its sublayers.
+        @available(iOS 26.0, *)
+        private func findMaskableLayers(at sublayer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow,
+                                        _ maskableWidgets: inout [MaskedRegion], _ culled: Culled)
+        {
+            maskLayerIfSensitive(sublayer, noCapture: noCapture, window, &maskableWidgets)
+            findMaskableLayers(sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+        }
+
+        @available(iOS 26.0, *)
+        private func maskLayerIfSensitive(_ sublayer: CALayer, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion]) {
+            // Text-based layers
+            if Self.swiftUITextBasedViewTypes.contains(where: sublayer.isKind(of:)) {
+                if isTextInputSensitive(noCapture: noCapture) {
+                    maskableWidgets.append(.init(sublayer, in: window))
+                }
+            }
+
+            // Image layers
+            if Self.swiftUIImageLayerTypes.contains(where: sublayer.isKind(of:)) {
+                if isSwiftUIImageSensitive(noCapture: noCapture) {
+                    maskableWidgets.append(.init(sublayer, in: window))
+                }
+            }
+
+            // `.drawingGroup()` and `Canvas` layers
+            maskFlattenedContent(sublayer, noCapture: noCapture, window, &maskableWidgets)
+        }
+
+        /// `findMaskableLayers` over what the GPU mirror's walk recorded under `layer`, a view's layer, or live when it
+        /// recorded nothing there.
+        @available(iOS 26.0, *)
+        private func findMaskableLayers(_ layer: CALayer, _ view: UIView, noCapture: Bool, _ window: UIWindow, _ maskableWidgets: inout [MaskedRegion],
+                                        _ culled: Culled, _ candidates: LayerCandidates?)
+        {
+            guard let recorded = candidates?[ObjectIdentifier(layer)] else {
+                findMaskableLayers(layer, view, noCapture: noCapture, window, &maskableWidgets, culled)
+                return
+            }
+            #if TESTING
+                let first = maskableWidgets.count
+                Self.recordedLayerWalksForTesting.insert(ObjectIdentifier(layer))
+            #endif
+            for candidate in recorded {
+                switch candidate {
+                case let .layer(sublayer):
+                    if !isUnderNoMask(sublayer, below: layer) { maskLayerIfSensitive(sublayer, noCapture: noCapture, window, &maskableWidgets) }
+                case let .subtree(sublayer):
+                    if !isUnderNoMask(sublayer, below: layer) { findMaskableLayers(at: sublayer, view, noCapture: noCapture, window, &maskableWidgets, culled) }
+                }
+            }
+            #if TESTING
+                var live: [MaskedRegion] = []
+                findMaskableLayers(layer, view, noCapture: noCapture, window, &live, culled)
+                if !maskableWidgets[first...].map(\.owner).elementsEqual(live.map(\.owner)) {
+                    assertionFailure("The layers the mirror walk recorded under \(layer) mask differently from findMaskableLayers")
+                }
+            #endif
+        }
+
+        /// Whether `layer`, or a layer between it and `owner`, is tagged `.postHogNoMask()`: `findMaskableLayers` skips it
+        /// with its subtree.
+        private func isUnderNoMask(_ layer: CALayer, below owner: CALayer) -> Bool {
+            var current: CALayer? = layer
+            while let candidate = current, candidate !== owner {
+                if candidate.postHogNoMask { return true }
+                current = candidate.superlayer
+            }
+            return false
+        }
+
+        func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
             // this will bail on view controller animations (interactive or not)
             if !window.isVisible() || isAnimatingTransition(window) || window.hasCameraForReplay() {
+                return nil
+            }
+            // The mask walk checks the presentation tree can be read; rects passed in skip it, and the render still reads it.
+            if overrideMaskRects != nil, window.hasUnreadablePresentationForReplay() {
                 return nil
             }
 
@@ -1437,17 +1724,34 @@
         /// yet — the caller must skip the frame rather than capture it under-masked.
         /// `portalSources` are views a GPU capture also draws through a portal: they're masked wherever they sit,
         /// culled or not, outside a cover too, and the whole portal is masked where it shows them unless the source is clean.
-        func collectMaskedRegions(in window: UIWindow, culledLayers: Culled = [], portalSources: [PostHogPortalSource] = []) -> [MaskedRegion]? {
+        /// `containsAppDefinedLayer` is the window layer's, when a GPU capture's walk already found it,
+        /// `layerCandidates` what that walk found for `findMaskableLayers`, and `viewRecords` the views it met.
+        func collectMaskedRegions(in window: UIWindow, culledLayers: Culled = [], portalSources: [PostHogPortalSource] = [],
+                                  containsAppDefinedLayer: Bool? = nil, layerCandidates: LayerCandidates? = nil,
+                                  viewRecords: [ViewRecord]? = nil) -> [MaskedRegion]?
+        {
             guard !window.hasCameraForReplay() else {
                 return nil
             }
 
+            #if TESTING
+                if let containsAppDefinedLayer, containsAppDefinedLayer != window.layer.containsAppDefinedLayer {
+                    assertionFailure("The mirror walk's app-defined layer flag differs from the window's containsAppDefinedLayer")
+                }
+            #endif
             // Under an app-defined layer, masks come from the model, which runs ahead of what's drawn until Core
             // Animation commits. A capture outside the run-loop opportunity (the bridge)
             // can land mid-turn, so commit first; at the opportunity there's nothing left to commit.
-            if window.layer.containsAppDefinedLayer {
+            let hasAppDefinedLayer = containsAppDefinedLayer ?? window.layer.containsAppDefinedLayer
+            if hasAppDefinedLayer {
                 CATransaction.flush()
             }
+            guard !window.hasUnreadablePresentationForReplay() else {
+                return nil
+            }
+            // App code that can change the tree after the mirror walked it, in `build`'s commit, runs only through an
+            // app-defined layer class.
+            let candidates = hasAppDefinedLayer ? nil : layerCandidates
 
             // A cover such as a SwiftUI `fullScreenCover` leaves the screen it hides attached to
             // the window, and rects from that screen would be redacted over the cover's own
@@ -1471,7 +1775,21 @@
             }
 
             var maskableWidgets: [MaskedRegion] = []
-            findMaskableWidgets(under: cover, in: window, &maskableWidgets, culledLayers)
+            // The records describe the tree as the walk met it, which only app code run through an app-defined layer can
+            // have changed since.
+            if cover == nil, !hasAppDefinedLayer, let viewRecords, viewRecords.first?.view === window, viewRecords.first?.walk == .replayed {
+                findMaskableWidgets(window, window, &maskableWidgets, false, culledLayers, candidates, ViewReplay(records: viewRecords, index: 0))
+                #if TESTING
+                    ViewReplay.replaysForTesting += 1
+                    var live: [MaskedRegion] = []
+                    findMaskableWidgets(under: nil, in: window, &live, culledLayers, candidates)
+                    if !maskableWidgets.map(\.owner).elementsEqual(live.map(\.owner)) {
+                        assertionFailure("The mask walk's replay of the GPU mirror's views differs from the live walk")
+                    }
+                #endif
+            } else {
+                findMaskableWidgets(under: cover, in: window, &maskableWidgets, culledLayers, candidates)
+            }
             if !portalSources.isEmpty {
                 let mainWalk = maskableWidgets + reporters
                 for (source, drawn) in zip(portalSources, drawn) {
@@ -1648,37 +1966,40 @@
             image.imageAsset?.value(forKey: "_containingBundle") != nil
         }
 
-        private func isAnyInputSensitive(_ view: UIView) -> Bool {
-            isTextInputSensitive(view) || maskAllImages
+        private func isAnyInputSensitive(noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) || maskAllImages
         }
 
-        private func isTextInputSensitive(_ view: UIView) -> Bool {
-            maskAllTextInputs || view.isNoCapture()
+        private func isTextInputSensitive(noCapture: Bool) -> Bool {
+            maskAllTextInputs || noCapture
         }
 
-        private func isLabelSensitive(_ view: UILabel) -> Bool {
+        private func isLabelSensitive(_ view: UILabel, noCapture: Bool) -> Bool {
             // Cleared text stays on screen until the label redraws, and a content transition keeps drawing it after.
-            (isTextInputSensitive(view) && (hasText(view.text) || view.layer.needsDisplay() || view.layer.animatesContents(outside: [])))
+            (isTextInputSensitive(noCapture: noCapture) && (hasText(view.text) || view.layer.needsDisplay() || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.attributedText)
         }
 
-        private func isButtonSensitive(_ view: UIButton) -> Bool {
-            isTextInputSensitive(view) && hasText(view.titleLabel?.text)
+        private func isButtonSensitive(_ view: UIButton, noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) && hasText(view.titleLabel?.text)
         }
 
-        private func isTextViewSensitive(_ view: UITextView) -> Bool {
+        private func isTextViewSensitive(_ view: UITextView, noCapture: Bool) -> Bool {
             // textStorage rather than attributedText, which copies the whole text.
             // A content transition keeps drawing cleared text, as for labels.
-            ((isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
+            // Sensitive types are masked even when empty: autofill can fill them before the frame renders.
+            view.isSensitiveText()
+                || (isTextInputSensitive(noCapture: noCapture) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.textStorage)
         }
 
-        private func isSwitchSensitive(_ view: UISwitch) -> Bool {
-            isTextInputSensitive(view) && hasText(view.title)
+        private func isSwitchSensitive(_ view: UISwitch, noCapture: Bool) -> Bool {
+            isTextInputSensitive(noCapture: noCapture) && hasText(view.title)
         }
 
-        private func isTextFieldSensitive(_ view: UITextField) -> Bool {
-            (isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || hasText(view.placeholder))
+        private func isTextFieldSensitive(_ view: UITextField, noCapture: Bool) -> Bool {
+            // Masked even when empty: autofill can fill the field after the mask rects are measured but before the frame renders.
+            isTextInputSensitive(noCapture: noCapture) || view.isSensitiveText()
         }
 
         /// Image attachments in text are drawn by the label or text view itself, with no image view to
@@ -1706,6 +2027,43 @@
             swiftUISafeLayerTypes.contains(where: { layer.isKind(of: $0) })
         }
 
+        /// The class checks `findMaskableWidgets` makes of `view`, uncached.
+        private func maskWalkClassKinds(computedFor view: UIView) -> PostHogMaskWalkClassKinds {
+            func isKind(of cls: AnyClass?) -> Bool {
+                cls.map { view.isKind(of: $0) } ?? false
+            }
+            var kinds: PostHogMaskWalkClassKinds = []
+            if view is UITextView { kinds.insert(.textView) }
+            if view is UITextField { kinds.insert(.textField) }
+            if isKind(of: reactNativeTextView) { kinds.insert(.reactNativeText) }
+            if isKind(of: reactNativeParagraphView) { kinds.insert(.reactNativeParagraph) }
+            if view is UIImageView { kinds.insert(.imageView) }
+            if isKind(of: reactNativeImageView) { kinds.insert(.reactNativeImage) }
+            if isKind(of: reactNativeImageComponentView) { kinds.insert(.reactNativeImageComponent) }
+            if isKind(of: reactNativeSvgView) { kinds.insert(.reactNativeSvg) }
+            if view is UILabel { kinds.insert(.label) }
+            if view is WKWebView { kinds.insert(.webView) }
+            if Self.isComposeMultiplatformView(type(of: view)) { kinds.insert(.composeMultiplatform) }
+            if view is UIButton { kinds.insert(.button) }
+            if view is UISwitch { kinds.insert(.uiSwitch) }
+            if isKind(of: systemSandboxedView) { kinds.insert(.sandboxed) }
+            if view is UIPickerView { kinds.insert(.picker) }
+            if Self.swiftUITextBasedViewTypes.contains(where: view.isKind(of:)) { kinds.insert(.swiftUITextBased) }
+            if Self.swiftUIImageLayerTypes.contains(where: view.layer.isKind(of:)) { kinds.insert(.swiftUIImageLayer) }
+            if Self.swiftUIFlattenedContentTypes.contains(where: view.isKind(of:)) { kinds.insert(.swiftUIFlattened) }
+            if swiftUIGenericTypes.contains(where: { view.isKind(of: $0) }), !isSwiftUILayerSafe(view.layer) {
+                kinds.insert(.swiftUIGenericUnsafeLayer)
+            }
+            return kinds
+        }
+
+        #if TESTING
+            /// `view`'s kinds from the walk's cache, and computed afresh.
+            func maskWalkClassKindsForTesting(_ view: UIView) -> (cached: PostHogMaskWalkClassKinds, uncached: PostHogMaskWalkClassKinds) {
+                (maskWalkClassKindCache.kinds(of: view, compute: maskWalkClassKinds(computedFor:)), maskWalkClassKinds(computedFor: view))
+            }
+        #endif
+
         private func hasText(_ text: String?) -> Bool {
             if let text = text, !text.isEmpty {
                 return true
@@ -1715,13 +2073,13 @@
             }
         }
 
-        private func isSwiftUIImageSensitive(_ view: UIView) -> Bool {
+        private func isSwiftUIImageSensitive(noCapture: Bool) -> Bool {
             // No way of checking if this is an asset image or not
             // No way of checking if there's actual content in the image or not
-            maskAllImages || view.isNoCapture()
+            maskAllImages || noCapture
         }
 
-        private func isImageViewSensitive(_ view: UIImageView) -> Bool {
+        private func isImageViewSensitive(_ view: UIImageView, noCapture: Bool) -> Bool {
             // UIKit can draw any of these depending on highlight and animation state, and an
             // animating view may have no `image`. Masking fails closed if any of them is private.
             let sources = [view.image, view.highlightedImage].compactMap { $0 }
@@ -1732,7 +2090,7 @@
             }
 
             // sensitive, regardless
-            if view.isNoCapture() {
+            if noCapture {
                 return true
             }
 
@@ -2099,7 +2457,7 @@
             }
 
             guard turnedOn, !isInitial else { return false }
-            replayQueue?.clearBuffer()
+            discardReplayBuffer()
             // The dropped frames carried the meta event and the last frame hash.
             resetViews()
             // An idle backoff must not delay the replacement opening frame.
@@ -2118,6 +2476,7 @@
                                    in window: UIWindow, mainWalk: [MaskedRegion]) -> [MaskedRegion]
         {
             var regions: [MaskedRegion] = []
+            // Live: the mirror recorded its candidates where the source sits, culled.
             findMaskableWidgets(under: source.view, in: window, &regions, [])
             // Rect pass only: the whole source, and the whole portal, are left to the black rects.
             if drawn.hasUnsettledReporters {
@@ -2162,8 +2521,8 @@
         /// Once replaced, the old contents can't be classified, so even a symbol swapped for another symbol is masked
         /// until the commit. An animation drawing an image the view no longer holds, such as a transition from it,
         /// counts too.
-        func showsReplacedImage(_ view: UIImageView) -> Bool {
-            guard view.isNoCapture() || maskAllImages else { return false }
+        func showsReplacedImage(_ view: UIImageView, noCapture: Bool) -> Bool {
+            guard noCapture || maskAllImages else { return false }
             if view.animatesReplacedImage {
                 return true
             }
@@ -2610,15 +2969,21 @@
             // stop() removes it unless another product still subscribes.
             // `trailing: true` is load-bearing: its `main.asyncAfter` wake supplies the next opportunity, so an
             // idle screen keeps being offered frames.
+            let starter = PostHogFrameAlignedStarter()
+            frameAlignedStarter = starter
             captureOpportunityToken = captureScheduler.onOpportunity.subscribe(throttle: interval, trailing: true) { [weak self] in
                 // called on main thread
                 guard let self, captureBackoff.shouldCapture(structure: PostHogReplayIntegration.currentStructureFingerprint) else { return }
-                snapshot()
+                // Turn 1 of a capture holds main for most of a 120 Hz frame: starting it just after a
+                // commit gives it the whole interval.
+                starter.schedule { [weak self] in self?.snapshot() }
             }
         }
 
         func stopCaptureScheduler() {
             captureOpportunityToken = nil
+            frameAlignedStarter?.cancel()
+            frameAlignedStarter = nil
         }
     }
 
@@ -2627,9 +2992,12 @@
         /// `cover` when one holds it. The views between the window and the cover keep the masking
         /// rules for their subtree, and the cover sits inside that subtree, so the walk starting
         /// below them replays those rules first.
-        func findMaskableWidgets(under cover: UIView?, in window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled) {
+        /// `candidates`: what the GPU mirror's walk found under each view's layer, for `findMaskableLayers`.
+        func findMaskableWidgets(under cover: UIView?, in window: UIWindow, _ maskableWidgets: inout [MaskedRegion], _ culled: Culled,
+                                 _ candidates: LayerCandidates? = nil)
+        {
             guard let cover else {
-                findMaskableWidgets(window, window, &maskableWidgets, false, culled)
+                findMaskableWidgets(window, window, &maskableWidgets, false, culled, candidates)
                 return
             }
 
@@ -2652,7 +3020,7 @@
                 maskChildren = true
             }
 
-            findMaskableWidgets(cover, window, &maskableWidgets, maskChildren, culled)
+            findMaskableWidgets(cover, window, &maskableWidgets, maskChildren, culled, candidates)
         }
 
         /// The views from the window down to `cover`'s superview.
@@ -2697,17 +3065,18 @@
             let key = ObjectIdentifier(viewClass)
             if let cached = composeViewClasses[key] { return cached }
             let isCompose = NSStringFromClass(viewClass).contains("androidx.compose.ui.window.")
-            composeViewClasses[key] = isCompose
+            // A class made at run time can be disposed and its address reused by another class.
+            if class_getImageName(viewClass) != nil { composeViewClasses[key] = isCompose }
             return isCompose
         }
 
         /// Main thread only.
         private static var composeViewClasses: [ObjectIdentifier: Bool] = [:]
 
-        /// Masks `content`, a view or a layer drawn by `view`, when it is a `.drawingGroup()` or `Canvas`
-        /// surface. Returns whether a mask was added.
+        /// Masks `content`, a view or a layer a view draws, when it is a `.drawingGroup()` or `Canvas` surface.
+        /// `noCapture` is whether that view is marked `ph-no-capture`. Returns whether a mask was added.
         @discardableResult
-        func maskFlattenedContent(_ content: NSObject, drawnBy view: UIView, _ window: UIWindow,
+        func maskFlattenedContent(_ content: NSObject, noCapture: Bool, _ window: UIWindow,
                                   _ maskableWidgets: inout [MaskedRegion]) -> Bool
         {
             guard Self.swiftUIFlattenedContentTypes.contains(where: content.isKind(of:)) else {
@@ -2716,7 +3085,7 @@
 
             // The flattened surface can't be inspected and may hold text, images or both,
             // so like a web view, mask the whole of it when either category is masked
-            guard isAnyInputSensitive(view) else {
+            guard isAnyInputSensitive(noCapture: noCapture) else {
                 return false
             }
 
@@ -2739,7 +3108,7 @@
                 }
                 guard let viewClass else {
                     if isA(layerClass, Self.swiftUIFlattenedContentTypes) { return .opaque }
-                    return isA(layerClass, swiftUITextBasedViewTypes) ? .unreadableText : .container
+                    return isA(layerClass, Self.swiftUITextBasedViewTypes) ? .unreadableText : .container
                 }
                 if isA(viewClass, [UITextView.self]) { return .textView }
                 if isA(viewClass, [UITextField.self]) { return .textField }
@@ -2750,7 +3119,7 @@
                 {
                     return .opaque
                 }
-                return isA(viewClass, swiftUITextBasedViewTypes) ? .unreadableText : .container
+                return isA(viewClass, Self.swiftUITextBasedViewTypes) ? .unreadableText : .container
             }
         }
     #endif
@@ -2758,6 +3127,78 @@
     extension PostHogReplayIntegration {
         /// Source layers whose whole subtree the GPU capture left out of the frame being captured.
         typealias Culled = Set<ObjectIdentifier>
+
+        /// What `findMaskableLayers` visits under a view's layer, as the GPU mirror's walk found it, by that layer.
+        typealias LayerCandidates = [ObjectIdentifier: [LayerCandidate]]
+
+        enum LayerCandidate {
+            /// A layer of a class `findMaskableLayers` can mask.
+            case layer(CALayer)
+            /// A layer the walk didn't descend into: `findMaskableLayers` visits it and its sublayers live.
+            case subtree(CALayer)
+        }
+
+        /// A view whose layer the GPU mirror's walk met, linked to the views it met under it. Records are pre-order: a
+        /// record's children are the views whose layers the walk met under its view's layer with no other view's between.
+        struct ViewRecord {
+            let view: UIView
+            var firstChild: Int32 = -1
+            var lastChild: Int32 = -1
+            var nextSibling: Int32 = -1
+            var walk = ViewRecordWalk.skipped
+        }
+
+        /// What the mask walk does with a recorded view.
+        enum ViewRecordWalk {
+            /// Visits it, then its children from the records.
+            case replayed
+            /// The mirror culled it or found it not visible for masking when it walked: the mask walk checks it again and
+            /// visits it live if it's now visible and not culled in this capture.
+            case skipped
+            /// Visits it and its subtree live: the mirror didn't walk under its layer.
+            case live
+        }
+
+        /// A view's record, for the mask walk to visit its children from the records rather than from its subviews.
+        struct ViewReplay {
+            let records: [ViewRecord]
+            let index: Int
+
+            private static let subviewsGetter = #selector(getter: UIView.subviews)
+
+            #if TESTING
+                static var replaysForTesting = 0
+                static var guardFallbacksForTesting = 0
+            #endif
+
+            /// Whether the view's child records are its subviews, in order: only then does replaying them visit what
+            /// reading the subviews would. Reads the array UIView returns, without bridging it to a Swift Array.
+            func childrenMatchSubviews() -> Bool {
+                let record = records[index]
+                guard let object = record.view.perform(Self.subviewsGetter)?.takeUnretainedValue() else { return record.firstChild < 0 }
+                let subviews = unsafeBitCast(object, to: CFArray.self)
+                return withExtendedLifetime(subviews) {
+                    let count = CFArrayGetCount(subviews)
+                    var position = 0
+                    var next = record.firstChild
+                    while next >= 0 {
+                        let child = Unmanaged.passUnretained(records[Int(next)].view).toOpaque()
+                        guard position < count, CFArrayGetValueAtIndex(subviews, position) == UnsafeRawPointer(child) else { return false }
+                        position += 1
+                        next = records[Int(next)].nextSibling
+                    }
+                    return position == count
+                }
+            }
+        }
+
+        /// The classes `findMaskableLayers` can mask, as the GPU mirror's walk matches them; nil before iOS 26, where it
+        /// doesn't run.
+        static let maskableLayerClassFilter: ((AnyClass) -> Bool)? = {
+            guard #available(iOS 26.0, *) else { return nil }
+            let types = swiftUITextBasedViewTypes + swiftUIImageLayerTypes + swiftUIFlattenedContentTypes
+            return { cls in (cls as? NSObject.Type).map { cls in types.contains { cls.isSubclass(of: $0) } } ?? false }
+        }()
 
         /// Whether `layer`'s pixels can't appear in the GPU-captured frame, so neither it nor anything under it
         /// needs a mask. Always false outside a GPU capture.
@@ -2825,18 +3266,34 @@
             }
 
             /// Any thread. GPU capture's cached renderers are freed on memory warnings, not when recording stops: a new
-            /// session would only build them again.
-            func observeMemoryWarnings(_ postHog: PostHogSDK) {
+            /// session would only build them again. Encodes are drained on every `didEnterBackground` while installed,
+            /// whatever the capture method at install (it is read live per capture), since one queued before recording
+            /// stopped can still run. Coming back to the foreground redraws the host layers whose backing stores a capture
+            /// shared, which Core Animation may have discarded while the app was suspended.
+            func observeGPUCaptureLifecycle(_ postHog: PostHogSDK) {
+                gpuEncodeDrainToken = DI.main.appLifecyclePublisher.onDidEnterBackground.subscribe {
+                    Self.drainGPUEncodes()
+                }
                 guard postHog.config.sessionReplayConfig.captureMethod == .gpu else { return }
                 memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                                object: nil, queue: .main)
                 { [weak self] _ in
                     self?.gpuMirror?.purge()
                 }
+                willEnterForegroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                                                     object: nil, queue: .main)
+                { [weak self] _ in
+                    self?.gpuMirror?.redrawSharedBackingStores()
+                }
             }
 
-            /// Any thread. Stops observing memory warnings and frees GPU capture's cached renderers, on main.
+            /// Any thread. Stops observing memory warnings, backgrounding and foregrounding, and frees GPU capture's cached renderers, on main.
             func releaseGPUCapture() {
+                gpuEncodeDrainToken = nil
+                if let observer = willEnterForegroundObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    willEnterForegroundObserver = nil
+                }
                 guard let observer = memoryWarningObserver else { return }
                 NotificationCenter.default.removeObserver(observer)
                 memoryWarningObserver = nil
@@ -2947,13 +3404,21 @@
             func mirrorAndMask(_ window: UIWindow, mirror: PostHogGPUMirrorCapture, scale: CGFloat, collectMaskRects: Bool = false,
                                isKeyLayer: Bool = true) -> MirroredFrame
             {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 1")
+                defer { Self.signposter.endInterval("GPU capture turn 1", signpost) }
                 // Camera first: its layers can trap when presentation() copies them.
                 guard window.isVisible(), !window.hasCameraForReplay(), !isAnimatingTransition(window) else { return .skipped }
+                // `build` commits first. Committing here instead lets the check see the animations it would start.
+                CATransaction.flush()
+                guard !window.hasUnreadablePresentationForReplay() else { return .skipped }
                 guard let frame = mirror.build(window: window, scale: scale) else { return .unbuilt }
                 let maskingGeneration = currentMaskingGeneration
                 let regions = MaskedRegion.deferringRects {
-                    collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources)
+                    collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                         containsAppDefinedLayer: frame.containsAppDefinedLayer, layerCandidates: frame.layerCandidates,
+                                         viewRecords: frame.viewRecords)
                 }
+                frame.releaseMaskWalkRecords()
                 guard let regions else {
                     return .unsettled(frame)
                 }
@@ -2974,7 +3439,7 @@
 
             /// One capture instead of settle-then-shoot: the settle check exists because drawHierarchy shows the render
             /// server's last frame rather than the current tree. The mirror copies the presentation tree the mask rects
-            /// are measured from, in the same turn, so pixels and masks agree without waiting. The render runs a turn later.
+            /// are measured from, in the same turn, so pixels and masks agree without waiting. The render starts a turn later, off main.
             private func captureMirrored(window: UIWindow, screenName: String?, postHog: PostHogSDK, mirror: PostHogGPUMirrorCapture, scale: CGFloat) {
                 let timestampDate = Date()
                 let frame: PostHogGPUMirrorCapture.Frame, wireframe: RRScreenshotFrame
@@ -2999,7 +3464,8 @@
                 let capture = MirroredCapture(frame: frame, wireframe: wireframe, windowSize: window.bounds.size,
                                               screenName: screenName, timestampDate: timestampDate,
                                               sessionId: postHog.sessionManager.getSessionId(readOnly: true))
-                // Build and render each cost up to a frame on older devices; keep them in separate turns.
+                // Kept a turn after the build, as when the render ran on main; turn 2 re-checks replay, the window and the
+                // foreground before handing the frame to the encode queue.
                 PostHogGPUMirrorCapture.onNextRunLoopTurn { [weak self, weak window] in
                     guard let self else {
                         frame.release()
@@ -3008,6 +3474,46 @@
                     self.encodeMirrored(capture, window: window, postHog: postHog)
                 }
             }
+
+            /// Instruments intervals for each GPU capture's two main-thread turns and the off-main render between them.
+            private static let signposter = OSSignposter(subsystem: "com.posthog", category: "SessionReplay")
+
+            /// Main thread, after `freeze` and the foreground check, with the render slot claimed. Renders on the encode queue,
+            /// then calls `completion` on the replay queue; nil when the app went to the background before the render started.
+            /// Keep the frame unreleased until `completion`.
+            static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback?) -> Void) {
+                let generation = PostHogGPUMirrorCapture.encodeGeneration
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    let signpost = signposter.beginInterval("GPU capture encode")
+                    defer { signposter.endInterval("GPU capture encode", signpost) }
+                    guard PostHogGPUMirrorCapture.encodeGeneration == generation else {
+                        dispatchQueue.async { completion(nil) }
+                        return
+                    }
+                    #if TESTING
+                        let encodeAllowed = beforeEncodeForTesting?() ?? true
+                    #else
+                        let encodeAllowed = true
+                    #endif
+                    guard encodeAllowed, frame.encode() else {
+                        dispatchQueue.async { completion(.failed) }
+                        return
+                    }
+                    frame.readbackResult(on: dispatchQueue, completion: completion)
+                }
+            }
+
+            /// Main thread, on `didEnterBackground`. See `PostHogGPUMirrorCapture.drainEncodeQueue`.
+            static func drainGPUEncodes() {
+                PostHogGPUMirrorCapture.drainEncodeQueue()
+            }
+
+            #if TESTING
+                static var gpuEncodeQueueForTesting: DispatchQueue { PostHogGPUMirrorCapture.encodeQueue }
+                static var backgroundGenerationForTesting: Int { PostHogGPUMirrorCapture.encodeGeneration }
+                /// Called on the encode queue before each encode; false fails it as a render failure would.
+                static var beforeEncodeForTesting: (() -> Bool)?
+            #endif
 
             /// The read-back pixels as the screenshot the rect pass and encode take.
             static func screenshot(_ pixels: CGImage, of frame: PostHogGPUMirrorCapture.Frame) -> UIImage {
@@ -3026,7 +3532,11 @@
 
             /// The mask walk of a GPU capture, between `build` and `freeze`, without inline masking.
             func maskableRects(for frame: PostHogGPUMirrorCapture.Frame, in window: UIWindow) -> GPUMaskWalk {
-                guard let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources) else {
+                let regions = collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                   containsAppDefinedLayer: frame.containsAppDefinedLayer, layerCandidates: frame.layerCandidates,
+                                                   viewRecords: frame.viewRecords)
+                frame.releaseMaskWalkRecords()
+                guard let regions else {
                     return .skip
                 }
                 return leftOutCover(of: frame, in: window) ? .fallback : .rects(regions.map(\.rect))
@@ -3053,22 +3563,21 @@
                 let sessionId: String?
             }
 
-            /// Main thread, with the render slot still claimed by `captureMirrored`. Renders the frozen mirror, then
-            /// reads it back and uploads it off-main.
+            /// Main thread, with the render slot still claimed by `captureMirrored`. Hands the frozen mirror to the encode
+            /// queue, then uploads its pixels.
             private func encodeMirrored(_ capture: MirroredCapture, window: UIWindow?, postHog: PostHogSDK) {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 2")
+                defer { Self.signposter.endInterval("GPU capture turn 2", signpost) }
                 let frame = capture.frame
                 // The turn in between can stop replay, close the window or background the app (no GPU work allowed there).
-                guard let window, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground else {
+                guard window != nil, postHog.isSessionReplayActive(), !DI.main.appLifecyclePublisher.isInBackground else {
                     endGPUCapture(frame)
-                    return
-                }
-                guard frame.encode() else {
-                    endGPUCapture(frame, fallback: SettledCaptureRequest(layers: [window], screenName: capture.screenName, postHog: postHog))
                     return
                 }
 
                 let wireframe = capture.wireframe
-                frame.readback(on: Self.dispatchQueue) { [weak self, weak window] image in
+                Self.encodeAndReadBack(frame) { [weak self, weak window] readback in
+                    let image = readback?.image
                     if let self, let image, let window, let sessionId = capture.sessionId, postHog.isSessionReplayActive() {
                         self.renderAndEnqueueScreenshot(wireframe, window: window, windowSize: capture.windowSize, screenName: capture.screenName,
                                                         postHog: postHog, timestampDate: capture.timestampDate,
@@ -3079,7 +3588,9 @@
                             frame.release()
                             return
                         }
-                        if image == nil, let window, postHog.isSessionReplayActive() {
+                        if readback != nil, image == nil, let window, postHog.isSessionReplayActive(),
+                           !DI.main.appLifecyclePublisher.isInBackground
+                        {
                             self.endGPUCapture(frame, fallback: SettledCaptureRequest(layers: [window], screenName: capture.screenName, postHog: postHog))
                         } else {
                             self.endGPUCapture(frame)
@@ -3207,18 +3718,20 @@
             private func encodeLayer(_ index: Int, frame: PostHogGPUMirrorCapture.Frame, wireframe: RRScreenshotFrame, of capture: LayeredGPUCapture,
                                      mirror: PostHogGPUMirrorCapture)
             {
+                let signpost = Self.signposter.beginInterval("GPU capture turn 2")
+                defer { Self.signposter.endInterval("GPU capture turn 2", signpost) }
                 guard capture.windows != nil, capture.postHog.isRecordingReplay(in: capture.sessionId), !DI.main.appLifecyclePublisher.isInBackground else {
                     endGPUCapture(frame)
                     return
                 }
-                guard frame.encode() else {
-                    endGPUCapture(frame, fallback: capture.fallback)
-                    return
-                }
-                frame.readbackResult(on: Self.dispatchQueue) { [weak self] readback in
+                Self.encodeAndReadBack(frame) { [weak self] readback in
                     DispatchQueue.main.async {
                         guard let self else {
                             frame.release()
+                            return
+                        }
+                        guard let readback else {
+                            self.endGPUCapture(frame)
                             return
                         }
                         switch readback {
@@ -3270,7 +3783,7 @@
 
             func prewarmGPUCapture(_: PostHogSDK) {}
 
-            func observeMemoryWarnings(_: PostHogSDK) {}
+            func observeGPUCaptureLifecycle(_: PostHogSDK) {}
 
             func releaseGPUCapture() {}
         }
@@ -3288,6 +3801,9 @@
 
     #if TESTING
         extension PostHogReplayIntegration {
+            /// The view layers whose `findMaskableLayers` walk was answered from the mirror's recorded candidates rather than live.
+            static var recordedLayerWalksForTesting = Set<ObjectIdentifier>()
+
             /// drawHierarchy draws nothing without a window scene, so hostless tests route the default path's
             /// render through this renderer instead.
             static var screenshotRendererForTesting: PostHogScreenshotRenderer?
@@ -3356,14 +3872,9 @@
                 }
                 let inlineCount = mirror.inlineMask.lastInlineRegionCountForTesting
                 PostHogGPUMirrorCapture.onNextRunLoopTurn {
-                    guard frame.encode() else {
-                        frame.release()
-                        completion(nil)
-                        return
-                    }
-                    frame.readback(on: Self.dispatchQueue) { image in
+                    Self.encodeAndReadBack(frame) { readback in
                         var result: MaskCaptureForTesting?
-                        if let image {
+                        if let image = readback?.image {
                             wireframe.image = Self.screenshot(image, of: frame)
                             result = Self.result(encoding: wireframe, inlineRegionCount: inlineCount, deferredMeasurements: deferredMeasurements,
                                                  turn1Milliseconds: milliseconds)
@@ -3382,14 +3893,25 @@
                 let views: [AnyClass] = [UILabel.self, UITextField.self, UITextView.self, UIImageView.self, WKWebView.self, UISwitch.self,
                                          UIPickerView.self]
                     + [reactNativeTextView, reactNativeParagraphView, reactNativeImageView, reactNativeImageComponentView, reactNativeSvgView,
-                       systemSandboxedView].compactMap { $0 } + (swiftUITextBasedViewTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is UIView.Type }
-                let layers = (swiftUITextBasedViewTypes + swiftUIImageLayerTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is CALayer.Type }
+                       systemSandboxedView].compactMap { $0 } + (Self.swiftUITextBasedViewTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is UIView.Type }
+                let layers = (Self.swiftUITextBasedViewTypes + Self.swiftUIImageLayerTypes + Self.swiftUIFlattenedContentTypes).filter { $0 is CALayer.Type }
                 return views.map { (view: $0, layer: CALayer.self) } + layers.map { (view: nil, layer: $0) }
             }
         }
     #endif
 
     // MARK: - Explicitly masked touches
+
+    extension PostHogReplayIntegration {
+        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
+            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
+            if window.hasCameraForReplay() || window.hasUnreadablePresentationForReplay() {
+                return nil
+            }
+            let location = touch.location(in: window)
+            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
+        }
+    }
 
     private extension PostHogReplayIntegration {
         /// Nil for other phases and for touches in an explicit mask. A touch that began masked stays dropped
@@ -3415,15 +3937,6 @@
             default:
                 return nil
             }
-        }
-
-        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
-            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
-            if window.hasCameraForReplay() {
-                return nil
-            }
-            let location = touch.location(in: window)
-            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
         }
 
         /// Whether `point` lands on a `ph-no-capture` view or a `postHogMask()` region. Masking
@@ -3524,6 +4037,10 @@
         }
 
         private static func isOpaqueCover(_ window: UIWindow, over base: UIWindow) -> Bool {
+            // Failing closed: a window whose presentation can't be read hides what's under it, and its own capture is
+            // skipped. A camera window is never walked: copying its layers traps.
+            if !window.hasCameraForReplay(), window.hasUnreadablePresentationForReplay() { return true }
+            if base.layer.hasUnreadableOwnPresentation { return true }
             guard isUnclippedCover(window, over: base) else { return false }
             if PostHogPresentationCover.hasOpaqueBackground(window) { return true }
             if let root = window.rootViewController?.viewIfLoaded, root.window === window, !root.isHidden,
@@ -3671,6 +4188,11 @@
         }
     #endif
 
+    #if TESTING
+        extension PostHogReplayIntegration {
+            static var composeViewClassCountForTesting: Int { composeViewClasses.count }
+        }
+    #endif
 #elseif os(iOS)
     // SPM builds with the `SessionReplay` trait disabled don't compile the replay engine, libwebp or
     // the replay API. This type only namespaces the mask-region helpers in PostHogMaskSettleAnalysis.swift,

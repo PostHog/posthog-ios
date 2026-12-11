@@ -214,55 +214,16 @@
 
             if let allSurveys, !forceReload {
                 callback(allSurveys)
-            } else {
-                // first or force load
-                getRemoteConfig(remoteConfig, forceReload: forceReload) { [weak self] config in
-                    self?.getFeatureFlags(remoteConfig, forceReload: forceReload) { [weak self] _ in
+            } else if forceReload {
+                remoteConfig.reloadRemoteConfig { [weak self] config in
+                    remoteConfig.reloadFeatureFlags { [weak self] _ in
                         self?.decodeAndSetSurveys(remoteConfig: config, callback: callback)
                     }
                 }
-            }
-        }
-
-        private func getRemoteConfig(
-            _ remoteConfig: PostHogRemoteConfig,
-            forceReload: Bool = false,
-            callback: (([String: Any]?) -> Void)? = nil
-        ) {
-            getCachedOrReload(
-                getCached: remoteConfig.getRemoteConfig,
-                reload: { remoteConfig.reloadRemoteConfig(callback: $0) },
-                forceReload: forceReload,
-                callback: callback
-            )
-        }
-
-        private func getFeatureFlags(
-            _ remoteConfig: PostHogRemoteConfig,
-            forceReload: Bool = false,
-            callback: (([String: Any]?) -> Void)? = nil
-        ) {
-            getCachedOrReload(
-                getCached: remoteConfig.getFeatureFlags,
-                reload: { callback in
-                    remoteConfig.reloadFeatureFlags(callback: callback.map { callback in { callback($0.featureFlags) } })
-                },
-                forceReload: forceReload,
-                callback: callback
-            )
-        }
-
-        private func getCachedOrReload(
-            getCached: () -> [String: Any]?,
-            reload: ((([String: Any]?) -> Void)?) -> Void,
-            forceReload: Bool,
-            callback: (([String: Any]?) -> Void)?
-        ) {
-            let cached = getCached()
-            if cached == nil || forceReload {
-                reload(callback)
             } else {
-                callback?(cached)
+                // Read only the cache: with no network, a request from here would repeat on every trigger. The SDK
+                // loads /config (retrying after a failed first load) and flags, and the subscribers here refresh.
+                decodeAndSetSurveys(remoteConfig: remoteConfig.getRemoteConfig(), callback: callback)
             }
         }
 
@@ -637,10 +598,10 @@
                 )
 
                 let stored = setActiveSurveyResponseLocked(id: questionId, index: index, response: response, nextQuestion: nextSurveyQuestion)
+                let shouldSendEvent = isCompleted || (activeSurvey.enablePartialResponses == true && surveyHasResponses(stored.responses))
 
                 return (nextSurveyQuestion, { [weak self] in
-                    // send event if needed
-                    if activeSurvey.enablePartialResponses == true || isCompleted {
+                    if shouldSendEvent {
                         self?.sendSurveySentEvent(
                             survey: activeSurvey, responses: stored.responses, submissionId: submissionId,
                             isCompleted: isCompleted, language: shownLanguage,
@@ -821,9 +782,9 @@
         private func getSurveyResponseValue(for response: PostHogSurveyResponse) -> Any? {
             switch response.type {
             case .link: response.linkClicked == true ? "link clicked" : nil
-            case .multipleChoice: response.selectedOptions
-            case .singleChoice: response.selectedOptions?.first
-            case .openEnded: response.textValue
+            case .multipleChoice: response.selectedOptions.flatMap { $0.isEmpty ? nil : $0 }
+            case .singleChoice: response.selectedOptions?.first.nilIfBlank
+            case .openEnded: response.textValue.nilIfBlank
             case .rating: response.ratingValue.map { "\($0)" }
             }
         }

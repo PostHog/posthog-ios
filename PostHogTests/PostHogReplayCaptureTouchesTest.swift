@@ -44,6 +44,20 @@
             }
         }
 
+        /// Sends the buffered touch batch now and waits until it is captured.
+        private func drainTouches(_ integration: PostHogReplayIntegration) async {
+            integration.sendPendingEvents()
+            await drainReplayQueue()
+        }
+
+        /// Runs `body` with the given touch batch delays, restoring the defaults after.
+        private func withTouchBatchDelays(idle: TimeInterval, max: TimeInterval, _ body: () async throws -> Void) async rethrows {
+            let defaults = PostHogReplayIntegration.batchDelays
+            PostHogReplayIntegration.batchDelays = (idle: idle, max: max)
+            defer { PostHogReplayIntegration.batchDelays = defaults }
+            try await body()
+        }
+
         private func makeSut(captureTouches: Bool? = nil, maskAllTextInputs: Bool = true) throws
             -> (PostHogSDK, PostHogReplayIntegration, ReplaySnapshots)
         {
@@ -87,7 +101,7 @@
             #expect(sut.config.sessionReplayConfig.captureTouches)
             let event = TouchEvent()
             integration.handleApplicationEvent(event: event, date: Date(), window: UIWindow())
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(event.touchesRead)
             #expect(snapshots.touches.count == 2)
             #expect(Set(snapshots.touches.compactMap { $0["type"] as? Int }) == [7, 9])
@@ -110,7 +124,7 @@
             defer { PostHogReplayIntegration.windowLayerCandidatesForTesting = nil }
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 10, y: 10)), date: Date(), window: alert)
-            await drainReplayQueue()
+            await drainTouches(integration)
 
             #expect(snapshots.touches.count == 2)
             #expect(snapshots.touches.allSatisfy { [$0["x"], $0["y"]] as? [Int] == [30, 50] })
@@ -133,7 +147,7 @@
             window.rootViewController?.view.addSubview(container)
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 120, y: 170)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.isEmpty)
         }
 
@@ -165,7 +179,7 @@
                 masked.isHidden = true
             }
             send(touch, phase: .ended, to: integration, in: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.isEmpty)
         }
 
@@ -183,7 +197,7 @@
             touch.recordedLocation = CGPoint(x: 150, y: 600)
             send(touch, phase: .began, to: integration, in: window)
             send(touch, phase: .ended, to: integration, in: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.compactMap { $0["type"] as? Int } == [7, 9])
             #expect(snapshots.touches.allSatisfy { $0["x"] as? Int == 150 && $0["y"] as? Int == 600 })
         }
@@ -200,7 +214,7 @@
             send(touch, phase: .began, to: integration, in: window)
             touch.recordedLocation = CGPoint(x: 120, y: 170)
             send(touch, phase: .ended, to: integration, in: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.compactMap { $0["type"] as? Int } == [7])
             #expect(snapshots.touches.first?["x"] as? Int == 150)
         }
@@ -217,7 +231,7 @@
             window.layoutIfNeeded()
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 100, y: 150)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.isEmpty)
         }
 
@@ -236,7 +250,7 @@
             window.layoutIfNeeded()
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 150, y: 500)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.count == 2)
             #expect(snapshots.touches.allSatisfy { $0["x"] as? Int == 150 && $0["y"] as? Int == 500 })
         }
@@ -251,7 +265,7 @@
             #expect(window.hasCameraForReplay())
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 100, y: 150)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.isEmpty)
         }
 
@@ -275,7 +289,7 @@
             #expect(PostHogPresentationCover.frontmostFullWindowCover(in: window) === cover.view)
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 100, y: 150)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.count == 2)
         }
 
@@ -301,7 +315,7 @@
             #expect(!masked.frame.contains(drawnCenter))
 
             integration.handleApplicationEvent(event: TouchEvent(location: drawnCenter), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.isEmpty)
         }
 
@@ -317,7 +331,7 @@
             #expect(integration.collectMaskableRects(in: window)?.isEmpty == false)
 
             integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 100, y: 120)), date: Date(), window: window)
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(snapshots.touches.count == 2)
         }
 
@@ -331,6 +345,8 @@
                 integration.handleApplicationEvent(event: TouchEvent(), date: date, window: UIWindow())
                 change()
             }
+            integration.sendPendingEvents()
+            PostHogReplayIntegration.dispatchQueue.sync {}
         }
 
         /// The session of each event that carries a touch.
@@ -403,13 +419,445 @@
             #expect(touchSessions(in: snapshots).isEmpty)
         }
 
+        @Test("Touches from several events are sent as one $snapshot stamped with the first touch")
+        func touchesAreBatched() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                let first = Date()
+                integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 1, y: 1)), date: first, window: UIWindow())
+                integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 2, y: 2)),
+                                                   date: first.addingTimeInterval(0.1), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                await drainTouches(integration)
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.touches.count == 4)
+                #expect(snapshots.timestamps.first?.toMillis() == first.toMillis())
+            }
+        }
+
+        @Test("A batch is sent once touching pauses")
+        func batchSentWhenIdle() async throws {
+            try await withTouchBatchDelays(idle: 0.05, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+
+                await waitUntil(timeout: 5) { !snapshots.posts.isEmpty }
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("A batch is sent at the latest delay even while touches keep coming")
+        func batchSentAtMaxDelay() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 0.05) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+
+                await waitUntil(timeout: 5) { !snapshots.posts.isEmpty }
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.touches.count == 4)
+            }
+        }
+
+        @Test("Touches still pending when the session changes are dropped, and the new session's are kept")
+        func sessionChangeDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.startSession()
+                let current = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainTouches(integration)
+                #expect(touchSessions(in: snapshots) == [current])
+            }
+        }
+
+        @Test("Stopping replay sends the touches recorded before the stop")
+        func stopSendsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.stopSessionRecording()
+                await drainReplayQueue()
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("Stopping replay after the first remote config turned it off does not send the pending touches")
+        func stopAfterFirstConfigDisablesReplayDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                sut.stopSessionRecording()
+                await drainReplayQueue()
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("A batch timer that runs before the stop's final send still sends the touches")
+        func batchTimerBeforeStopSendStillSends() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                withReplayQueueHeld {
+                    integration.sendPendingEvents()
+                    sut.stopSessionRecording()
+                }
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("Touches pending when the replay buffer is discarded are dropped")
+        func bufferDiscardDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.replayQueue?.clearBuffer()
+                integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 1, y: 1)), date: Date(), window: UIWindow())
+                await drainTouches(integration)
+                #expect(snapshots.touches.count == 2)
+                #expect(snapshots.touches.allSatisfy { $0["x"] as? Int == 1 })
+            }
+        }
+
+        /// Every value the replay hands to the crash report, `nil` for a clear.
+        private final class CrashTouches {
+            private let lock = NSLock()
+            private var recorded: [[String: Any]?] = []
+            var values: [[String: Any]?] {
+                lock.withLock { recorded }
+            }
+
+            func record(_ value: [String: Any]?) {
+                lock.withLock { recorded.append(value) }
+            }
+        }
+
+        @Test("Pending touches are kept in the crash report until their batch is sent")
+        func pendingTouchesMirroredUntilSent() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                #expect(!integration.isBuffering)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                let first = Date()
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: first, window: UIWindow())
+                integration.handleApplicationEvent(event: TouchEvent(), date: first.addingTimeInterval(0.1), window: UIWindow())
+                await drainReplayQueue()
+
+                let mirrored = try #require(crashTouches.values.last ?? nil)
+                #expect(mirrored["$session_id"] as? String == session)
+                #expect(mirrored["distinct_id"] as? String == sut.getDistinctId())
+                #expect(mirrored["timestamp"] as? Int64 == first.toMillis())
+                #expect((mirrored["records"] as? [Any])?.count == 4)
+
+                await drainTouches(integration)
+                #expect(snapshots.touches.count == 4)
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+            }
+        }
+
+        @Test("Touches held back for the minimum duration are not put in the crash report")
+        func heldTouchesNotMirrored() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, _) = try makeSut()
+                defer { sut.close() }
+                sut.setSessionReplayMinimumDuration(600_000)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                #expect(integration.isBuffering)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                #expect(crashTouches.values.allSatisfy { $0 == nil })
+            }
+        }
+
+        @Test("Touches held back for the minimum duration are put in the crash report once the hold is released")
+        func heldTouchesMirroredWhenHoldReleased() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, _) = try makeSut()
+                defer { sut.close() }
+                sut.setSessionReplayMinimumDuration(600_000)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(crashTouches.values.isEmpty)
+
+                sut.setSessionReplayMinimumDuration(0)
+                await drainReplayQueue()
+
+                #expect(!integration.isBuffering)
+                let mirrored = try #require(crashTouches.values.last ?? nil)
+                #expect((mirrored["records"] as? [Any])?.count == 2)
+            }
+        }
+
+        @Test("Remote config turning replay off drops the pending touches and removes them from the crash report")
+        func remoteDisableClearsMirroredTouches() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("Resetting the user or ending the session drops the pending touches and removes them from the crash report",
+              arguments: [true, false])
+        func resetClearsMirroredTouches(reset: Bool) async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                let crashTouches = CrashTouches()
+                let token = sut.onPendingReplayTouchesChanged.subscribe { crashTouches.record($0) }
+                defer { _ = token }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect((crashTouches.values.last ?? nil) != nil)
+
+                if reset {
+                    sut.reset()
+                } else {
+                    sut.endSession()
+                }
+                await drainReplayQueue()
+
+                let last = try #require(crashTouches.values.last)
+                #expect(last == nil)
+                await drainTouches(integration)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("A replay queue from a later setup never shares an earlier queue's epoch")
+        func replayQueueEpochsAreUniqueAcrossSetups() throws {
+            let (first, _, _) = try makeSut()
+            let firstEpoch = first.replayQueue?.bufferEpoch
+            first.close()
+            let (second, _, _) = try makeSut()
+            defer { second.close() }
+            #expect(firstEpoch != nil)
+            #expect(second.replayQueue?.bufferEpoch != firstEpoch)
+        }
+
+        /// The rrweb plugin of each record in the first `$snapshot`, `nil` for touches.
+        private func firstPostPlugins(_ snapshots: ReplaySnapshots) -> [String?]? {
+            snapshots.posts.first?.data.map { ($0["data"] as? [String: Any])?["plugin"] as? String }
+        }
+
+        @Test("A console log is sent without the batch delay, with the touches already waiting")
+        func consoleRecordSendsBatchNow() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                let session = try #require(sut.sessionManager.getSessionId(readOnly: true))
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                let log: [String: Any] = ["type": 6, "data": ["plugin": "rrweb/console@1"], "timestamp": 1]
+                sut.captureReplayEvents([log], sessionId: session, date: Date())
+                await drainReplayQueue()
+                #expect(snapshots.posts.count == 1)
+                #expect(firstPostPlugins(snapshots) == [nil, nil, "rrweb/console@1"])
+            }
+        }
+
+        @Test("A network request is sent without the batch delay, with the touches already waiting")
+        func networkRecordSendsBatchNow() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                let url = try #require(URL(string: "data:,ok"))
+                _ = try await URLSession.shared.postHogData(from: url, postHog: sut)
+
+                await waitUntil(timeout: 5) { !snapshots.posts.isEmpty }
+                #expect(snapshots.posts.count == 1)
+                #expect(firstPostPlugins(snapshots) == [nil, nil, "rrweb/network@1"])
+            }
+        }
+
+        @Test("A touch batch is sent as soon as it reaches the record limit")
+        func batchSentAtRecordLimit() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                // Each event records a began and an ended touch.
+                let events = PostHogReplayIntegration.maxBatchRecords / 2
+                for _ in 0 ..< events - 1 {
+                    integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                }
+                await drainReplayQueue()
+                #expect(snapshots.posts.isEmpty)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.posts.count == 1)
+                #expect(snapshots.posts.first?.data.count == PostHogReplayIntegration.maxBatchRecords)
+            }
+        }
+
+        @Test("Touches pending at a stop are dropped if the session changes before they are sent")
+        func stopThenSessionChangeDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.applyRemoteConfig(remoteConfig: nil)
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                withReplayQueueHeld {
+                    sut.stopSessionRecording()
+                    sut.startSession()
+                }
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("Touches still pending when the first remote config turns replay off are dropped")
+        func firstConfigDisablingReplayDropsPendingBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                sut.remoteConfig?.setSessionReplayFlagActiveForTesting(false)
+                integration.applyRemoteConfig(remoteConfig: nil)
+                await drainTouches(integration)
+                #expect(snapshots.touches.isEmpty)
+            }
+        }
+
+        @Test("Going to the background sends the buffered touches")
+        func backgroundSendsBatch() async throws {
+            let lifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = lifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+
+                lifecycle.simulateAppDidEnterBackground()
+                await drainReplayQueue()
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("A memory warning sends the buffered touches without waiting for the batch delay")
+        func memoryWarningSendsBatch() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let (sut, integration, snapshots) = try makeSut()
+                defer { sut.close() }
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(snapshots.touches.isEmpty)
+
+                NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+                await drainReplayQueue()
+                #expect(snapshots.touches.count == 2)
+            }
+        }
+
+        @Test("A memory warning while the recording is held puts the touches in the hold buffer, not the upload queue")
+        func memoryWarningWhileHeldKeepsBatchBuffered() async throws {
+            try await withTouchBatchDelays(idle: 60, max: 60) {
+                let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
+                config.sessionReplay = true
+                config.sessionReplayConfig.captureNetworkTelemetry = false
+                config.disableReachabilityForTesting = true
+                config.disableQueueTimerForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                // The first remote config never arrives, so the recording stays held.
+                config.disableRemoteConfigForTesting = true
+                config.preloadFeatureFlags = false
+                config.captureApplicationLifecycleEvents = false
+                config.captureScreenViews = false
+                PostHogStorage(config).setDictionary(forKey: .remoteConfig, contents: ["sessionRecording": ["endpoint": "/s/"]])
+                PostHogReplayIntegration.clearInstalls()
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+                let integration = try #require(sut.getReplayIntegration())
+                let replayQueue = try #require(sut.replayQueue)
+                #expect(integration.isBuffering)
+
+                integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
+                await drainReplayQueue()
+                #expect(replayQueue.bufferDepth == 0)
+
+                NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+                await drainReplayQueue()
+                #expect(replayQueue.bufferDepth == 1)
+                #expect(replayQueue.depth == 0)
+            }
+        }
+
         @Test("Initially disabled touch capture does not even read coordinates")
         func initiallyDisabled() async throws {
             let (sut, integration, snapshots) = try makeSut(captureTouches: false)
             defer { sut.close() }
             let event = TouchEvent()
             integration.handleApplicationEvent(event: event, date: Date(), window: UIWindow())
-            await drainReplayQueue()
+            await drainTouches(integration)
             #expect(!event.touchesRead)
             #expect(snapshots.touches.isEmpty)
         }
@@ -436,7 +884,7 @@
                 postHog: sut,
                 timestampDate: Date()
             )
-            await drainReplayQueue()
+            await drainTouches(integration)
             let screenshot = try #require(snapshots.screenshots.first)
             #expect(!(screenshot["base64"] as? String ?? "").isEmpty)
             #expect(snapshots.touches.isEmpty)
@@ -469,7 +917,7 @@
             for _ in 0 ..< 20 {
                 date = date.addingTimeInterval(60 * 60)
                 integration.handleApplicationEvent(event: TouchEvent(), date: date, window: UIWindow())
-                await drainReplayQueue()
+                await drainTouches(integration)
                 #expect(replayQueue.bufferDepth == 1)
             }
         }

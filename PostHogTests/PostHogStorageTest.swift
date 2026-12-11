@@ -220,6 +220,24 @@ class PostHogStorageTest {
 
 @Suite("PostHogStorage backup exclusion", .serialized)
 struct PostHogStorageBackupTest {
+    @Test("storage writes rely on the project folder exclusion instead of excluding each file")
+    func storageWritesDoNotExcludeEachFile() throws {
+        let config = PostHogConfig(projectToken: "backup-write-test-\(UUID().uuidString)")
+        let storage = PostHogStorage(config)
+        defer { deleteSafely(storage.appFolderUrl) }
+
+        storage.setDictionary(forKey: .registerProperties, contents: ["key": "value"])
+        storage.setString(forKey: .distinctId, contents: "distinct-id")
+
+        for key in [PostHogStorage.StorageKey.registerProperties, .distinctId] {
+            let fileURL = storage.url(forKey: key)
+            #expect(FileManager.default.fileExists(atPath: fileURL.path))
+            // Children may report the folder's exclusion, so check the file's own attribute.
+            #expect(getxattr(fileURL.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0) == -1)
+        }
+        #expect(try storage.appFolderUrl.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
     // The app group cases need a container this process may create (see appGroupContainerAvailable).
     @Test(
         "excludes new and existing project folders from backup",

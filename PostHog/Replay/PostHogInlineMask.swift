@@ -103,55 +103,73 @@
             }
         }
 
-        /// Every copy a mirror made, with its source, in build order. One source can have several copies: where it
-        /// sits and under each portal that shows it.
+        /// Every copy a mirror made, in build order, and by source. One source can have several copies: where it sits
+        /// and under each portal that shows it. Each copy carries its source and placement.
         struct CopyMap {
-            private var pairs: [CopyMapEntry] = []
+            private var copies: [MirrorNode] = []
+            /// Each source's first copy; `laterCopies` holds the rest, so most sources need no array.
+            private var bySource: [ObjectIdentifier: MirrorNode] = [:]
+            private var laterCopies: [ObjectIdentifier: [MirrorNode]] = [:]
             /// In-place copies hidden because a portal that hides its source draws the source instead.
             private var hiddenByPortal: Set<ObjectIdentifier> = []
 
-            var count: Int { pairs.count }
+            var count: Int { copies.count }
 
             mutating func reserve(_ capacity: Int) {
-                pairs.reserveCapacity(capacity)
+                copies.reserveCapacity(capacity)
+                bySource.reserveCapacity(capacity)
             }
 
-            mutating func record(_ copy: CALayer, of source: CALayer, placement: Placement?) {
-                pairs.append(CopyMapEntry(source: source, copy: copy, placement: placement))
+            /// `copy` must have a source.
+            mutating func record(_ copy: MirrorNode) {
+                guard let source = copy.source else { return }
+                copies.append(copy)
+                let id = ObjectIdentifier(source)
+                if let first = bySource.updateValue(copy, forKey: id) {
+                    bySource[id] = first
+                    laterCopies[id, default: []].append(copy)
+                }
             }
 
-            mutating func recordHiddenByPortal(_ copy: CALayer) {
+            /// The last copy of `source` made outside any portal.
+            func inPlaceCopy(of source: CALayer) -> MirrorNode? {
+                Self.copies(of: ObjectIdentifier(source), bySource: bySource, laterCopies: laterCopies).last { $0.isInPlaceCopy }
+            }
+
+            func hasInPlaceCopy(of source: CALayer) -> Bool {
+                inPlaceCopy(of: source) != nil
+            }
+
+            fileprivate static func copies(of id: ObjectIdentifier, bySource: [ObjectIdentifier: MirrorNode],
+                                           laterCopies: [ObjectIdentifier: [MirrorNode]]) -> [MirrorNode]
+            {
+                guard let first = bySource[id] else { return [] }
+                return [first] + (laterCopies[id] ?? [])
+            }
+
+            /// Main thread. Only copies have a source, and every copy is recorded here.
+            func dropSources() {
+                copies.forEach { $0.dropSource() }
+            }
+
+            mutating func recordHiddenByPortal(_ copy: MirrorNode) {
                 hiddenByPortal.insert(ObjectIdentifier(copy))
             }
 
             func sources(in range: Range<Int>) -> [CALayer] {
-                pairs[range].map(\.source)
+                copies[range].compactMap(\.source)
             }
 
             /// Drops the placement of every copy recorded from `index` on.
-            mutating func forgetPlacements(from index: Int) {
-                for position in index ..< pairs.count {
-                    pairs[position].placement = nil
+            func forgetPlacements(from index: Int) {
+                for position in index ..< copies.count {
+                    copies[position].placement = nil
                 }
             }
 
             func index() -> CopyIndex {
-                var index = CopyIndex()
-                index.hiddenByPortal = hiddenByPortal
-                index.bySource.reserveCapacity(pairs.count)
-                index.byCopy.reserveCapacity(pairs.count)
-                for entry in pairs {
-                    index.bySource[ObjectIdentifier(entry.source), default: []].append(entry.copy)
-                    index.byCopy[ObjectIdentifier(entry.copy)] = (entry.source, entry.placement)
-                }
-                return index
+                CopyIndex(bySource: bySource, laterCopies: laterCopies, hiddenByPortal: hiddenByPortal, count: copies.count)
             }
-        }
-
-        fileprivate struct CopyMapEntry {
-            let source: CALayer
-            let copy: CALayer
-            var placement: Placement?
         }
 
         /// Where the mirror placed a copy, as it culled: from its bounds to the window (the root copy's bounds).
@@ -162,17 +180,16 @@
         }
 
         struct CopyIndex {
-            fileprivate var bySource: [ObjectIdentifier: [CALayer]] = [:]
-            fileprivate var byCopy: [ObjectIdentifier: (source: CALayer, placement: Placement?)] = [:]
-            fileprivate var hiddenByPortal: Set<ObjectIdentifier> = []
-
-            var count: Int { byCopy.count }
+            fileprivate let bySource: [ObjectIdentifier: MirrorNode]
+            fileprivate let laterCopies: [ObjectIdentifier: [MirrorNode]]
+            fileprivate let hiddenByPortal: Set<ObjectIdentifier>
+            let count: Int
 
             /// Whether `copy`, or a layer above it up to `root`, is hidden because a portal draws its source instead.
             /// Checked by identity: the mask pass hides layers of its own in blocked copies.
-            func isHiddenByPortal(_ copy: CALayer, root: CALayer) -> Bool {
+            func isHiddenByPortal(_ copy: MirrorNode, root: MirrorNode) -> Bool {
                 guard !hiddenByPortal.isEmpty else { return false }
-                var current: CALayer? = copy
+                var current: MirrorNode? = copy
                 while let layer = current, layer !== root {
                     if hiddenByPortal.contains(ObjectIdentifier(layer)) { return true }
                     current = layer.superlayer
@@ -180,23 +197,23 @@
                 return false
             }
 
-            func copies(of source: CALayer) -> [CALayer] {
-                bySource[ObjectIdentifier(source)] ?? []
+            func copies(of source: CALayer) -> [MirrorNode] {
+                CopyMap.copies(of: ObjectIdentifier(source), bySource: bySource, laterCopies: laterCopies)
             }
 
-            func source(of copy: CALayer) -> CALayer? {
-                byCopy[ObjectIdentifier(copy)]?.source
+            func source(of copy: MirrorNode) -> CALayer? {
+                copy.source
             }
 
             /// nil for a copy the mirror couldn't place (3D or flipped geometry above it, or through a portal), and for
             /// layers it added that aren't copies.
-            func placement(of copy: CALayer) -> Placement? {
-                byCopy[ObjectIdentifier(copy)]?.placement ?? nil
+            func placement(of copy: MirrorNode) -> Placement? {
+                copy.placement
             }
 
             /// `local`, a rect in the copy's bounds coordinates, in the window: from its placement, else Core Animation's
             /// conversion to `root`.
-            func windowFrame(of copy: CALayer, root: CALayer, local: CGRect) -> CGRect {
+            func windowFrame(of copy: MirrorNode, root: MirrorNode, local: CGRect) -> CGRect {
                 placement(of: copy).map { local.applying($0.toWindow) } ?? copy.convert(local, to: root)
             }
         }
@@ -332,7 +349,7 @@
         /// `usesPresentedBudget` (a window layer under the key window) text takes the `textBudget` path and the
         /// `presentedTextBudget` window is left as it is.
         func mask(_ regions: [PostHogReplayIntegration.MaskedRegion], in frame: PostHogGPUMirrorCapture.Frame, usesPresentedBudget: Bool = true,
-                  tag: (_ viewClass: AnyClass?, _ layerClass: AnyClass) -> Tag, isBackdrop: (CALayer) -> Bool) -> [PostHogReplayIntegration.MaskedRegion]
+                  tag: (_ viewClass: AnyClass?, _ layerClass: AnyClass) -> Tag) -> [PostHogReplayIntegration.MaskedRegion]
         {
             #if TESTING
                 lastInlineRegionCountForTesting = 0
@@ -346,60 +363,55 @@
                 }
                 return regions
             }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            defer { CATransaction.commit() }
             return withoutActuallyEscaping(tag) { tag in
-                withoutActuallyEscaping(isBackdrop) { isBackdrop in
-                    var pass = Pass(mask: self, index: frame.copies.index(), portals: PortalIndex(frame.portalSources), scale: frame.scale,
-                                    root: frame.rootCopy, tag: tag, isBackdrop: isBackdrop,
-                                    presentedBudget: usesPresentedBudget && presentedCapturesLeft > 0 ? presentedTextBudget : 0)
-                    defer {
-                        if usesPresentedBudget, presentedCapturesLeft > 0 {
-                            presentedCapturesLeft = pass.textPending ? presentedCapturesLeft - 1 : 0
-                        }
+                var pass = Pass(mask: self, index: frame.copies.index(), portals: PortalIndex(frame.portalSources), scale: frame.scale,
+                                root: frame.rootCopy, tag: tag,
+                                presentedBudget: usesPresentedBudget && presentedCapturesLeft > 0 ? presentedTextBudget : 0)
+                defer {
+                    if usesPresentedBudget, presentedCapturesLeft > 0 {
+                        presentedCapturesLeft = pass.textPending ? presentedCapturesLeft - 1 : 0
                     }
-                    var handled: [ObjectIdentifier: Bool] = [:]
-                    var inline = Set(regions.indices.filter { index in
-                        let region = regions[index]
-                        guard region.inline == .owned else { return false }
-                        let owns = handled[region.owner] ?? pass.redact(region.object)
-                        handled[region.owner] = owns
-                        return owns
-                    })
-                    #if TESTING
-                        let extentStart = CACurrentMediaTime()
-                        defer { extentStatsForTesting.milliseconds = (CACurrentMediaTime() - extentStart) * 1000 }
-                    #endif
-                    // After the owned regions, so what they masked is left as it is.
-                    let extents = pass.redactExtents(regions)
-                    inline.formUnion(extents.masked)
-                    // A whole-portal region is dropped once everything it depends on was masked inline, the portal's
-                    // copy included.
-                    let inlineOwners = Set(inline.map { regions[$0].owner })
-                    inline.formUnion(regions.indices.filter { index in
-                        guard case let .portal(coveredBy) = regions[index].inline else { return false }
-                        return !coveredBy.isEmpty && coveredBy.isSubset(of: inlineOwners)
-                    })
-                    #if TESTING
-                        lastInlineRegionCountForTesting = inline.count
-                    #endif
-                    // A `ph-no-capture` region keeps a rect too, once, as the default path masks it: what's painted over the
-                    // view isn't in its copy's subtree (React Native mounts a plain styled `View`'s children as its siblings).
-                    // The rect is where the mirror draws each copy, so the view isn't measured.
-                    // An owner that already keeps a rect-only region doesn't need its inline one too.
-                    var blockedWithoutRect = pass.blocked.subtracting(regions.indices.filter { !inline.contains($0) }.map { regions[$0].owner })
-                    var remaining: [PostHogReplayIntegration.MaskedRegion] = []
-                    for (regionIndex, region) in regions.enumerated() {
-                        guard !inline.contains(regionIndex) || blockedWithoutRect.remove(region.owner) != nil else { continue }
-                        // A rect-only or portal region drawn in the mirror is masked where its copies are drawn.
-                        let rects = extents.drawnRects[regionIndex] ?? (pass.blocked.contains(region.owner) ? pass.copyRects(of: region.object) : nil)
-                        remaining += rects.map { rects in
-                            rects.map { PostHogReplayIntegration.MaskedRegion(region.object, rect: $0, inline: region.inline) }
-                        } ?? [region]
-                    }
-                    return remaining
                 }
+                var handled: [ObjectIdentifier: Bool] = [:]
+                var inline = Set(regions.indices.filter { index in
+                    let region = regions[index]
+                    guard region.inline == .owned else { return false }
+                    let owns = handled[region.owner] ?? pass.redact(region.object)
+                    handled[region.owner] = owns
+                    return owns
+                })
+                #if TESTING
+                    let extentStart = CACurrentMediaTime()
+                    defer { extentStatsForTesting.milliseconds = (CACurrentMediaTime() - extentStart) * 1000 }
+                #endif
+                // After the owned regions, so what they masked is left as it is.
+                let extents = pass.redactExtents(regions)
+                inline.formUnion(extents.masked)
+                // A whole-portal region is dropped once everything it depends on was masked inline, the portal's
+                // copy included.
+                let inlineOwners = Set(inline.map { regions[$0].owner })
+                inline.formUnion(regions.indices.filter { index in
+                    guard case let .portal(coveredBy) = regions[index].inline else { return false }
+                    return !coveredBy.isEmpty && coveredBy.isSubset(of: inlineOwners)
+                })
+                #if TESTING
+                    lastInlineRegionCountForTesting = inline.count
+                #endif
+                // A `ph-no-capture` region keeps a rect too, once, as the default path masks it: what's painted over the
+                // view isn't in its copy's subtree (React Native mounts a plain styled `View`'s children as its siblings).
+                // The rect is where the mirror draws each copy, so the view isn't measured.
+                // An owner that already keeps a rect-only region doesn't need its inline one too.
+                var blockedWithoutRect = pass.blocked.subtracting(regions.indices.filter { !inline.contains($0) }.map { regions[$0].owner })
+                var remaining: [PostHogReplayIntegration.MaskedRegion] = []
+                for (regionIndex, region) in regions.enumerated() {
+                    guard !inline.contains(regionIndex) || blockedWithoutRect.remove(region.owner) != nil else { continue }
+                    // A rect-only or portal region drawn in the mirror is masked where its copies are drawn.
+                    let rects = extents.drawnRects[regionIndex] ?? (pass.blocked.contains(region.owner) ? pass.copyRects(of: region.object) : nil)
+                    remaining += rects.map { rects in
+                        rects.map { PostHogReplayIntegration.MaskedRegion(region.object, rect: $0, inline: region.inline) }
+                    } ?? [region]
+                }
+                return remaining
             }
         }
 
@@ -443,9 +455,8 @@
             let index: CopyIndex
             fileprivate let portals: PortalIndex
             let scale: CGFloat
-            let root: CALayer?
+            let root: MirrorNode?
             let tag: (AnyClass?, AnyClass) -> Tag
-            let isBackdrop: (CALayer) -> Bool
             let presentedBudget: CFTimeInterval
             var visited: Set<ObjectIdentifier> = []
             fileprivate var signatures: [ObjectIdentifier: TextSignature?] = [:]
@@ -504,7 +515,7 @@
 
             /// The copy's bounds in the window, intersected with every clipping copy above it. Empty, not null, when
             /// clipped away entirely, so a hidden copy isn't mistaken for one that lands nowhere.
-            private func visibleFrame(of copy: CALayer, root: CALayer) -> CGRect {
+            private func visibleFrame(of copy: MirrorNode, root: MirrorNode) -> CGRect {
                 var frame = index.windowFrame(of: copy, root: root, local: copy.bounds)
                 var ancestor = copy.superlayer
                 while let clipper = ancestor, clipper !== root, !frame.isNull {
@@ -527,7 +538,7 @@
                 return tagged
             }
 
-            private mutating func redactTree(_ copy: CALayer, source: CALayer?, kind known: Kind?) {
+            private mutating func redactTree(_ copy: MirrorNode, source: CALayer?, kind known: Kind?) {
                 guard !visited.contains(ObjectIdentifier(copy)) else { return }
                 guard !redactOwnContent(copy, source: source, as: known ?? kind(of: copy, source: source)) else { return }
                 for sublayer in copy.sublayers ?? [] {
@@ -536,12 +547,12 @@
             }
 
             /// How a copy is redacted: text layers, whose strings aren't read, are `*` rows; anything else by its source.
-            func kind(of copy: CALayer, source: CALayer?) -> Kind {
+            func kind(of copy: MirrorNode, source: CALayer?) -> Kind {
                 // A `ph-no-capture` view nested in a masked view is still one black block, as on the default path.
                 if let source, let view = source.delegate as? UIView, view.layer === source, view.isNoCapture() {
                     return .blocked
                 }
-                if copy is CATextLayer {
+                if copy.kind == .text {
                     return .unreadableText(source.flatMap(PostHogGlassStandIn.nearestView)?.traitCollection ?? UITraitCollection.current)
                 }
                 return source.map { mask.kind(of: $0, tag: tag) } ?? .container
@@ -549,7 +560,7 @@
 
             /// Redacts one copy's own content as `kind`, or fills it black when `replacingWhole`, and marks it done.
             /// Whether its sublayers were hidden, as kinds that replace their subtree do.
-            mutating func redactOwnContent(_ copy: CALayer, source: CALayer?, as kind: Kind, replacingWhole: Bool = false) -> Bool {
+            mutating func redactOwnContent(_ copy: MirrorNode, source: CALayer?, as kind: Kind, replacingWhole: Bool = false) -> Bool {
                 visited.insert(ObjectIdentifier(copy))
                 var descendantsDrew = false
                 if case .unreadableText = kind {
@@ -570,18 +581,17 @@
 
             /// Whether a visible view's layer below the copy, at any depth, draws the content `stripContent` removes.
             /// Layers that aren't a view's own, such as a Fabric view's border bitmap, are chrome, not text.
-            private func subviewsDrawContent(_ copy: CALayer) -> Bool {
+            private func subviewsDrawContent(_ copy: MirrorNode) -> Bool {
                 (copy.sublayers ?? []).contains { sublayer in
                     guard !sublayer.isHidden, let source = index.source(of: sublayer),
                           (source.delegate as? UIView)?.layer === source else { return false }
-                    return sublayer.contents != nil || (sublayer as? CAShapeLayer)?.path != nil
-                        || (sublayer as? CATextLayer)?.string != nil || subviewsDrawContent(sublayer)
+                    return sublayer.contents != nil || sublayer.path != nil || sublayer.string != nil || subviewsDrawContent(sublayer)
                 }
             }
 
             /// Redacts one copy's own content in place.
-            private mutating func redactCopy(_ copy: CALayer, source: CALayer?, as kind: Kind, descendantsDrew: Bool) {
-                if isBackdrop(copy) {
+            private mutating func redactCopy(_ copy: MirrorNode, source: CALayer?, as kind: Kind, descendantsDrew: Bool) {
+                if copy.isBackdrop {
                     // A backdrop draws what's behind it, and has no chrome of its own.
                     copy.isHidden = true
                     return
@@ -607,7 +617,7 @@
             /// A drawn `*` bitmap costs a lookup. Newly presented text is drawn here, within its budget. Otherwise the text
             /// shows as glyph-free bars this frame and, within the read budget, is read on main and drawn on the draw
             /// queue for a later capture.
-            private mutating func setText(_ copy: CALayer, source: CALayer?, kind: Kind, fallbackToBlack: Bool) {
+            private mutating func setText(_ copy: MirrorNode, source: CALayer?, kind: Kind, fallbackToBlack: Bool) {
                 let size = copy.bounds.size
                 guard let bars = kind.textBars(size: size) else { return }
                 let key = source.map(ObjectIdentifier.init) ?? ObjectIdentifier(copy)
@@ -629,7 +639,7 @@
 
             /// Shows the drawn bitmap, draws it here within the presented budget, or queues a draw within the read budget.
             /// Whether the copy still needs bars.
-            private mutating func showDrawn(_ signature: TextSignature, on copy: CALayer, kind: Kind, size: CGSize, fallbackToBlack: Bool) -> Bool {
+            private mutating func showDrawn(_ signature: TextSignature, on copy: MirrorNode, kind: Kind, size: CGSize, fallbackToBlack: Bool) -> Bool {
                 switch mask.entry(for: signature) {
                 case let .drawn(image)?:
                     PostHogInlineMask.setContents(image, on: copy, scale: scale)
@@ -669,19 +679,19 @@
         /// Removes everything the copy draws besides chrome: contents, shape paths, text, shadows, background filters and
         /// compositing. Filters are kept: they act on the redaction too. A mask keeps its geometry but not its content
         /// (`flattenMask`). Whether it drew content of its own.
-        static func stripContent(_ copy: CALayer) -> Bool {
+        static func stripContent(_ copy: MirrorNode) -> Bool {
             flattenMask(copy)
             var hadContent = copy.contents != nil
             if hadContent { copy.contents = nil }
-            if let shape = copy as? CAShapeLayer, shape.path != nil {
-                shape.path = nil
+            if copy.path != nil {
+                copy.path = nil
                 hadContent = true
             }
-            if let text = copy as? CATextLayer, text.string != nil {
-                text.string = nil
+            if copy.string != nil {
+                copy.string = nil
                 // The setter queues a redisplay, which draws the copy a backing store with glyphs at commit. Setting
                 // contents cancels it.
-                text.contents = nil
+                copy.contents = nil
                 hadContent = true
             }
             if copy.shadowOpacity != 0 { copy.shadowOpacity = 0 }
@@ -708,7 +718,7 @@
         /// A mask drawn from content, such as a label masking a gradient, would cut the redaction into that content's
         /// shape and upload it as a silhouette. It's kept opaque over its own bounds instead, and the copy's sublayers,
         /// which it may have hidden, are hidden with it. A plain or shape mask only clips, so it's kept.
-        static func flattenMask(_ copy: CALayer) {
+        static func flattenMask(_ copy: MirrorNode) {
             guard let mask = copy.mask, maskDrawsContent(mask) else { return }
             copy.sublayers?.forEach { $0.isHidden = true }
             mask.sublayers?.forEach { $0.isHidden = true }
@@ -717,12 +727,12 @@
             mask.backgroundColor = black
         }
 
-        static func maskDrawsContent(_ mask: CALayer) -> Bool {
-            mask.contents != nil || (mask as? CATextLayer)?.string != nil || mask.mask != nil
+        static func maskDrawsContent(_ mask: MirrorNode) -> Bool {
+            mask.contents != nil || mask.string != nil || mask.mask != nil
                 || (mask.sublayers ?? []).contains { !$0.isHidden }
         }
 
-        static func blackOut(_ copy: CALayer, _ parts: BlackOut) {
+        static func blackOut(_ copy: MirrorNode, _ parts: BlackOut) {
             flattenMask(copy)
             if parts.contains(.content) { _ = stripContent(copy) }
             if parts.contains(.fill) {
@@ -731,8 +741,8 @@
             }
             if parts.contains(.colors) {
                 if isVisible(copy.backgroundColor) { copy.backgroundColor = black }
-                if let gradient = copy as? CAGradientLayer, let colors = gradient.colors, !colors.isEmpty {
-                    gradient.colors = colors.map { _ in black }
+                if let colors = copy.colors, !colors.isEmpty {
+                    copy.colors = colors.map { _ in black }
                 }
             }
             if parts.contains(.edges) {
@@ -745,7 +755,7 @@
             color.map { $0.alpha > 0 } ?? false
         }
 
-        private static func setContents(_ image: CGImage, on copy: CALayer, scale: CGFloat) {
+        private static func setContents(_ image: CGImage, on copy: MirrorNode, scale: CGFloat) {
             copy.contentsGravity = .resize
             copy.contentsScale = scale
             copy.contentsRect = unitRect
@@ -854,7 +864,7 @@
         }
 
         /// Contentless bars in the text's colour, one per line the bounds hold: no glyph shapes, no layout, no bitmap.
-        private static func addBars(_ bars: TextBars, to copy: CALayer) {
+        private static func addBars(_ bars: TextBars, to copy: MirrorNode) {
             let bounds = copy.bounds
             let lineHeight = min(bars.lineHeight, bounds.height)
             guard lineHeight > 0 else { return }
@@ -863,7 +873,7 @@
             let top = bounds.minY + (bounds.height - CGFloat(lines) * lineHeight) / 2
             let color = bars.cgColor()
             for line in 0 ..< lines {
-                let bar = CALayer()
+                let bar = MirrorNode(kind: .plain)
                 bar.frame = CGRect(x: bounds.minX, y: top + CGFloat(line) * lineHeight + (lineHeight - barHeight) / 2, width: bounds.width, height: barHeight)
                 bar.backgroundColor = color
                 copy.addSublayer(bar)

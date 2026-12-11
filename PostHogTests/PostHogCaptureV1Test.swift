@@ -1674,12 +1674,19 @@ final class PostHogCaptureNullPropertiesTest {
         sut.capture("event", userProperties: ["plan": NSNull()], userPropertiesSetOnce: ["first_plan": NSNull()])
         await waitUntil { self.server.batchRequests.count == 1 }
         sut.group(type: "company", key: "acme", groupProperties: ["tier": NSNull()])
-        await waitUntil { self.server.batchRequests.count == 2 }
+        // The group event can be queued while the first flush is still in flight, which skips its
+        // flush, and the queue timer is off, so flush again until it is sent.
+        await waitUntil {
+            sut.flush()
+            return self.server.batchRequests.count == 2
+        }
 
-        let properties = try sentProperties(server.batchRequests[0])
+        let requests = server.batchRequests
+        try #require(requests.count == 2)
+        let properties = try sentProperties(requests[0])
         #expect((properties["$set"] as? [String: Any])?["plan"] is NSNull)
         #expect((properties["$set_once"] as? [String: Any])?["first_plan"] is NSNull)
-        let groupProperties = try sentProperties(server.batchRequests[1])
+        let groupProperties = try sentProperties(requests[1])
         #expect((groupProperties["$group_set"] as? [String: Any])?["tier"] is NSNull)
     }
 }

@@ -30,6 +30,20 @@ class PostHogFileBackedQueue {
         itemsLock.withLock { items.count }
     }
 
+    /// The id of the oldest entry, or `nil` when empty.
+    var oldestId: String? {
+        itemsLock.withLock { items.first }
+    }
+
+    /// The id of the newest entry, or `nil` when empty.
+    var newestId: String? {
+        itemsLock.withLock { items.last }
+    }
+
+    func contains(_ id: String) -> Bool {
+        itemsLock.withLock { items.contains(id) }
+    }
+
     /// Total size of the stored files. Tracked only when `maxBytes` or `trackBytes` is set, 0 otherwise.
     var byteCount: Int {
         itemsLock.withLock { totalBytes }
@@ -77,8 +91,14 @@ class PostHogFileBackedQueue {
 
     /// Reads up to `count` entries, oldest first. With `maxBytes`, stops after the
     /// entry that reaches it, so large entries aren't all held in memory at once.
-    func peekEntries(_ count: Int, maxBytes: Int? = nil) -> [Entry] {
-        loadEntries(count, maxBytes: maxBytes)
+    /// With `among`, reads only the entries with those ids that are still queued.
+    func peekEntries(_ count: Int, maxBytes: Int? = nil, among ids: Set<String>? = nil) -> [Entry] {
+        loadEntries(count, maxBytes: maxBytes, among: ids)
+    }
+
+    /// The ids of up to `count` entries, oldest first, without reading the files.
+    func peekIds(_ count: Int) -> [String] {
+        itemsLock.withLock { Array(items.prefix(max(0, count))) }
     }
 
     /// Reads exactly the entries with `ids`, oldest first, or `nil` when any of
@@ -202,12 +222,12 @@ class PostHogFileBackedQueue {
         }
     }
 
-    private func loadEntries(_ count: Int, maxBytes: Int? = nil) -> [Entry] {
+    private func loadEntries(_ count: Int, maxBytes: Int? = nil, among ids: Set<String>? = nil) -> [Entry] {
         var results = [Entry]()
         var skipped = Set<String>()
         var loadedBytes = 0
 
-        let itemsCopy = itemsLock.withLock { items }
+        let itemsCopy = itemsLock.withLock { ids.map { ids in items.filter { ids.contains($0) } } ?? items }
 
         for item in itemsCopy {
             let itemURL = queue.appendingPathComponent(item)

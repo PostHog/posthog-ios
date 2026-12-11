@@ -3,6 +3,7 @@ import XCTest
 final class SurveyAutoSubmitUITests: XCTestCase {
     private var app: XCUIApplication!
     private var continueButton: XCUIElement { app.buttons["posthog.survey.primary-action"] }
+    private var skipButton: XCUIElement { app.buttons["posthog.survey.skip-action"] }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -36,7 +37,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
                 XCTAssertTrue(app.staticTexts["First question"].exists)
                 assertAnswers("")
                 XCTAssertTrue(continueButton.isEnabled)
-                continueButton.tap()
+                tapContinue()
                 assertQuestion("Second question")
                 assertAnswers(kind == "single" ? "0:First" : "0:4")
                 app.terminate()
@@ -54,10 +55,12 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         let input = app.textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         input.tap()
+        input.typeText("   ")
+        XCTAssertFalse(continueButton.isEnabled)
         input.typeText("Custom answer")
         assertAnswers("")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         assertAnswers("0:Custom answer")
     }
@@ -73,8 +76,10 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Other:")).firstMatch.tap()
         let input = app.textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
         input.typeText("Georgia input")
-        XCTAssertTrue(continueButton.isEnabled)
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: continueButton)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
 
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "survey-font-georgia"
@@ -97,7 +102,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         assertQuestion("First question")
         assertAnswers("")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         assertAnswers("0:First,Second")
     }
@@ -160,7 +165,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         XCTAssertTrue(close.isHittable)
         XCTAssertEqual(close.frame.midY, longContentCloseY, accuracy: 2)
         lastChoice.tap()
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         XCTAssertTrue(app.buttons["First"].isHittable)
         XCTAssertTrue(continueButton.isHittable)
@@ -184,7 +189,7 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         }
         XCTAssertTrue(lastChoice.isHittable)
         lastChoice.tap()
-        continueButton.tap()
+        tapContinue()
         assertQuestion("Second question")
         XCTAssertTrue(app.buttons["First"].isHittable)
         XCTAssertTrue(close.isHittable)
@@ -229,12 +234,108 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed)
     }
 
-    func testOptionalQuestionCanStillSkipWithExplicitSubmission() {
-        launch(kind: "number", flag: "false", optional: true)
+    func testOptionalQuestionDisablesSubmitUntilAnsweredAndOffersSkip() {
+        for kind in ["number", "single", "multiple"] {
+            launch(kind: kind, flag: "false", optional: true)
+            XCTAssertFalse(continueButton.isEnabled)
+            XCTAssertTrue(skipButton.isEnabled)
+            XCTAssertEqual(skipButton.label, "Skip")
+            select(kind: kind)
+            XCTAssertTrue(continueButton.isEnabled)
+            XCTAssertTrue(skipButton.exists)
+            app.terminate()
+        }
+    }
+
+    func testSkipSubmitsEmptyResponse() {
+        for kind in ["number", "single", "multiple"] {
+            launch(kind: kind, flag: "false", optional: true)
+            skipButton.tap()
+            assertQuestion("Second question")
+            assertAnswers("0:nil")
+            app.terminate()
+        }
+    }
+
+    func testSkipDiscardsAnswerAlreadyGiven() {
+        for kind in ["number", "single", "multiple"] {
+            launch(kind: kind, flag: "false", optional: true)
+            select(kind: kind)
+            skipButton.tap()
+            assertQuestion("Second question")
+            assertAnswers("0:nil")
+            app.terminate()
+        }
+    }
+
+    func testOptionalAutoSubmitQuestionOffersSkip() {
+        for kind in ["number", "single"] {
+            launch(kind: kind, flag: "true", optional: true)
+            XCTAssertFalse(continueButton.exists)
+            skipButton.tap()
+            assertQuestion("Second question")
+            assertAnswers("0:nil")
+            app.terminate()
+        }
+    }
+
+    func testRequiredQuestionHasNoSkip() {
+        for kind in ["number", "single", "multiple"] {
+            launch(kind: kind, flag: "false")
+            XCTAssertFalse(skipButton.exists)
+            app.terminate()
+        }
+    }
+
+    func testCustomSkipButtonText() {
+        launch(kind: "single", flag: "false", optional: true, skipText: "Passer")
+        XCTAssertEqual(skipButton.label, "Passer")
+    }
+
+    func testBlankSkipButtonTextFallsBackToDefault() {
+        for skipText in ["", "   "] {
+            launch(kind: "single", flag: "false", optional: true, skipText: skipText)
+            XCTAssertEqual(skipButton.label, "Skip")
+            app.terminate()
+        }
+    }
+
+    func testOptionalOpenTextRequiresRealTextToSubmit() {
+        launch(kind: "open_text", flag: "false", optional: true)
+        XCTAssertFalse(continueButton.isEnabled)
+        let input = app.textViews.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("   \n  ")
+        XCTAssertFalse(continueButton.isEnabled)
+        input.typeText("Real text")
         XCTAssertTrue(continueButton.isEnabled)
-        continueButton.tap()
+        tapContinue()
+        assertQuestion("Second question")
+        let recorded = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "0:", "Real text"),
+            object: app.staticTexts["answers"]
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [recorded], timeout: 5), .completed)
+    }
+
+    func testSkipDiscardsTypedOpenText() {
+        launch(kind: "open_text", flag: "false", optional: true)
+        let input = app.textViews.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("Typed text")
+        XCTAssertTrue(continueButton.isEnabled)
+        skipButton.tap()
         assertQuestion("Second question")
         assertAnswers("0:nil")
+    }
+
+    func testRequiredOpenTextHasNoSkip() {
+        launch(kind: "open_text", flag: "false")
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(skipButton.exists)
+        XCTAssertFalse(continueButton.isEnabled)
     }
 
     private func launchPositionedSurvey(position: String, longContent: Bool = false, windowHeight: Int? = nil) {
@@ -263,16 +364,19 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         select(kind: kind)
         XCTAssertTrue(continueButton.isEnabled)
         assertAnswers("0:\(answer)")
-        continueButton.tap()
+        tapContinue()
         XCTAssertTrue(app.staticTexts["Thank you for your feedback!"].waitForExistence(timeout: 5))
         assertAnswers("0:\(answer)|2:\(answer)")
     }
 
-    private func launch(kind: String, flag: String = "true", optional: Bool = false) {
+    private func launch(kind: String, flag: String = "true", optional: Bool = false, skipText: String? = nil) {
         app.launchEnvironment = [
             "SURVEY_KIND": kind, "SURVEY_SKIP": flag,
             "SURVEY_OPTIONAL": String(optional),
         ]
+        if let skipText {
+            app.launchEnvironment["SURVEY_SKIP_TEXT"] = skipText
+        }
         app.launch()
         assertQuestion("First question")
         assertAnswers("")
@@ -280,6 +384,8 @@ final class SurveyAutoSubmitUITests: XCTestCase {
 
     private func select(kind: String) {
         if kind == "single" {
+            app.buttons["First"].tap()
+        } else if kind == "multiple" {
             app.buttons["First"].tap()
         } else if kind == "emoji" {
             // Emoji artwork has no text label. Locate the five actual rating buttons
@@ -292,6 +398,21 @@ final class SurveyAutoSubmitUITests: XCTestCase {
         } else {
             app.buttons["4"].tap()
         }
+    }
+
+    /// Selecting an answer resizes the sheet. XCUITest taps the button's frame as it was read, so a
+    /// tap during that resize can miss it. Wait for the frame to settle; retrying the tap could submit twice.
+    private func tapContinue(file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(5)
+        var previous = CGRect.null
+        while Date() < deadline {
+            let frame = continueButton.frame
+            if frame == previous, continueButton.isHittable { break }
+            previous = frame
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(continueButton.isHittable, file: file, line: line)
+        continueButton.tap()
     }
 
     private func assertQuestion(_ title: String) {

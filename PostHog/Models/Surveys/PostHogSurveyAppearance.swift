@@ -15,6 +15,7 @@ struct PostHogSurveyAppearance: Decodable {
     let submitButtonColor: String?
     let submitButtonText: String?
     let submitButtonTextColor: String?
+    let skipButtonText: String?
     let textColor: String?
     let descriptionTextColor: String?
     let ratingButtonColor: String?

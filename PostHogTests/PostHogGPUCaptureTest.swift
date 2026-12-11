@@ -23,8 +23,48 @@
         override class var layerClass: AnyClass { CAMetalLayer.self }
     }
 
+    /// Fills itself with `color`, redrawing its own contents on each change.
+    private final class SwatchView: UIView {
+        var color = UIColor.red {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_: CGRect) {
+            color.setFill()
+            UIRectFill(bounds)
+        }
+    }
+
+    /// Draws white with a magenta block at `secretX`, redrawing its own backing store in place on each change.
+    private final class SlidingSecretView: UIView {
+        var secretX: CGFloat = 10 {
+            didSet { setNeedsDisplay() }
+        }
+
+        var background = UIColor.white {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_: CGRect) {
+            background.setFill()
+            UIRectFill(bounds)
+            UIColor.magenta.setFill()
+            UIRectFill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+        }
+    }
+
     private final class TransformLayerView: UIView {
         override class var layerClass: AnyClass { CATransformLayer.self }
+    }
+
+    /// White, with its left 80 points magenta.
+    private final class LeftSecretView: UIView {
+        override func draw(_: CGRect) {
+            UIColor.white.setFill()
+            UIRectFill(bounds)
+            UIColor.magenta.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: 80, height: bounds.height))
+        }
     }
 
     private final class AppAnimatableLayer: CALayer {
@@ -68,9 +108,72 @@
         override class var layerClass: AnyClass { TrappingLayer.self }
     }
 
+    /// Adds `pendingSublayer` to its layer on its next layout.
+    private final class SublayerAddingView: UIView {
+        var pendingSublayer: CALayer?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let pendingSublayer { layer.addSublayer(pendingSublayer) }
+            pendingSublayer = nil
+        }
+    }
+
+    /// An app-defined layer that runs `onRead` once, the next time its `isHidden` is read.
+    private final class ReadObservingLayer: CALayer {
+        var onRead: (() -> Void)?
+
+        override init() {
+            super.init()
+        }
+
+        override init(layer: Any) {
+            super.init(layer: layer)
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+        }
+
+        override var isHidden: Bool {
+            get {
+                let onRead = onRead
+                self.onRead = nil
+                onRead?()
+                return super.isHidden
+            }
+            set { super.isHidden = newValue }
+        }
+    }
+
     @Suite("Replay GPU capture", .serialized)
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
+        /// Holds the encode queue until the next `drainGPUEncodes`, so work queued behind it runs after the drain. A fixed sleep
+        /// let a slow runner reach the drain only after the queued encode had already run.
+        private func holdEncodeQueue() {
+            let generation = PostHogReplayIntegration.backgroundGenerationForTesting
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async {
+                let deadline = Date().addingTimeInterval(5)
+                while PostHogReplayIntegration.backgroundGenerationForTesting == generation, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+            }
+        }
+
+        /// Blocks the GPU encode queue until the returned closure runs, so what main queues meanwhile waits behind it.
+        private func blockEncodeQueue() -> () -> Void {
+            let gate = DispatchSemaphore(value: 0)
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.async { gate.wait() }
+            return { gate.signal() }
+        }
+
+        private func readback(_ frame: PostHogGPUMirrorCapture.Frame) async -> CGImage? {
+            await withCheckedContinuation { continuation in
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
+            }
+        }
+
         /// Turn 1 and turn 2 of a capture, without the replay pipeline around them: the pixels and the mask rects.
         private func render(_ window: UIWindow, with mirror: PostHogGPUMirrorCapture, scale: CGFloat = 1,
                             integration: PostHogReplayIntegration = PostHogReplayIntegration()) async throws -> (CGImage, [CGRect])
@@ -79,10 +182,10 @@
             let frame = try #require(mirror.build(window: window, scale: scale))
             #expect(frame.scale == scale)
             let rects = try #require(integration.maskableRects(for: frame, in: window).rects)
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             return try (#require(image), rects)
@@ -113,10 +216,10 @@
                 return
             }
             #expect(outcome != .fallback, "frame drawn, mask rects \(rects)", sourceLocation: sourceLocation)
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode(), sourceLocation: sourceLocation)
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             let cgImage = try #require(image, sourceLocation: sourceLocation)
@@ -455,6 +558,180 @@
             #expect(container.layoutCount == layouts)
             #expect(field.frame.minY == 20)
             #expect(try maskedPixels(image, rects).points(where: Self.isMagenta).isEmpty)
+        }
+
+        // MARK: - Layer candidates from the mirror walk
+
+        /// A layer of the class SwiftUI draws `Text` into on iOS 26, taken out of a hosting view: the class can't be
+        /// made directly.
+        private func swiftUITextLayer(_ frame: CGRect) async throws -> CALayer {
+            let type: AnyClass = try #require(NSClassFromString("_TtC7SwiftUIP33_863CCF9D49B535DAEB1C7D61BEE53B5914CGDrawingLayer"))
+            let window = makeWindow()
+            window.rootViewController = UIHostingController(rootView: Text("Secret").font(.title))
+            window.layoutIfNeeded()
+            try await Task.sleep(nanoseconds: 300_000_000)
+            window.layoutIfNeeded()
+            func find(_ layer: CALayer) -> CALayer? {
+                layer.isKind(of: type) ? layer : (layer.sublayers ?? []).lazy.compactMap(find).first
+            }
+            let layer = try #require(find(window.layer))
+            window.rootViewController = nil
+            window.isHidden = true
+            layer.removeFromSuperlayer()
+            try #require(!(layer.delegate is UIView))
+            layer.frame = frame
+            return layer
+        }
+
+        /// A view on the fixture's window that adds `text` to its layer on its next layout, with `extra` already under it.
+        private func textAddingHost(_ fixture: GPUCaptureFixture, extra: CALayer? = nil) async throws -> (host: SublayerAddingView, text: CALayer) {
+            let text = try await swiftUITextLayer(CGRect(x: 10, y: 40, width: 100, height: 30))
+            let host = SublayerAddingView(frame: CGRect(x: 20, y: 20, width: 160, height: 120))
+            extra.map(host.layer.addSublayer)
+            fixture.window.addSubview(host)
+            fixture.window.layoutIfNeeded()
+            CATransaction.flush()
+            host.pendingSublayer = text
+            return (host, text)
+        }
+
+        private func isRecorded(_ layer: CALayer, under owner: CALayer, in frame: PostHogGPUMirrorCapture.Frame) throws -> Bool {
+            try #require(frame.layerCandidates?[ObjectIdentifier(owner)]).contains {
+                if case let .layer(recorded) = $0 { return recorded === layer }
+                return false
+            }
+        }
+
+        /// The frame's mask walk equals the live one and masks `text`.
+        private func expectMaskWalkMatchesLive(_ fixture: GPUCaptureFixture, _ frame: PostHogGPUMirrorCapture.Frame, masking text: CALayer,
+                                               sourceLocation: SourceLocation = #_sourceLocation) throws
+        {
+            let rects = try #require(fixture.integration.maskableRects(for: frame, in: fixture.window).rects, sourceLocation: sourceLocation)
+            let live = try #require(fixture.integration.collectMaskedRegions(in: fixture.window, culledLayers: frame.culledLayers),
+                                    sourceLocation: sourceLocation).map(\.rect)
+            #expect(rects == live, sourceLocation: sourceLocation)
+            let textRect = text.convert(text.bounds, to: fixture.window.layer)
+            #expect(rects.contains { $0.insetBy(dx: -1, dy: -1).contains(textRect) }, "\(rects)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layout pending at capture runs before the mirror walk records the layers the iOS 26 layer walk masks")
+        func pendingLayoutIsRecordedByTheMirrorWalk() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            host.setNeedsLayout()
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(!frame.containsAppDefinedLayer)
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            try expectMaskWalkMatchesLive(fixture, frame, masking: text)
+        }
+
+        /// The mask rects of `frame`, and the view layers whose walk came from the recorded candidates.
+        private func maskRectsAndRecordedWalks(_ fixture: GPUCaptureFixture, _ frame: PostHogGPUMirrorCapture.Frame) throws -> (rects: [CGRect], recorded: Set<ObjectIdentifier>) {
+            PostHogReplayIntegration.recordedLayerWalksForTesting = []
+            let rects = try #require(fixture.integration.maskableRects(for: frame, in: fixture.window).rects)
+            return (rects, PostHogReplayIntegration.recordedLayerWalksForTesting)
+        }
+
+        /// A rect within a point of `layer`'s own bounds, not just one that contains it.
+        private func isMasked(_ layer: CALayer, by rects: [CGRect], in window: UIWindow) -> Bool {
+            let layerRect = layer.convert(layer.bounds, to: window.layer)
+            return rects.contains { $0.insetBy(dx: -1, dy: -1).contains(layerRect) && layerRect.insetBy(dx: -1, dy: -1).contains($0) }
+        }
+
+        @Test("A recorded layer tagged no-mask stays unmasked, answered from the recorded candidates")
+        func recordedNoMaskLayerStaysUnmasked() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            text.setPostHogNoMask(true, owner: host)
+            host.setNeedsLayout()
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            let (rects, recorded) = try maskRectsAndRecordedWalks(fixture, frame)
+            #expect(recorded.contains(ObjectIdentifier(host.layer)), "the host's layer walk didn't use the recorded candidates")
+            #expect(!isMasked(text, by: rects, in: fixture.window), "\(rects)")
+        }
+
+        @Test("A no-mask tag removed between captures masks the layer on the next capture")
+        func removedNoMaskTagMasksOnTheNextCapture() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            text.setPostHogNoMask(true, owner: host)
+            host.setNeedsLayout()
+
+            let first = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            #expect(try isRecorded(text, under: host.layer, in: first))
+            let (firstRects, firstRecorded) = try maskRectsAndRecordedWalks(fixture, first)
+            first.release()
+            #expect(firstRecorded.contains(ObjectIdentifier(host.layer)), "the first host layer walk didn't use the recorded candidates")
+            #expect(!isMasked(text, by: firstRects, in: fixture.window), "\(firstRects)")
+
+            text.setPostHogNoMask(false, owner: host)
+            let second = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { second.release() }
+            #expect(try isRecorded(text, under: host.layer, in: second))
+            let (secondRects, secondRecorded) = try maskRectsAndRecordedWalks(fixture, second)
+            #expect(secondRecorded.contains(ObjectIdentifier(host.layer)), "the second host layer walk didn't use the recorded candidates")
+            #expect(isMasked(text, by: secondRects, in: fixture.window), "\(secondRects)")
+        }
+
+        @Test("A portal's source is masked where it sits, answered from the recorded candidates")
+        func portalSourceContentIsMaskedFromTheRecordedCandidates() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            host.setNeedsLayout()
+            fixture.window.layer.addSublayer(try makePortal(showing: host.layer, frame: CGRect(x: 20, y: 200, width: 160, height: 120)))
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(frame.portalSources.contains { $0.view === host })
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            let (rects, recorded) = try maskRectsAndRecordedWalks(fixture, frame)
+            #expect(recorded.contains(ObjectIdentifier(host.layer)), "the host's layer walk didn't use the recorded candidates")
+            #expect(isMasked(text, by: rects, in: fixture.window), "\(rects)")
+        }
+
+        @Test("A layout an app-defined layer dirties while the mirror walks it runs in build's commit, so the mask walk runs live")
+        func layoutDirtiedDuringTheMirrorWalkFallsBackToTheLiveWalk() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let trigger = ReadObservingLayer()
+            trigger.frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+            trigger.backgroundColor = UIColor.blue.cgColor
+            let (host, text) = try await textAddingHost(fixture, extra: trigger)
+            trigger.onRead = { [weak host] in host?.setNeedsLayout() }
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(trigger.onRead == nil, "the walk didn't read the layer")
+            #expect(text.superlayer === host.layer, "the layout didn't run in build")
+            #expect(frame.containsAppDefinedLayer)
+            #expect(try !isRecorded(text, under: host.layer, in: frame))
+            try expectMaskWalkMatchesLive(fixture, frame, masking: text)
+        }
+
+        @Test("A layer key reports a value only where it differs from a fresh layer's")
+        func layerKeyReportsChangedValue() throws {
+            let key = try #require(PostHogGPUMirrorCapture.PrivateLayerKey("cornerRadius"))
+            let layer = CALayer()
+            #expect(key.changedValue(in: layer) == nil)
+            layer.cornerRadius = 8
+            #expect(key.changedValue(in: layer) == NSNumber(value: 8))
+            key.reset(on: layer)
+            #expect(layer.cornerRadius == 0)
+            #expect(PostHogGPUMirrorCapture.PrivateLayerKey("posthogNoSuchLayerKey") == nil)
         }
 
         // MARK: - Masks of uncommitted changes
@@ -2055,13 +2332,307 @@
 
             window.layoutIfNeeded()
             let frame = try #require(mirror.build(window: window, scale: 1))
-            frame.freeze()
+            freezeAndMaterialize(frame)
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(image == nil)
+        }
+
+        @Test("A capture renders off main: the encode finishes while main waits on the encode queue, with the frozen mirror's pixels")
+        func encodeRunsOffMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var encodedOnMain: Bool?
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                encodedOnMain = Thread.isMainThread
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            var encodedAgain = true
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+                // Already encoded by the queued block, so a second encode is refused.
+                encodedAgain = frame.encode()
+            }
+            frame.release()
+            #expect(encodedOnMain == false)
+            #expect(!encodedAgain)
+            let image = try #require(readback?.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
+        }
+
+        @Test("A capture whose app went to the background before its render submits no GPU work and reports the skip")
+        func encodeSkipsInBackground() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(frame)
+            let readback = await withCheckedContinuation { continuation in
+                holdEncodeQueue()
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                // As on `didEnterBackground`, with the encode still queued.
+                PostHogReplayIntegration.drainGPUEncodes()
+            }
+            if let readback {
+                Issue.record("read back \(readback), expected a skip")
+            }
+            // Still frozen: the skipped capture never encoded.
+            #expect(frame.encode())
+            frame.release()
+        }
+
+        @Test("A capture back from the background renders while the off-main lifecycle flag still reads backgrounded")
+        func encodeRunsWithStaleBackgroundFlag() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+            // Between willEnterForeground and didBecomeActive: main reads `.inactive`, the observed flag still says background.
+            let center = NotificationCenter()
+            let lifecycle = ApplicationLifecyclePublisher(notificationCenter: center, applicationState: { .inactive })
+            center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            DI.main.appLifecyclePublisher = lifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            try #require(!lifecycle.isInBackground)
+            try #require(await Task.detached { lifecycle.isInBackground }.value)
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+            }
+            frame.release()
+            let image = try #require(readback?.image)
+            #expect(try Pixels(image)[100, 150] == .blue)
+        }
+
+        @Test("didEnterBackground returns only once a queued encode has run, skipping its render, even after replay stopped",
+              arguments: [false, true])
+        func backgroundDrainsQueuedEncode(replayStopped: Bool) async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, _, _) = try makeSut()
+            defer { sut.close() }
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var skipped: Bool?
+            holdEncodeQueue()
+            PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            if replayStopped {
+                sut.stopSessionRecording()
+            }
+            mockLifecycle.simulateAppDidEnterBackground()
+            // The encode already ran, so its completion is already queued here.
+            PostHogReplayIntegration.dispatchQueue.sync {}
+            frame.release()
+
+            #expect(skipped == true)
+            #expect(!rendered)
+        }
+
+        @Test("didEnterBackground drains a queued encode when the app switched to GPU capture after install")
+        func backgroundDrainsAfterSwitchingToGPU() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, _, _) = try makeSut(gpuCapture: false)
+            defer { sut.close() }
+            sut.config.sessionReplayConfig.captureMethod = .gpu
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.freeze()
+            var skipped: Bool?
+            holdEncodeQueue()
+            PostHogReplayIntegration.encodeAndReadBack(frame) { skipped = $0 == nil }
+            mockLifecycle.simulateAppDidEnterBackground()
+            PostHogReplayIntegration.dispatchQueue.sync {}
+            frame.release()
+
+            #expect(skipped == true)
+            #expect(!rendered)
+        }
+
+        @Test("Captures render off main while main keeps scrolling and redrawing the layers their copies share contents with")
+        func encodeOffMainWhileMainCommits() async throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+            let scroll = UIScrollView(frame: window.bounds)
+            window.addSubview(scroll)
+            let swatch = SwatchView(frame: CGRect(x: 0, y: 600, width: 320, height: 40))
+            window.addSubview(swatch)
+            var labels: [UILabel] = []
+            for row in 0 ..< 120 {
+                let cell = UIView(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: 320, height: 44))
+                let shape = CAShapeLayer()
+                shape.path = CGPath(ellipseIn: CGRect(x: 4, y: 4, width: 36, height: 36), transform: nil)
+                shape.fillColor = UIColor.systemTeal.cgColor
+                cell.layer.addSublayer(shape)
+                let label = UILabel(frame: CGRect(x: 48, y: 0, width: 260, height: 44))
+                label.text = "row \(row)"
+                cell.addSubview(label)
+                labels.append(label)
+                scroll.addSubview(cell)
+            }
+            scroll.contentSize = CGSize(width: 320, height: 120 * 44)
+            let fixture = try await makeFixture(window: window)
+            defer { fixture.close() }
+
+            var tick = 0
+            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
+                tick += 1
+                scroll.contentOffset.y = CGFloat(tick * 7 % 4000)
+                labels[tick % labels.count].text = "tick \(tick)"
+                swatch.color = tick.isMultiple(of: 2) ? .red : .green
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            defer { timer.invalidate() }
+
+            // Inset from the swatch's edges, which blend with the window's background.
+            let swatchPixels = CGRect(x: 2, y: 602, width: 316, height: 36)
+            let area = Int(swatchPixels.width * swatchPixels.height)
+            for _ in 0 ..< 12 {
+                let pixels = try await Pixels(capture(fixture).image)
+                let red = pixels.count(in: swatchPixels) { $0.red > 200 && $0.green < 60 }
+                let green = pixels.count(in: swatchPixels) { $0.green > 200 && $0.red < 60 }
+                // A redraw racing the off-main render may show, but whole: never part old and part new.
+                #expect(red == area || green == area, "\(red) red and \(green) green of \(area) swatch pixels")
+            }
+            #expect(tick > 0, "main never scrolled during the captures")
+        }
+
+        /// A GPU capture during which `redraw` runs on main after turn 1 froze the mirror: while the encode is held on
+        /// its queue, or in turn 1 itself, before the next turn hands the frame off.
+        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () async throws -> Void) async throws -> Pixels {
+            let entered = DispatchSemaphore(value: 0)
+            let proceed = DispatchSemaphore(value: 0)
+            if held {
+                PostHogReplayIntegration.beforeEncodeForTesting = {
+                    entered.signal()
+                    proceed.wait()
+                    return true
+                }
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            async let result = capture(fixture)
+            if held {
+                while entered.wait(timeout: .now()) == .timedOut {
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                }
+                try await redraw()
+                // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
+                try await Task.sleep(nanoseconds: 50_000_000)
+                proceed.signal()
+            } else {
+                await Task.yield()
+                try await redraw()
+            }
+            return try await Pixels(result.image)
+        }
+
+        private func expectNoMagenta(_ pixels: Pixels, _ note: String, sourceLocation: SourceLocation = #_sourceLocation) {
+            let leaked = pixels.points(where: Self.isMagenta)
+            let box = leaked.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: CGSize(width: 1, height: 1))) }
+            let yellow = pixels.count { $0.red > 240 && $0.green > 240 && $0.blue < 30 }
+            #expect(leaked.isEmpty, "\(note): \(leaked.count) magenta pixels unmasked in \(box); \(yellow) yellow (redrawn) pixels", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layer drawn in draw(_:), partly covered for a postHogMask extent and redrawn in place before the encode, uploads no sensitive pixels past the cover",
+              arguments: [true, false], [1, 5])
+        func partlyCoveredLayerRedrawnBeforeEncodeLeaksNothing(redrawWhileEncodeHeld: Bool, redraws: Int) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            fixture.window.addSubview(paint)
+            // The left half of the drawn layer is the extent, so its copy is covered there and keeps its shared contents.
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+            #expect(before.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the layer was covered, not replaced")
+
+            // The secret moves right in place, its reporter with it, as a layout change would. The last redraw turns the
+            // background yellow, so the frame tells which contents it read.
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: redrawWhileEncodeHeld) {
+                for step in 0 ..< redraws {
+                    let last = step == redraws - 1
+                    paint.secretX = last || step.isMultiple(of: 2) ? 90 : 50
+                    paint.background = last ? .yellow : (step.isMultiple(of: 2) ? .cyan : .white)
+                    reporter.frame.origin.x = 100
+                    CATransaction.flush()
+                    if redrawWhileEncodeHeld { try await Task.sleep(nanoseconds: 20_000_000) }
+                }
+            }
+            expectNoMagenta(pixels, "draw held=\(redrawWhileEncodeHeld) redraws=\(redraws)")
+        }
+
+        @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",
+              arguments: [true, false])
+        func partlyCoveredLabelRedrawnBeforeEncodeLeaksNothing(redrawWhileEncodeHeld: Bool) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.config.maskAllTextInputs = false
+            let label = UILabel(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            label.text = "WW"
+            label.font = .boldSystemFont(ofSize: 30)
+            label.textColor = .magenta
+            label.backgroundColor = .white
+            label.textAlignment = .left
+            fixture.window.addSubview(label)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the label was covered, not replaced")
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: redrawWhileEncodeHeld) {
+                label.textAlignment = .right
+                label.backgroundColor = .yellow
+                reporter.frame.origin.x = 100
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "label held=\(redrawWhileEncodeHeld)")
         }
 
         @Test("A lens portal or its source mid-animation has its masks where the pixels are drawn", arguments: [true, false])
@@ -2376,7 +2947,8 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            let images = mirror.copiesForTesting.allObjects.compactMap { $0.contents as AnyObject? }
+            freezeAndMaterialize(frame)
+            let images = mirror.copiesForTesting.compactMap { $0.contents as AnyObject? }
                 .filter { CFGetTypeID($0) == CGImage.typeID }.map { $0 as! CGImage }
             let placeholder = try #require(images.first)
             #expect(max(placeholder.width, placeholder.height) <= 1024, "\(placeholder.width) x \(placeholder.height)")
@@ -2515,6 +3087,65 @@
             #expect(snapshots.screenshots.isEmpty)
         }
 
+        @Test("A capture whose queued encode the background drain skipped uploads nothing, falls back to nothing and frees the slot")
+        func drainedEncodeEndsCapture() async throws {
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // A fallback here would upload a frame from the default path.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            var rendered = false
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                rendered = true
+                return true
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            await startCaptureThenBackground(mockLifecycle) {
+                integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(!rendered)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.isEmpty)
+        }
+
+        @Test("A capture whose render fails falls back to the default path, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            // drawHierarchy draws nothing in this hostless bundle; the fallback still has to upload a frame.
+            PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
+            defer { PostHogReplayIntegration.screenshotRendererForTesting = nil }
+            let mockLifecycle = MockApplicationLifecyclePublisher()
+            DI.main.appLifecyclePublisher = mockLifecycle
+            defer { DI.main.appLifecyclePublisher = ApplicationLifecyclePublisher.shared }
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                DispatchQueue.main.sync { mockLifecycle.isInBackground = backgrounded }
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
+
+            await waitForCaptureToFinish(integration)
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(snapshots.screenshots.count == (backgrounded ? 0 : 1))
+        }
+
         @Test("With the flag off, a capture takes the default path and never touches the GPU capture")
         func flagOffTakesDefaultPath() async throws {
             let mirror = try makeMirror()
@@ -2617,10 +3248,12 @@
                 #expect(integration.startScreenshotCapture(window: window, screenName: nil, postHog: sut))
                 await waitForCaptureToFinish(integration)
             }
+            // Detached on the encode queue, then taken apart on the replay queue.
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
             await drainReplayQueue()
 
             let perCapture = mirror.copiesMadeForTesting / captures
-            let live = mirror.copiesForTesting.allObjects.count
+            let live = mirror.copiesForTesting.count
             #expect(perCapture > 40)
             #expect(live < perCapture, "\(live) mirror layers alive after \(captures) captures of \(perCapture)")
         }
@@ -2655,6 +3288,56 @@
             #expect(!mirror.needsPrewarm(for: window.bounds.size, scale: 1))
         }
 
+        @Test("Coming back to the foreground redraws the host layers whose backing stores a capture shared, even after a purge")
+        func foregroundRedrawsSharedBackingStores() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, _) = try makeSut()
+            integration.gpuMirror = mirror
+            defer { sut.close() }
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            let image = UIImageView(frame: CGRect(x: 80, y: 20, width: 40, height: 40))
+            image.image = Self.solidImage(.blue)
+            window.addSubview(drawn)
+            window.addSubview(image)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let contents = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: contents) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.release()
+            #expect(mirror.sharedBackingStoreLayersForTesting.contains { $0 === drawn.layer })
+            #expect(!mirror.sharedBackingStoreLayersForTesting.contains { $0 === image.layer })
+            #expect(!drawn.layer.needsDisplay())
+
+            // Suspended apps often get a memory warning before they come back.
+            NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            #expect(drawn.layer.needsDisplay())
+        }
+
+        @Test("Uninstalling stops redrawing shared backing stores on foreground")
+        func uninstallStopsForegroundRedraw() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, _) = try makeSut()
+            integration.gpuMirror = mirror
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            frame.release()
+            try #require(mirror.sharedBackingStoreLayersForTesting.contains { $0 === drawn.layer })
+
+            sut.close()
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            #expect(!drawn.layer.needsDisplay())
+        }
+
         @Test("Purging frees the cached renderers, so the next capture at that size builds its renderer again")
         func purgeFreesRenderers() async throws {
             let mirror = try makeMirror()
@@ -2675,14 +3358,37 @@
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
-            frame.freeze()
+            freezeAndMaterialize(frame)
             mirror.purge()
             #expect(frame.encode())
             let image = await withCheckedContinuation { continuation in
-                frame.readback(on: .global()) { continuation.resume(returning: $0) }
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
             }
             frame.release()
             #expect(try Pixels(#require(image))[100, 150] == .blue)
+        }
+
+        @Test("Purging while a frame's layers wait to be made off main leaves the frame its renderer, and its release frees them")
+        func purgeBeforeMaterializeKeepsFrameRenderer() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            mirror.purge()
+            #expect(mirror.needsPrewarm(for: window.bounds.size, scale: 1))
+            unblock()
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+            }
+            frame.release()
+            #expect(try Pixels(#require(readback?.image))[100, 150] == .blue)
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            await drainReplayQueue()
+            #expect(mirror.copiesMadeForTesting > 0)
+            #expect(mirror.copiesForTesting.isEmpty)
         }
 
         @Test("Purging while a renderer warms up keeps it out of the cache, and still calls back the capture waiting for it")
@@ -2722,6 +3428,110 @@
             #expect(mirror.needsPrewarm(for: window.bounds.size, scale: scale))
         }
 
+        // MARK: - Layers made off main
+
+        @Test("A host change after turn 1, before the frame's layers are made off main, doesn't reach the frame")
+        func hostChangeBeforeMaterializeIsNotCopied() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let view = UIView(frame: CGRect(x: 20, y: 20, width: 60, height: 60))
+            view.backgroundColor = .blue
+            window.addSubview(view)
+            window.layoutIfNeeded()
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            view.backgroundColor = .red
+            view.frame.origin = CGPoint(x: 100, y: 200)
+            CATransaction.flush()
+            unblock()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            #expect(frame.encode())
+            let image = await readback(frame)
+            frame.release()
+            let pixels = try Pixels(#require(image))
+            #expect(pixels[50, 50] == .blue)
+            #expect(pixels[130, 230] == .white)
+        }
+
+        @Test("A background drain skips a frame's queued layer make and render, and the frame's release still detaches and frees its layers",
+              arguments: [false, true])
+        func drainedFrameStillDetaches(madeBeforeDrain: Bool) async throws {
+            let mirror = try makeMirror()
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            if madeBeforeDrain { freezeAndMaterialize(frame) }
+            holdEncodeQueue()
+            if !madeBeforeDrain { frame.freeze() }
+            let readback = await withCheckedContinuation { continuation in
+                PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
+                // As on `didEnterBackground`, with the make (or only the render) still queued.
+                PostHogReplayIntegration.drainGPUEncodes()
+            }
+            #expect(readback == nil)
+            #expect((mirror.copiesMadeForTesting > 0) == madeBeforeDrain)
+            frame.release()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            await drainReplayQueue()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("A frame released before its layers are made off main makes none and leaves nothing attached")
+        func releaseBeforeMaterializeLeavesNothingAttached() async throws {
+            let mirror = try makeMirror()
+            let window = try windowWithContent()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            let unblock = blockEncodeQueue()
+            frame.freeze()
+            frame.release()
+            unblock()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting == 0)
+            #expect(!frame.encode())
+        }
+
+        @Test("A frame released after a later frame at its size made its layers leaves the later frame's layers to render")
+        func releaseAfterLaterFrameKeepsItsLayers() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .red)
+            await prewarm(mirror, for: window)
+
+            let first = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(first)
+            window.backgroundColor = .blue
+            let second = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(second)
+            first.release()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            #expect(second.encode())
+            let image = await readback(second)
+            second.release()
+            #expect(try Pixels(#require(image))[100, 150] == .blue)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
+        @Test("A frame whose layers a later frame replaced fails to encode instead of drawing the later frame's pixels")
+        func encodeAfterLaterFrameReplacedLayersFails() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .red)
+            await prewarm(mirror, for: window)
+
+            let first = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(first)
+            window.backgroundColor = .blue
+            let second = try #require(mirror.build(window: window, scale: 1))
+            freezeAndMaterialize(second)
+            #expect(!first.encode())
+            first.release()
+            second.release()
+        }
+
         @Test("A shape layer's dash phase and miter limit are mirrored")
         func shapeDashPhaseAndMiterLimitAreMirrored() async throws {
             let mirror = try makeMirror()
@@ -2739,9 +3549,44 @@
 
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            let copy = try #require(mirror.copiesForTesting.allObjects.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [6, 4] })
+            freezeAndMaterialize(frame)
+            let copy = try #require(mirror.copiesForTesting.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [6, 4] })
             #expect(copy.lineDashPhase == 3)
             #expect(copy.miterLimit == 2)
+        }
+
+        /// A shape layer whose getter hands out the app's own path, which the host can still change.
+        private final class HostPathShapeLayer: CAShapeLayer {
+            nonisolated(unsafe) static var hostPath: CGPath?
+            override var path: CGPath? {
+                get { Self.hostPath }
+                set {}
+            }
+        }
+
+        @Test("A shape layer subclass's path can't be changed by the host after the frame is built")
+        func subclassShapePathIsDetached() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let original = CGRect(x: 0, y: 0, width: 10, height: 10)
+            let hostPath = CGMutablePath()
+            hostPath.addRect(original)
+            HostPathShapeLayer.hostPath = hostPath
+            defer { HostPathShapeLayer.hostPath = nil }
+            let shape = HostPathShapeLayer()
+            shape.frame = CGRect(x: 20, y: 20, width: 100, height: 100)
+            shape.strokeColor = UIColor.black.cgColor
+            shape.lineDashPattern = [7, 3]
+            window.layer.addSublayer(shape)
+            CATransaction.flush()
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            hostPath.addRect(CGRect(x: 0, y: 0, width: 90, height: 90))
+            freezeAndMaterialize(frame)
+            let copy = try #require(mirror.copiesForTesting.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [7, 3] })
+            #expect(try #require(copy.path).boundingBox == original)
         }
 
         @Test("No GPU warm-up runs while the app is in the background, and one runs once it becomes active")
@@ -2790,7 +3635,8 @@
             defer { layer.removeFromSuperlayer() }
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
-            return mirror.copiesForTesting.allObjects.contains { ($0.contents as AnyObject?) === contents }
+            freezeAndMaterialize(frame)
+            return mirror.copiesForTesting.contains { ($0.contents as AnyObject?) === contents }
         }
 
         /// The contents Core Animation keeps for a view or a layer that draws itself.
@@ -2809,6 +3655,117 @@
                 return NSStringFromClass(try #require(object_getClass(contents)))
             }
             return try #require(CFCopyTypeIDDescription(CFGetTypeID(contents)) as String?)
+        }
+
+        private func fillSurface(_ surface: IOSurface, background: UIColor, secretX: Int) {
+            surface.lock(options: [], seed: nil)
+            defer { surface.unlock(options: [], seed: nil) }
+            let context = CGContext(data: surface.baseAddress, width: surface.width, height: surface.height, bitsPerComponent: 8,
+                                    bytesPerRow: surface.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            context?.setFillColor(background.cgColor)
+            context?.fill(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
+            context?.setFillColor(UIColor.magenta.cgColor)
+            context?.fill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+        }
+
+        /// A layer at (20, 40) showing a 160x100 IOSurface, white with a magenta block at x 10.
+        private func surfaceLayer(in fixture: GPUCaptureFixture) throws -> (CALayer, IOSurface) {
+            let surface = try #require(IOSurface(properties: [.width: 160, .height: 100, .bytesPerElement: 4, .pixelFormat: 0x4247_5241]))
+            fillSurface(surface, background: .white, secretX: 10)
+            let layer = CALayer()
+            layer.frame = CGRect(x: 20, y: 40, width: 160, height: 100)
+            layer.contents = surface
+            fixture.window.layer.addSublayer(layer)
+            return (layer, surface)
+        }
+
+        /// Writes the surface in place, as a camera preview or a custom renderer would, and tells the layer.
+        private func write(_ surface: IOSurface, of layer: CALayer, background: UIColor, secretX: Int) {
+            fillSurface(surface, background: background, secretX: secretX)
+            let contentsChanged = NSSelectorFromString("setContentsChanged")
+            if layer.responds(to: contentsChanged) { layer.perform(contentsChanged) }
+        }
+
+        private func expectNoMagenta(_ pixels: Pixels, sourceLocation: SourceLocation = #_sourceLocation) {
+            let leaked = pixels.points(where: Self.isMagenta)
+            let box = leaked.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: CGSize(width: 1, height: 1))) }
+            #expect(leaked.isEmpty, "\(leaked.count) magenta pixels unmasked in \(box)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layer showing an IOSurface, partly under a postHogMask extent and written in place before the encode, uploads no sensitive pixels")
+        func partlyCoveredSurfaceWrittenBeforeEncodeLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (layer, surface) = try surfaceLayer(in: fixture)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let before = try await Pixels(capture(fixture).image)
+            #expect(before.count(where: Self.isMagenta) == 0)
+            #expect(before.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+
+            // The secret moves right in place, its reporter with it, after turn 1 froze the mirror and before the next
+            // turn encodes it.
+            async let result = capture(fixture)
+            await Task.yield()
+            write(surface, of: layer, background: .yellow, secretX: 90)
+            reporter.frame.origin.x = 100
+            CATransaction.flush()
+            expectNoMagenta(try await Pixels(result.image))
+            #expect(fixture.mask.extentStatsForTesting.replaced == 1, "replaced whole, not covered")
+        }
+
+        @Test("A layer fully under a postHogMask extent showing an IOSurface written in place is black, before and after the write")
+        func fullyMaskedSurfaceStaysBlack() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (layer, surface) = try surfaceLayer(in: fixture)
+            let reporter = PostHogMaskReporterUIView(frame: layer.frame)
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            for secretX in [10, 90] {
+                write(surface, of: layer, background: .white, secretX: secretX)
+                let result = try await capture(fixture)
+                let pixels = try expectFullyMasked(result)
+                #expect(pixels.count(in: layer.frame, where: Self.isBlack) == 160 * 100)
+                #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+            }
+        }
+
+        @Test("A layer with image or drawn contents partly under a postHogMask extent is covered there and keeps its pixels elsewhere",
+              arguments: [false, true])
+        func partlyCoveredImageOrDrawnLayerIsCovered(drawn: Bool) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let frame = CGRect(x: 20, y: 40, width: 160, height: 100)
+            if drawn {
+                fixture.window.addSubview(LeftSecretView(frame: frame))
+            } else {
+                let layer = CALayer()
+                layer.frame = frame
+                layer.contents = try #require(PostHogGraphicsImageRenderer(size: frame.size, scale: 1).image { context in
+                    context.setFillColor(UIColor.white.cgColor)
+                    context.fill(CGRect(origin: .zero, size: frame.size))
+                    context.setFillColor(UIColor.magenta.cgColor)
+                    context.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+                }?.cgImage)
+                fixture.window.layer.addSublayer(layer)
+            }
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            expectNoMagenta(pixels)
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept, so the layer was covered, not replaced")
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
         }
 
         @Test("Copies share image, surface, backing-store and tinted-image contents, and drop any other kind")
@@ -2933,6 +3890,258 @@
     private final class AddressTypedContents: NSObject {
         @objc func _cfTypeID() -> UInt {
             unsafeBitCast(AddressTypedContents.self as AnyClass, to: UInt.self)
+        }
+    }
+
+    /// The mask walk replays the views the GPU mirror's walk met, and reads a view's subviews only where its child records
+    /// aren't exactly them, in order.
+    @Suite("Mask walk replay of the GPU mirror's views", .serialized)
+    @MainActor
+    struct PostHogMaskWalkReplayTest: GPUCaptureTesting {
+        private struct Walked {
+            let replay: [ObjectIdentifier]
+            let live: [ObjectIdentifier]
+            let replays: Int
+            let guardFallbacks: Int
+        }
+
+        private let integration = PostHogReplayIntegration()
+
+        private func makeTree() -> (window: UIWindow, parent: UIView, plain: UIView, first: UIView, second: UIView) {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 300))
+            window.backgroundColor = .white
+            window.isHidden = false
+            let parent = UIView(frame: window.bounds)
+            window.addSubview(parent)
+            let plain = UIView(frame: CGRect(x: 10, y: 10, width: 100, height: 30))
+            let first = Self.noCapture(CGRect(x: 10, y: 60, width: 100, height: 30))
+            let second = Self.noCapture(CGRect(x: 10, y: 110, width: 100, height: 30))
+            plain.backgroundColor = .red
+            for view in [plain, first, second] {
+                parent.addSubview(view)
+            }
+            return (window, parent, plain, first, second)
+        }
+
+        private static func noCapture(_ frame: CGRect) -> UIView {
+            let view = UIView(frame: frame)
+            view.backgroundColor = .blue
+            view.accessibilityIdentifier = "ph-no-capture"
+            return view
+        }
+
+        /// Builds a frame of `window`, runs `afterBuild`, then collects its masks from the frame's records, edited by
+        /// `edit`, and live.
+        private func walk(_ window: UIWindow, afterBuild: () -> Void = {},
+                          editing edit: (inout [PostHogReplayIntegration.ViewRecord]) throws -> Void = { _ in },
+                          records otherRecords: [PostHogReplayIntegration.ViewRecord]? = nil) throws -> Walked
+        {
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            afterBuild()
+            var records = try otherRecords ?? #require(frame.viewRecords)
+            try edit(&records)
+            let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
+            let guardFallbacks = PostHogReplayIntegration.ViewReplay.guardFallbacksForTesting
+            let replayed = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                            containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                            layerCandidates: frame.layerCandidates, viewRecords: records) ?? []
+            let walkedReplays = PostHogReplayIntegration.ViewReplay.replaysForTesting - replays
+            let walkedFallbacks = PostHogReplayIntegration.ViewReplay.guardFallbacksForTesting - guardFallbacks
+            let live = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                        containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                        layerCandidates: frame.layerCandidates) ?? []
+            return Walked(replay: replayed.map(\.owner), live: live.map(\.owner), replays: walkedReplays, guardFallbacks: walkedFallbacks)
+        }
+
+        private func index(of view: UIView, in records: [PostHogReplayIntegration.ViewRecord]) throws -> Int {
+            try #require(records.firstIndex { $0.view === view })
+        }
+
+        @Test("replays the views the mirror met, masking what the live walk masks")
+        func replaysTheMirrorsViews() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("collecting twice from one frame's records gives the same masks")
+        func repeatedCollectsOnOneFrame() throws {
+            let tree = makeTree()
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            tree.window.layoutIfNeeded()
+            CATransaction.flush()
+            let frame = try #require(mirror.build(window: tree.window, scale: 1))
+            defer { frame.release() }
+            let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
+            let collect = {
+                integration.collectMaskedRegions(in: tree.window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                 containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                 layerCandidates: frame.layerCandidates, viewRecords: frame.viewRecords)?.map(\.owner) ?? []
+            }
+            let first = collect()
+            let second = collect()
+            #expect(PostHogReplayIntegration.ViewReplay.replaysForTesting - replays == 2)
+            #expect(first == second)
+            #expect(first == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+        }
+
+        // UIKit derives subviews from sublayers, so this can't leave the records out of order. Pinned here so an OS
+        // that stops doing it shows.
+        @Test("reordering sublayers reorders the subviews, and the replay follows")
+        func reorderedSublayers() throws {
+            let tree = makeTree()
+            tree.parent.layer.insertSublayer(tree.second.layer, below: tree.first.layer)
+            #expect(tree.parent.subviews == [tree.plain, tree.second, tree.first])
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.second), ObjectIdentifier(tree.first)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a view's layer moved under another view's layer makes it that view's subview, and the replay follows")
+        func layerMovedUnderAnotherView() throws {
+            let tree = makeTree()
+            tree.plain.layer.addSublayer(tree.first.layer)
+            #expect(tree.first.superview === tree.plain)
+            #expect(tree.plain.subviews == [tree.first])
+            #expect(tree.parent.subviews == [tree.plain, tree.second])
+            let walked = try walk(tree.window)
+            #expect(walked.guardFallbacks == 0)
+            #expect(Set(walked.replay) == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        // The walk records the view under the parent's, which the guard rejects. Neither walk reaches the view then, as
+        // before the replay.
+        @Test("a view's layer moved under a plain layer leaves the view with no superview, and the parent is walked live")
+        func layerMovedUnderAPlainLayer() throws {
+            let tree = makeTree()
+            let foreign = CALayer()
+            foreign.frame = tree.parent.bounds
+            tree.parent.layer.addSublayer(foreign)
+            foreign.addSublayer(tree.first.layer)
+            #expect(tree.first.superview == nil)
+            #expect(tree.parent.subviews == [tree.plain, tree.second])
+            let walked = try walk(tree.window)
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a zero-size clipping view the mirror can't place is skipped, as the live walk skips it")
+        func zeroSizeClippingViewUnderATransform() throws {
+            let tree = makeTree()
+            tree.parent.layer.sublayerTransform = CATransform3DMakeScale(1, 1, 1.5)
+            let clipping = UIView(frame: .zero)
+            clipping.clipsToBounds = true
+            let hidden = Self.noCapture(CGRect(x: 0, y: 0, width: 50, height: 20))
+            clipping.addSubview(hidden)
+            tree.parent.addSubview(clipping)
+            let walked = try walk(tree.window)
+            #expect(walked.replays == 1)
+            #expect(walked.guardFallbacks == 0)
+            #expect(!walked.replay.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a zero-size clipping view that stops clipping after the mirror's walk is read again, so its private child is masked")
+        func zeroSizeClippingViewStopsClipping() throws {
+            let tree = makeTree()
+            tree.parent.layer.sublayerTransform = CATransform3DMakeScale(1, 1, 1.5)
+            let clipping = UIView(frame: .zero)
+            clipping.clipsToBounds = true
+            let hidden = Self.noCapture(CGRect(x: 0, y: 0, width: 50, height: 20))
+            clipping.addSubview(hidden)
+            tree.parent.addSubview(clipping)
+            let walked = try walk(tree.window, afterBuild: { clipping.clipsToBounds = false })
+            #expect(walked.live.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay.contains(ObjectIdentifier(hidden)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a subview added after the mirror's walk is found by the live walk of its superview")
+        func subviewAddedAfterTheWalk() throws {
+            let tree = makeTree()
+            let added = Self.noCapture(CGRect(x: 10, y: 160, width: 100, height: 30))
+            let walked = try walk(tree.window, afterBuild: { tree.parent.addSubview(added) })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay.contains(ObjectIdentifier(added)))
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a child record dropped from the records falls back to the live walk")
+        func droppedChildRecord() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                guard let first = try? index(of: tree.first, in: records), let plain = try? index(of: tree.plain, in: records) else { return }
+                records[plain].nextSibling = records[first].nextSibling
+            })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("child records out of order fall back to the live walk")
+        func reorderedChildRecords() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                guard let parent = try? index(of: tree.parent, in: records), let plain = try? index(of: tree.plain, in: records),
+                      let first = try? index(of: tree.first, in: records) else { return }
+                // plain, first, second becomes first, plain, second.
+                records[parent].firstChild = Int32(first)
+                records[plain].nextSibling = records[first].nextSibling
+                records[first].nextSibling = Int32(plain)
+            })
+            #expect(walked.guardFallbacks == 1)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a visible view whose record says skipped is walked live, so its mask is still collected")
+        func skippedRecordOfAVisibleView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.first), ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("a skipped record whose view is hidden in this capture stays out of the masks")
+        func skippedRecordOfAHiddenView() throws {
+            let tree = makeTree()
+            let walked = try walk(tree.window, afterBuild: { tree.first.isHidden = true }, editing: { records in
+                records[try index(of: tree.first, in: records)].walk = .skipped
+            })
+            #expect(walked.guardFallbacks == 0)
+            #expect(walked.replay == [ObjectIdentifier(tree.second)])
+            #expect(walked.replay == walked.live)
+        }
+
+        @Test("each window replays its own records, and another window's records are walked live")
+        func multipleWindows() throws {
+            let one = makeTree()
+            let other = makeTree()
+            let own = try walk(other.window)
+            #expect(own.replays == 1)
+            #expect(own.replay == own.live)
+
+            let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+            let frame = try #require(mirror.build(window: one.window, scale: 1))
+            defer { frame.release() }
+            let foreign = try walk(other.window, records: frame.viewRecords)
+            #expect(foreign.replays == 0)
+            #expect(foreign.replay == [ObjectIdentifier(other.first), ObjectIdentifier(other.second)])
+            #expect(foreign.replay == foreign.live)
         }
     }
 #endif

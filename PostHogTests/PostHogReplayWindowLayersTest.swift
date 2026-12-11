@@ -230,15 +230,16 @@
             return Scene(app: app, alert: alert, marker: marker, card: card)
         }
 
-        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture) throws
+        private func makeSut(gpu: Bool, mask: Bool = false, mirror: PostHogGPUMirrorCapture,
+                             lifecycle: MockApplicationLifecyclePublisher = MockApplicationLifecyclePublisher()) throws
             -> (PostHogSDK, PostHogReplayIntegration, ReplaySnapshots)
         {
+            DI.main.appLifecyclePublisher = lifecycle
             let (sut, integration, snapshots) = try makeScreenshotReplaySut {
                 $0.captureMethod = gpu ? .gpu : .standard
                 $0.maskAllTextInputs = mask
             }
             integration.gpuMirror = mirror
-            DI.main.appLifecyclePublisher = MockApplicationLifecyclePublisher()
             // drawHierarchy draws nothing in this hostless bundle.
             PostHogReplayIntegration.screenshotRendererForTesting = .presentationTree
             return (sut, integration, snapshots)
@@ -295,6 +296,28 @@
             #expect(!mirror.hasAttachedFrameForTesting)
         }
 
+        @Test("a layer whose queued encode the background drain skipped uploads no frame, falls back to nothing and frees the slot")
+        func drainedEncodeEndsLayeredCapture() async throws {
+            let mirror = try makeMirror()
+            let lifecycle = MockApplicationLifecyclePublisher()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror, lifecycle: lifecycle)
+            defer { close(sut) }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+            CATransaction.flush()
+
+            await startCaptureThenBackground(lifecycle) {
+                integration.startScreenshotCapture(window: scene.alert, screenName: nil, postHog: sut)
+            }
+
+            await waitForCaptureToFinish(integration)
+            #expect(snapshots.fullSnapshots.isEmpty)
+            #expect(snapshots.screenshots.isEmpty)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
         @Test("the app window under the alert is masked as configured", arguments: [false, true], [false, true])
         func baseMaskedPerConfig(gpu: Bool, mask: Bool) async throws {
             let mirror = try makeMirror()
@@ -337,6 +360,32 @@
             #expect(dimmed.alpha > 0 && dimmed.alpha < 255, "\(dimmed)")
             let card = upper[Int(scene.card.frame.midX), Int(scene.card.frame.midY)]
             #expect(card.alpha == 255 && card.green > 200 && card.red < 60, "\(card)")
+        }
+
+        @Test("two window layers of one size, rendered through one cached renderer, each show their own window")
+        func sameSizeLayersKeepTheirOwnPixels() async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror)
+            defer { close(sut) }
+            let scene = makeScene()
+            defer { scene.close() }
+            try #require(scene.app.bounds.size == scene.alert.bounds.size)
+            await prewarm(mirror, scene)
+
+            await capture(scene, integration, sut)
+
+            let wireframes = try #require(snapshots.fullSnapshots.first)
+            try #require(wireframes.count == 2)
+            let base = try pixels(wireframes[0]), upper = try pixels(wireframes[1])
+            let isMarker = { (pixel: RGBA) in pixel.blue > 200 && pixel.red < 60 && pixel.green < 60 }
+            let isCard = { (pixel: RGBA) in pixel.alpha == 255 && pixel.green > 200 && pixel.red < 60 }
+            let marker = (x: Int(scene.marker.frame.midX), y: Int(scene.marker.frame.midY))
+            let card = (x: Int(scene.card.frame.midX), y: Int(scene.card.frame.midY))
+            #expect(isMarker(base[marker.x, marker.y]), "\(base[marker.x, marker.y])")
+            #expect(!isCard(base[card.x, card.y]), "\(base[card.x, card.y])")
+            #expect(isCard(upper[card.x, card.y]), "\(upper[card.x, card.y])")
+            #expect(!isMarker(upper[marker.x, marker.y]), "\(upper[marker.x, marker.y])")
+            #expect(!mirror.hasAttachedFrameForTesting)
         }
 
         @Test("a change in the app window alone sends a new frame; no change sends nothing", arguments: [false, true])
@@ -550,6 +599,30 @@
             let wireframes = try #require(snapshots.fullSnapshots.first)
             #expect(snapshots.fullSnapshots.count == 1)
             #expect(wireframes.count == 2)
+            #expect(!integration.isScreenshotRenderInFlightForTesting)
+            #expect(!mirror.hasAttachedFrameForTesting)
+        }
+
+        @Test("a layer whose render fails falls back to the default path for the whole frame, unless the app went to the background meanwhile",
+              arguments: [false, true])
+        func failedEncodeFallsBack(backgrounded: Bool) async throws {
+            let mirror = try makeMirror()
+            let (sut, integration, snapshots) = try makeSut(gpu: true, mirror: mirror)
+            defer { close(sut) }
+            let lifecycle = try #require(DI.main.appLifecyclePublisher as? MockApplicationLifecyclePublisher)
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                DispatchQueue.main.sync { lifecycle.isInBackground = backgrounded }
+                return false
+            }
+            defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
+            let scene = makeScene()
+            defer { scene.close() }
+            await prewarm(mirror, scene)
+
+            await capture(scene, integration, sut)
+
+            #expect(snapshots.fullSnapshots.count == (backgrounded ? 0 : 1))
+            #expect(snapshots.fullSnapshots.first?.count ?? 2 == 2)
             #expect(!integration.isScreenshotRenderInFlightForTesting)
             #expect(!mirror.hasAttachedFrameForTesting)
         }

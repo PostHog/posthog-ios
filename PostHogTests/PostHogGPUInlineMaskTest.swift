@@ -160,7 +160,8 @@
 
             let result = try await captureStars(fixture)
             let pixels = try expectFullyMasked(result)
-            #expect(result.inlineRegionCount == 2)
+            // The fields, and the empty field's placeholder label, which the walk reaches through the field's subviews.
+            #expect(result.inlineRegionCount == 3)
             #expect(pixels.count(in: secure.frame, where: Self.isStar) > 20)
             #expect(pixels.count(in: empty.frame, where: Self.isStar) > 20)
         }
@@ -1985,6 +1986,263 @@
             mask.waitForTextDrawsForTesting()
             #expect(mask.textDrawsForTesting == 6)
             #expect(mask.textCacheEntryCountForTesting == 4)
+        }
+    }
+    /// `PrivateLayerKey.changedValue(in:)` skips the KVC read when `shouldArchiveValue(forKey:)` says the layer doesn't
+    /// hold the key. Pins, on the OS the tests run on, that the skip never hides a value that differs from the default.
+    @Suite("Replay GPU mirror private layer keys", .serialized)
+    @MainActor
+    struct PostHogPrivateLayerKeyArchiveTest {
+        private static let names = ["cornerRadii", "contentsTransform", "contentsMultiplyColor", "contentsSwizzle"]
+
+        private struct Key {
+            let name: String
+            let key: PostHogGPUMirrorCapture.PrivateLayerKey
+            let defaultValue: NSObject?
+        }
+
+        private func keys() throws -> [Key] {
+            let keys = Self.names.compactMap { name in
+                PostHogGPUMirrorCapture.PrivateLayerKey(name).map { Key(name: name, key: $0, defaultValue: CALayer().value(forKey: name) as? NSObject) }
+            }
+            try #require(!keys.isEmpty)
+            return keys
+        }
+
+        /// Checks every key on `layer`: the pre-filtered read finds exactly what a plain KVC read finds. Returns the
+        /// names of the keys whose value differs from the default.
+        @discardableResult
+        private func expectSameAsPlainRead(_ layer: CALayer, _ keys: [Key], _ context: String) -> Set<String> {
+            var changed: Set<String> = []
+            for key in keys {
+                let value = layer.value(forKey: key.name) as? NSObject
+                let differs = value.map { !$0.isEqual(key.defaultValue) } ?? false
+                let filtered = key.key.changedValue(in: layer) != nil
+                #expect(filtered == differs, "\(key.name) on \(type(of: layer)) \(context): pre-filtered \(filtered), plain read \(differs)")
+                if differs { changed.insert(key.name) }
+            }
+            return changed
+        }
+
+        private func expectSameAsPlainRead(tree root: CALayer, _ keys: [Key], _ context: String) {
+            expectSameAsPlainRead(root, keys, context + " model")
+            if PostHogGPUMirrorCapture.isPresentationSafe(type(of: root)), let presentation = root.presentation() {
+                expectSameAsPlainRead(presentation, keys, context + " presentation")
+            }
+            for sublayer in root.sublayers ?? [] {
+                expectSameAsPlainRead(tree: sublayer, keys, context)
+            }
+        }
+
+        /// A value of the default's type that differs from it.
+        private func nonDefaultValue(for key: Key) throws -> NSObject {
+            switch key.defaultValue {
+            case nil:
+                return unsafeBitCast(UIColor.red.cgColor, to: NSObject.self)
+            case let string as NSString:
+                return (string as String) == "AAAA" ? "RGBA" as NSString : "AAAA" as NSString
+            case let value as NSValue:
+                var size = 0
+                var alignment = 0
+                NSGetSizeAndAlignment(value.objCType, &size, &alignment)
+                var bytes = [UInt8](repeating: 0, count: size)
+                value.getValue(&bytes, size: size)
+                bytes.withUnsafeMutableBytes { raw in
+                    for index in 0 ..< size / 8 {
+                        raw.storeBytes(of: 7.0 + Double(index), toByteOffset: index * 8, as: Double.self)
+                    }
+                }
+                return NSValue(bytes: bytes, objCType: value.objCType)
+            case let other? where CFGetTypeID(other) == CGColor.typeID:
+                return unsafeBitCast(UIColor.red.cgColor, to: NSObject.self)
+            case let other?:
+                throw NonDefaultValueUnknown(name: key.name, defaultValue: other)
+            }
+        }
+
+        private struct NonDefaultValueUnknown: Error {
+            let name: String
+            let defaultValue: NSObject
+        }
+
+        private func freshLayers() -> [CALayer] {
+            [CALayer(), CAShapeLayer(), CATextLayer(), CAGradientLayer()]
+        }
+
+        @Test("Layers with each key unset, set, reset, and set to its default, as models and as presentations mid-animation")
+        func syntheticLayers() async throws {
+            let keys = try keys()
+            for layer in freshLayers() {
+                #expect(expectSameAsPlainRead(layer, keys, "fresh").isEmpty)
+            }
+            for key in keys {
+                let value = try nonDefaultValue(for: key)
+                for layer in freshLayers() {
+                    layer.setValue(value, forKey: key.name)
+                    #expect(expectSameAsPlainRead(layer, keys, "set \(key.name)") == [key.name])
+                    layer.setValue(key.defaultValue, forKey: key.name)
+                    expectSameAsPlainRead(layer, keys, "reset \(key.name)")
+                }
+                for layer in freshLayers() {
+                    layer.setValue(key.defaultValue, forKey: key.name)
+                    expectSameAsPlainRead(layer, keys, "set \(key.name) to its default")
+                }
+            }
+
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+            window.isHidden = false
+            defer { window.isHidden = true }
+            for key in keys {
+                let value = try nonDefaultValue(for: key)
+                for layer in freshLayers() {
+                    layer.frame = CGRect(x: 10, y: 10, width: 100, height: 100)
+                    window.layer.addSublayer(layer)
+                    CATransaction.flush()
+                    let animation = CABasicAnimation(keyPath: "opacity")
+                    animation.fromValue = 1
+                    animation.toValue = 0.5
+                    animation.duration = 30
+                    layer.add(animation, forKey: "fade")
+                    CATransaction.flush()
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                    layer.setValue(value, forKey: key.name)
+                    expectSameAsPlainRead(tree: layer, keys, "set \(key.name) uncommitted")
+                    CATransaction.flush()
+                    expectSameAsPlainRead(tree: layer, keys, "set \(key.name)")
+                    layer.setValue(key.defaultValue, forKey: key.name)
+                    CATransaction.flush()
+                    expectSameAsPlainRead(tree: layer, keys, "reset \(key.name)")
+                    layer.removeAllAnimations()
+                    layer.removeFromSuperlayer()
+                }
+            }
+        }
+
+        @Test("UIKit and SwiftUI layers, as models and as presentations")
+        func systemLayers() async throws {
+            let keys = try keys()
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+            window.backgroundColor = .white
+            window.isHidden = false
+            defer { window.isHidden = true }
+            let photo = try #require(PostHogGraphicsImageRenderer(size: CGSize(width: 40, height: 40), scale: 2).image { context in
+                context.setFillColor(UIColor.blue.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+            })
+            let cgPhoto = try #require(photo.cgImage)
+            let label = UILabel()
+            label.text = "Hello"
+            let toggle = UISwitch()
+            toggle.isOn = true
+            let field = UITextField()
+            field.borderStyle = .roundedRect
+            field.text = "text"
+            let symbol = UIImageView(image: UIImage(systemName: "star.fill"))
+            symbol.tintColor = .systemPink
+            let template = UIImageView(image: photo.withRenderingMode(.alwaysTemplate))
+            template.tintColor = .systemGreen
+            let rounded = UIView()
+            rounded.backgroundColor = .orange
+            rounded.layer.cornerRadius = 12
+            var capsule = UIButton.Configuration.borderedProminent()
+            capsule.cornerStyle = .capsule
+            capsule.title = "Capsule"
+            var views: [UIView] = [
+                label, toggle, field, symbol, template, rounded,
+                UIButton(configuration: .filled(), primaryAction: UIAction(title: "Tap") { _ in }),
+                UIButton(configuration: capsule),
+                UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial)),
+                UIImageView(image: photo),
+                UIImageView(image: UIImage(cgImage: cgPhoto, scale: 2, orientation: .upMirrored)),
+                UIImageView(image: UIImage(cgImage: cgPhoto, scale: 2, orientation: .right)),
+                UIHostingController(rootView: VStack(spacing: 8) {
+                    Text("SwiftUI text")
+                    Image(systemName: "heart.fill").foregroundColor(.red)
+                    Text("blurred").blur(radius: 3)
+                    RoundedRectangle(cornerRadius: 10).fill(Color.green).frame(width: 60, height: 30)
+                    Capsule().fill(Color.blue).frame(width: 60, height: 20)
+                }).view,
+            ]
+            #if compiler(>=6.2)
+                if #available(iOS 26.0, *) {
+                    let configured = UIView()
+                    configured.backgroundColor = .purple
+                    configured.cornerConfiguration = .corners(radius: 14)
+                    views.append(configured)
+                }
+            #endif
+            for (index, view) in views.enumerated() {
+                view.frame = CGRect(x: 10 + CGFloat(index % 3) * 130, y: 40 + CGFloat(index / 3) * 70, width: 120, height: 60)
+                window.addSubview(view)
+            }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            try await Task.sleep(nanoseconds: 300_000_000)
+            expectSameAsPlainRead(tree: window.layer, keys, "at rest")
+
+            toggle.setOn(false, animated: true)
+            CATransaction.flush()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            expectSameAsPlainRead(tree: toggle.layer, keys, "switch animating")
+        }
+    }
+    /// The GPU mirror keeps a shape layer's path without copying it: CAShapeLayer stores its own immutable copy.
+    @Suite("Replay GPU mirror shape layer paths", .serialized)
+    @MainActor
+    struct PostHogShapePathImmutabilityTest {
+        @Test("The setter stores its own copy, which later changes to the path set don't reach, and the getter returns it each time")
+        func setterStoresItsOwnCopy() throws {
+            let mutable = CGMutablePath()
+            mutable.addRect(CGRect(x: 0, y: 0, width: 10, height: 10))
+            let bezier = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 10, height: 10))
+            let cases: [(String, CGPath, () -> Void)] = [
+                ("CGMutablePath", mutable, { mutable.addRect(CGRect(x: 0, y: 0, width: 50, height: 50)) }),
+                ("CGPath(rect:)", CGPath(rect: CGRect(x: 0, y: 0, width: 10, height: 10), transform: nil), {}),
+                ("UIBezierPath.cgPath", bezier.cgPath, { bezier.append(UIBezierPath(rect: CGRect(x: 0, y: 0, width: 50, height: 50))) }),
+            ]
+            for (name, path, mutate) in cases {
+                let shape = CAShapeLayer()
+                shape.path = path
+                let stored = try #require(shape.path)
+                #expect(stored !== path, "\(name): the layer keeps the path it was given")
+                #expect(shape.path === stored, "\(name): the getter returns a different path each time")
+                let before = stored.boundingBox
+                mutate()
+                #expect(shape.path === stored)
+                #expect(stored.boundingBox == before, "\(name): changing the path set changed the stored one")
+            }
+            #expect(mutable.boundingBox != CGRect(x: 0, y: 0, width: 10, height: 10))
+        }
+
+        @Test("A presentation shares its model's path")
+        func presentationSharesTheModelPath() async throws {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+            window.isHidden = false
+            defer { window.isHidden = true }
+            let shape = CAShapeLayer()
+            shape.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+            shape.path = CGPath(ellipseIn: shape.bounds, transform: nil)
+            window.layer.addSublayer(shape)
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            let views: [UIView] = [UISwitch(), spinner, UIProgressView(progressViewStyle: .default), UISegmentedControl(items: ["a", "b"])]
+            for (index, view) in views.enumerated() {
+                view.frame = CGRect(x: 10, y: 100 + CGFloat(index) * 60, width: 120, height: 40)
+                window.addSubview(view)
+            }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            var presented = 0
+            func visit(_ layer: CALayer) {
+                if let shape = layer as? CAShapeLayer, let path = shape.path, let presentation = shape.presentation() {
+                    presented += 1
+                    #expect(presentation.path === path, "\(type(of: shape)) under \(String(describing: shape.superlayer?.delegate))")
+                }
+                layer.sublayers?.forEach(visit)
+            }
+            visit(window.layer)
+            #expect(presented > 0)
         }
     }
 #endif

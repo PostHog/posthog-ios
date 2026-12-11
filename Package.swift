@@ -12,6 +12,12 @@ let package = Package(
             name: "PostHog",
             targets: ["PostHog"]
         ),
+        // AI observability for Apple Foundation Models. Needs Xcode 27 (Swift 6.4) and iOS 27+ at
+        // runtime; with older toolchains the module builds empty.
+        .library(
+            name: "PostHogAI",
+            targets: ["PostHogAI"]
+        ),
     ],
     traits: [
         .trait(
@@ -49,6 +55,11 @@ let package = Package(
             resources: [
                 .copy("Resources/PrivacyInfo.xcprivacy"),
             ]
+        ),
+        .target(
+            name: "PostHogAI",
+            dependencies: ["PostHog"],
+            path: "PostHogAI"
         ),
         .target(
             name: "PostHogObjCExceptionSupport",
@@ -116,6 +127,15 @@ let package = Package(
             resources: [
                 .process("Resources"),
             ]
+        ),
+        .testTarget(
+            name: "PostHogAITests",
+            dependencies: [
+                "PostHogAI",
+                "OHHTTPStubs",
+                .product(name: "OHHTTPStubsSwift", package: "OHHTTPStubs"),
+            ],
+            path: "PostHogAITests"
         ),
         // Compiles in Swift 6 language mode to check the public API the way a Swift 6 app sees it.
         .testTarget(

@@ -1,5 +1,6 @@
 module PostHogObjCExceptionSupport {
   header "../../ObjCExceptionSupport/PHObjCExceptionCatcher.h"
   header "../../ObjCExceptionSupport/PHURLSessionTaskSafeAccess.h"
+  header "../../ObjCExceptionSupport/PHLayerSafeAccess.h"
   export *
 }

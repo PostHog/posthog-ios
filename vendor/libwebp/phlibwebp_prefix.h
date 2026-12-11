@@ -455,5 +455,7 @@
 #define VP8YuvToRgb56532_SSE2                         PHVP8YuvToRgb56532_SSE2
 #define VP8YuvToRgba32_SSE2                           PHVP8YuvToRgba32_SSE2
 #define VP8YuvToRgba444432_SSE2                       PHVP8YuvToRgba444432_SSE2
+#define VP8YuvToBgr32_SSE41                           PHVP8YuvToBgr32_SSE41
+#define VP8YuvToRgb32_SSE41                           PHVP8YuvToRgb32_SSE41
 
 #endif  // PHLIBWEBP_PREFIX_H_

@@ -1,5 +1,6 @@
 #if os(iOS)
     import Foundation
+    import UIKit
     @_spi(PostHogInternal) @testable import PostHog
     import Testing
 
@@ -36,11 +37,25 @@
             try #require(finished.wait(timeout: .now() + 5) == .success)
         }
 
-        /// The publisher reads its pause state off the app lifecycle publisher, which is the only way a
-        /// test can drive it.
+        /// Moves the lifecycle the way UIKit would: the live state changes, then the notification fires.
         @MainActor
         private func sendLifecycle(background: Bool) {
             mockLifecycle.isInBackground = background
+            if background {
+                mockLifecycle.simulateAppDidEnterBackground()
+            } else {
+                mockLifecycle.simulateAppDidBecomeActive()
+            }
+        }
+
+        /// Runs whole cycles synchronously, so the real run loop cannot add cycles to the count.
+        @MainActor
+        private func runCycles(_ sut: ApplicationRunLoopPublisher, _ count: Int) {
+            for _ in 0 ..< count {
+                sut.simulateActivity(.afterWaiting)
+                sut.simulateActivity(.beforeWaiting)
+                sut.simulateActivity(.exit)
+            }
         }
 
         @MainActor
@@ -144,6 +159,157 @@
                 await settle()
                 #expect(count > paused)
             }
+        }
+
+        @MainActor
+        @Test("a publisher installed while backgrounded is paused at once")
+        func installWhileBackgroundedIsPaused() throws {
+            mockLifecycle.isInBackground = true
+            defer { mockLifecycle.isInBackground = false }
+            let sut = ApplicationRunLoopPublisher()
+            let token = sut.onOpportunity.subscribe(throttle: 0, trailing: true) {}
+            defer { withExtendedLifetime(token) {} }
+            try #require(sut.isObserving)
+
+            runCycles(sut, 5)
+            #expect(sut.emittedOpportunities == 0)
+
+            sendLifecycle(background: false)
+            runCycles(sut, 4)
+            #expect(sut.emittedOpportunities == 4)
+        }
+
+        @MainActor
+        @Test("no opportunity is emitted between entering the background and becoming active")
+        func backgroundTransitionsGateOpportunities() throws {
+            let sut = ApplicationRunLoopPublisher()
+            let token = sut.onOpportunity.subscribe(throttle: 0, trailing: true) {}
+            defer { withExtendedLifetime(token) {} }
+            defer { sendLifecycle(background: false) }
+
+            runCycles(sut, 3)
+            sendLifecycle(background: true)
+            runCycles(sut, 4)
+            #expect(sut.emittedOpportunities == 3)
+
+            sendLifecycle(background: false)
+            runCycles(sut, 2)
+            #expect(sut.emittedOpportunities == 5)
+        }
+
+        @MainActor
+        @Test("a reinstall reads the state again instead of trusting what it saw before the uninstall")
+        func reinstallReseedsBackgroundState() throws {
+            let sut = ApplicationRunLoopPublisher()
+            var token: RegistrationToken? = sut.onOpportunity.subscribe(throttle: 0, trailing: true) {}
+            #expect(token != nil)
+            try #require(mockLifecycle.onDidEnterBackground.subscriberCount == 1)
+            token = nil
+            try #require(!sut.isObserving)
+            #expect(mockLifecycle.onDidEnterBackground.subscriberCount == 0)
+            #expect(mockLifecycle.onDidBecomeActive.subscriberCount == 0)
+
+            // Backgrounded while nothing listened, so only the reinstall's own read can see it.
+            sendLifecycle(background: true)
+            defer { sendLifecycle(background: false) }
+            token = sut.onOpportunity.subscribe(throttle: 0, trailing: true) {}
+            defer { withExtendedLifetime(token) {} }
+            runCycles(sut, 3)
+            #expect(sut.emittedOpportunities == 0)
+
+            sendLifecycle(background: false)
+            runCycles(sut, 3)
+            #expect(sut.emittedOpportunities == 3)
+        }
+
+        /// The real lifecycle publisher on a private notification center, with a scripted UIKit state, so a
+        /// test drives the same notification path UIKit does.
+        @MainActor
+        private final class LiveLifecycle {
+            let center = NotificationCenter()
+            var state: UIApplication.State?
+            private(set) var stateReads = 0
+            private(set) lazy var publisher = ApplicationLifecyclePublisher(notificationCenter: center) { [unowned self] in
+                stateReads += 1
+                return state
+            }
+
+            init(state: UIApplication.State?) {
+                self.state = state
+            }
+
+            func post(_ name: Notification.Name, state: UIApplication.State?) {
+                self.state = state
+                center.post(name: name, object: nil)
+            }
+        }
+
+        @MainActor
+        private func installOnLiveLifecycle(_ live: LiveLifecycle) async -> (ApplicationRunLoopPublisher, RegistrationToken) {
+            DI.main.appLifecyclePublisher = live.publisher
+            let sut = ApplicationRunLoopPublisher()
+            let token = sut.onOpportunity.subscribe(throttle: 0, trailing: true) {}
+            await drainMain()
+            return (sut, token)
+        }
+
+        @MainActor
+        @Test("UIApplication state is read once at install, never per cycle")
+        func applicationStateIsNotReadPerCycle() async throws {
+            let live = LiveLifecycle(state: .active)
+            defer { DI.main.appLifecyclePublisher = mockLifecycle }
+            let (sut, token) = await installOnLiveLifecycle(live)
+            defer { withExtendedLifetime(token) {} }
+            #expect(live.stateReads == 1)
+            let emittedBefore = sut.emittedOpportunities
+
+            runCycles(sut, 40)
+            live.post(UIApplication.didEnterBackgroundNotification, state: .background)
+            runCycles(sut, 40)
+            live.post(UIApplication.didBecomeActiveNotification, state: .active)
+            runCycles(sut, 10)
+
+            #expect(sut.emittedOpportunities - emittedBefore == 50)
+            #expect(live.stateReads == 1)
+        }
+
+        /// A background launch (silent push, background fetch) posts no didEnterBackground, and an SDK set up
+        /// in a SwiftUI `App.init` installs before UIKit creates the app, when the state cannot be read.
+        @MainActor
+        @Test("a background launch is paused once the app finishes launching")
+        func backgroundLaunchPausesAfterLaunch() async throws {
+            let live = LiveLifecycle(state: nil)
+            defer { DI.main.appLifecyclePublisher = mockLifecycle }
+            let (sut, token) = await installOnLiveLifecycle(live)
+            defer { withExtendedLifetime(token) {} }
+            let emittedBefore = sut.emittedOpportunities
+
+            live.post(UIApplication.didFinishLaunchingNotification, state: .background)
+            runCycles(sut, 5)
+
+            #expect(sut.emittedOpportunities == emittedBefore)
+        }
+
+        @MainActor
+        @Test("opportunities resume when the app becomes active, not when it enters the foreground")
+        func resumesOnBecomeActiveNotWillEnterForeground() async throws {
+            let live = LiveLifecycle(state: .active)
+            defer { DI.main.appLifecyclePublisher = mockLifecycle }
+            let (sut, token) = await installOnLiveLifecycle(live)
+            defer { withExtendedLifetime(token) {} }
+            let emittedBefore = sut.emittedOpportunities
+
+            live.post(UIApplication.didEnterBackgroundNotification, state: .background)
+            runCycles(sut, 3)
+            #expect(sut.emittedOpportunities == emittedBefore)
+
+            live.post(UIApplication.willEnterForegroundNotification, state: .inactive)
+            runCycles(sut, 3)
+            #expect(sut.emittedOpportunities == emittedBefore)
+
+            live.post(UIApplication.didBecomeActiveNotification, state: .active)
+            runCycles(sut, 3)
+            #expect(sut.emittedOpportunities == emittedBefore + 3)
         }
 
         @MainActor

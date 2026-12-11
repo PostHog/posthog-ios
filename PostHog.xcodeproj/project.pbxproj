@@ -78,6 +78,8 @@
 		3AC745C6296D6FE60025C109 /* PostHog.h in Headers */ = {isa = PBXBuildFile; fileRef = 3AC745B8296D6FE60025C109 /* PostHog.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E1A0B0063A0B000100000001 /* PHURLSessionTaskSafeAccess.h in Headers */ = {isa = PBXBuildFile; fileRef = E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		E1A0B0013A0B000100000001 /* PHURLSessionTaskSafeAccess.m in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */; };
+		E1A0B0073A0B000100000001 /* PHLayerSafeAccess.h in Headers */ = {isa = PBXBuildFile; fileRef = E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */; settings = {ATTRIBUTES = (Private, ); }; };
+		E1A0B00A3A0B000100000001 /* PHLayerSafeAccess.m in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */; };
 		3AE3FB2C2991320300AFFC18 /* Api.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB2B2991320300AFFC18 /* Api.swift */; };
 		3AE3FB332991388500AFFC18 /* PostHogQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB322991388500AFFC18 /* PostHogQueue.swift */; };
 		3AE3FB37299162EA00AFFC18 /* PostHogApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE3FB36299162EA00AFFC18 /* PostHogApi.swift */; };
@@ -159,6 +161,7 @@
 		69ED1AB62C90711D00FE7A91 /* PostHogSDKPersonProfilesTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69ED1AB52C90711D00FE7A91 /* PostHogSDKPersonProfilesTest.swift */; };
 		69EE82BA2BA9C50400EB9542 /* PostHogReplayIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69EE82B92BA9C50400EB9542 /* PostHogReplayIntegration.swift */; };
 		C0FFEE832FA000020000E001 /* PostHogReplayCaptureBackoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE832FA000020000E002 /* PostHogReplayCaptureBackoff.swift */; };
+		C0FFEE852FB000010000F001 /* PostHogFrameAlignedStarter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE852FB000010000F002 /* PostHogFrameAlignedStarter.swift */; };
 		69EE82BC2BA9C53000EB9542 /* PostHogSessionReplayConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69EE82BB2BA9C53000EB9542 /* PostHogSessionReplayConfig.swift */; };
 		69EE82CE2BAAC76000EB9542 /* ViewTreeSnapshotStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69EE82CD2BAAC76000EB9542 /* ViewTreeSnapshotStatus.swift */; };
 		69F23A782BB30991001194F6 /* NetworkSample.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69F23A772BB30991001194F6 /* NetworkSample.swift */; };
@@ -177,10 +180,14 @@
 		C0FFEE002F8000010000C002 /* PostHogPresentationCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE002F8000010000C001 /* PostHogPresentationCover.swift */; };
 		D6C0A7002F8000010000C004 /* PostHogGlassStandIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C003 /* PostHogGlassStandIn.swift */; };
 		D6C0A7002F8000010000C006 /* PostHogPortalSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C005 /* PostHogPortalSource.swift */; };
+		D6C0A7002F8000010000C012 /* PostHogMirrorNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */; };
 		D6C0A7002F8000010000C008 /* PostHogInlineMask.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */; };
 		D6C0A7002F8000010000C0B2 /* PostHogInlineMaskExtent.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */; };
+		D6C0A7002F8000010000C0C2 /* PostHogMaskWalkClassKinds.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */; };
 		D6C0A7002F8000010000C00A /* PostHogGPUMirrorTarget.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */; };
 		D6C0A7002F8000010000C002 /* PostHogGPUMirrorCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C001 /* PostHogGPUMirrorCapture.swift */; };
+		D6C0A7002F8000010007D1B1 /* PostHogGPUMirrorCapture+Support.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010007D1B2 /* PostHogGPUMirrorCapture+Support.swift */; };
+		D6C0A7002F80000100B4C151 /* PostHogLayerCandidateRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F80000100B4C051 /* PostHogLayerCandidateRecorder.swift */; };
 		69F5181A2BAC81FC00F52C14 /* UITextInputTraits+Util.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69F518192BAC81FC00F52C14 /* UITextInputTraits+Util.swift */; };
 		69F518382BB2BA0100F52C14 /* PostHogSwizzler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69F518372BB2BA0100F52C14 /* PostHogSwizzler.swift */; };
 		56061CE612D20303BC7F7E0E /* PushNotificationPublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174C3A4BC40DB1C70B84B25E /* PushNotificationPublisher.swift */; };
@@ -335,6 +342,7 @@
 		DA4FFB192DA93C78006BAEEA /* PostHogReplayScreenshotDedupTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4FFB182DA93C78006BAEEA /* PostHogReplayScreenshotDedupTest.swift */; };
 		C0FFEE832FA000030000E101 /* PostHogReplayWindowLayersTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE832FA000030000E102 /* PostHogReplayWindowLayersTest.swift */; };
 		C0FFEE812F9000010000D003 /* ApplicationRunLoopPublisherTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE812F9000010000D004 /* ApplicationRunLoopPublisherTest.swift */; };
+		C0FFEE852FB000010000F003 /* PostHogFrameAlignedStarterTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE852FB000010000F004 /* PostHogFrameAlignedStarterTest.swift */; };
 		8FC3C1EC874C8CDACB2620CF /* ApplicationEventPublisherTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4260E61F906506EF8C172CF /* ApplicationEventPublisherTest.swift */; };
 		C0FFEE812F9000030000D003 /* PostHogSurveysRunLoopTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE812F9000030000D004 /* PostHogSurveysRunLoopTest.swift */; };
 		EA5700012DA93C78006BAEEA /* PostHogReplayCaptureTouchesTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA5700022DA93C78006BAEEA /* PostHogReplayCaptureTouchesTest.swift */; };
@@ -362,6 +370,7 @@
 		DA578E9C2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA578E9B2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift */; };
 		C0FFEE842FA000030000E001 /* DrainMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE842FA000030000E002 /* DrainMain.swift */; };
 		C08700012E00000100000870 /* PostHogReplayCameraTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C08700022E00000100000870 /* PostHogReplayCameraTest.swift */; };
+		C11550012E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */; };
 		C0870A012E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */; };
 		C0A1E0DA7E57000000000A01 /* PostHogClearedContentMaskingTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */; };
 		C0A1E0DA7E57000000000C01 /* PostHogAppLayerPresentationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */; };
@@ -370,6 +379,7 @@
 		D6C0A7012E00000100000870 /* PostHogGPUCaptureTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7022E00000100000870 /* PostHogGPUCaptureTest.swift */; };
 		D6C0A7012E00000100000871 /* PostHogGPUInlineMaskTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7022E00000100000871 /* PostHogGPUInlineMaskTest.swift */; };
 		D6C0A7012E00000100000872 /* PostHogGPUSwiftUIMaskTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7022E00000100000872 /* PostHogGPUSwiftUIMaskTest.swift */; };
+		D6C0A7002F8000010000C016 /* PostHogMirrorNodeConvertTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7002F8000010000C015 /* PostHogMirrorNodeConvertTest.swift */; };
 		D6C0A7012E00000100000873 /* PostHogGPUReactNativeMaskTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C0A7022E00000100000873 /* PostHogGPUReactNativeMaskTest.swift */; };
 		C02440012E00000100000244 /* PostHogViewControllerTraversalTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C02440022E00000100000244 /* PostHogViewControllerTraversalTest.swift */; };
 		DA578E9E2D6858BA00B3A56C /* PostHogScreenViewIntegrationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA578E9D2D6858B200B3A56C /* PostHogScreenViewIntegrationTest.swift */; };
@@ -962,6 +972,8 @@
 		3AC745BF296D6FE60025C109 /* PostHogTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PostHogTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PHURLSessionTaskSafeAccess.h; sourceTree = "<group>"; };
 		E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PHURLSessionTaskSafeAccess.m; sourceTree = "<group>"; };
+		E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PHLayerSafeAccess.h; sourceTree = "<group>"; };
+		E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PHLayerSafeAccess.m; sourceTree = "<group>"; };
 		3AE3FB2B2991320300AFFC18 /* Api.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Api.swift; sourceTree = "<group>"; };
 		3AE3FB322991388500AFFC18 /* PostHogQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogQueue.swift; sourceTree = "<group>"; };
 		3AE3FB36299162EA00AFFC18 /* PostHogApi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogApi.swift; sourceTree = "<group>"; };
@@ -1066,6 +1078,7 @@
 		69ED1AB52C90711D00FE7A91 /* PostHogSDKPersonProfilesTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSDKPersonProfilesTest.swift; sourceTree = "<group>"; };
 		69EE82B92BA9C50400EB9542 /* PostHogReplayIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayIntegration.swift; sourceTree = "<group>"; };
 		C0FFEE832FA000020000E002 /* PostHogReplayCaptureBackoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayCaptureBackoff.swift; sourceTree = "<group>"; };
+		C0FFEE852FB000010000F002 /* PostHogFrameAlignedStarter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFrameAlignedStarter.swift; sourceTree = "<group>"; };
 		69EE82BB2BA9C53000EB9542 /* PostHogSessionReplayConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSessionReplayConfig.swift; sourceTree = "<group>"; };
 		69EE82CD2BAAC76000EB9542 /* ViewTreeSnapshotStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewTreeSnapshotStatus.swift; sourceTree = "<group>"; };
 		69F23A772BB30991001194F6 /* NetworkSample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkSample.swift; sourceTree = "<group>"; };
@@ -1086,10 +1099,14 @@
 		C0FFEE002F8000010000C001 /* PostHogPresentationCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogPresentationCover.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C003 /* PostHogGlassStandIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGlassStandIn.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C005 /* PostHogPortalSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogPortalSource.swift; sourceTree = "<group>"; };
+		D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMirrorNode.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogInlineMask.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogInlineMaskExtent.swift; sourceTree = "<group>"; };
+		D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMaskWalkClassKinds.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUMirrorTarget.swift; sourceTree = "<group>"; };
 		D6C0A7002F8000010000C001 /* PostHogGPUMirrorCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUMirrorCapture.swift; sourceTree = "<group>"; };
+		D6C0A7002F8000010007D1B2 /* PostHogGPUMirrorCapture+Support.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PostHogGPUMirrorCapture+Support.swift"; sourceTree = "<group>"; };
+		D6C0A7002F80000100B4C051 /* PostHogLayerCandidateRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogLayerCandidateRecorder.swift; sourceTree = "<group>"; };
 		69F518192BAC81FC00F52C14 /* UITextInputTraits+Util.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UITextInputTraits+Util.swift"; sourceTree = "<group>"; };
 		69F518372BB2BA0100F52C14 /* PostHogSwizzler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSwizzler.swift; sourceTree = "<group>"; };
 		174C3A4BC40DB1C70B84B25E /* PushNotificationPublisher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationPublisher.swift; sourceTree = "<group>"; };
@@ -1223,6 +1240,7 @@
 		DA4FFB182DA93C78006BAEEA /* PostHogReplayScreenshotDedupTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayScreenshotDedupTest.swift; sourceTree = "<group>"; };
 		C0FFEE832FA000030000E102 /* PostHogReplayWindowLayersTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayWindowLayersTest.swift; sourceTree = "<group>"; };
 		C0FFEE812F9000010000D004 /* ApplicationRunLoopPublisherTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationRunLoopPublisherTest.swift; sourceTree = "<group>"; };
+		C0FFEE852FB000010000F004 /* PostHogFrameAlignedStarterTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFrameAlignedStarterTest.swift; sourceTree = "<group>"; };
 		D4260E61F906506EF8C172CF /* ApplicationEventPublisherTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationEventPublisherTest.swift; sourceTree = "<group>"; };
 		C0FFEE812F9000030000D004 /* PostHogSurveysRunLoopTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSurveysRunLoopTest.swift; sourceTree = "<group>"; };
 		EA5700022DA93C78006BAEEA /* PostHogReplayCaptureTouchesTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayCaptureTouchesTest.swift; sourceTree = "<group>"; };
@@ -1250,6 +1268,7 @@
 		DA578E9B2D68578500B3A56C /* MockApplicationLifecyclePublisher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockApplicationLifecyclePublisher.swift; sourceTree = "<group>"; };
 		C0FFEE842FA000030000E002 /* DrainMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrainMain.swift; sourceTree = "<group>"; };
 		C08700022E00000100000870 /* PostHogReplayCameraTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayCameraTest.swift; sourceTree = "<group>"; };
+		C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayUnreadablePresentationTest.swift; sourceTree = "<group>"; };
 		C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayLayoutCaptureTest.swift; sourceTree = "<group>"; };
 		C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogClearedContentMaskingTest.swift; sourceTree = "<group>"; };
 		C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogAppLayerPresentationTest.swift; sourceTree = "<group>"; };
@@ -1258,6 +1277,7 @@
 		D6C0A7022E00000100000870 /* PostHogGPUCaptureTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUCaptureTest.swift; sourceTree = "<group>"; };
 		D6C0A7022E00000100000871 /* PostHogGPUInlineMaskTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUInlineMaskTest.swift; sourceTree = "<group>"; };
 		D6C0A7022E00000100000872 /* PostHogGPUSwiftUIMaskTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUSwiftUIMaskTest.swift; sourceTree = "<group>"; };
+		D6C0A7002F8000010000C015 /* PostHogMirrorNodeConvertTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMirrorNodeConvertTest.swift; sourceTree = "<group>"; };
 		D6C0A7022E00000100000873 /* PostHogGPUReactNativeMaskTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogGPUReactNativeMaskTest.swift; sourceTree = "<group>"; };
 		C02440022E00000100000244 /* PostHogViewControllerTraversalTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogViewControllerTraversalTest.swift; sourceTree = "<group>"; };
 		DA578E9D2D6858B200B3A56C /* PostHogScreenViewIntegrationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogScreenViewIntegrationTest.swift; sourceTree = "<group>"; };
@@ -1909,6 +1929,8 @@
 				BF5E00000000000000000007 /* PHObjCExceptionCatcher.m */,
 				E1A0B0023A0B000100000001 /* PHURLSessionTaskSafeAccess.h */,
 				E1A0B0033A0B000100000001 /* PHURLSessionTaskSafeAccess.m */,
+				E1A0B0083A0B000100000001 /* PHLayerSafeAccess.h */,
+				E1A0B0093A0B000100000001 /* PHLayerSafeAccess.m */,
 			);
 			path = ObjCExceptionSupport;
 			sourceTree = "<group>";
@@ -1979,6 +2001,7 @@
 				DA4FFB182DA93C78006BAEEA /* PostHogReplayScreenshotDedupTest.swift */,
 				C0FFEE832FA000030000E102 /* PostHogReplayWindowLayersTest.swift */,
 				C0FFEE812F9000010000D004 /* ApplicationRunLoopPublisherTest.swift */,
+				C0FFEE852FB000010000F004 /* PostHogFrameAlignedStarterTest.swift */,
 				D4260E61F906506EF8C172CF /* ApplicationEventPublisherTest.swift */,
 				C0FFEE812F9000030000D004 /* PostHogSurveysRunLoopTest.swift */,
 				EA5700022DA93C78006BAEEA /* PostHogReplayCaptureTouchesTest.swift */,
@@ -1996,6 +2019,7 @@
 				DA6F24812D4A6CA100CA2777 /* PostHogApiTest.swift */,
 				DA578E9D2D6858B200B3A56C /* PostHogScreenViewIntegrationTest.swift */,
 				C08700022E00000100000870 /* PostHogReplayCameraTest.swift */,
+				C11550022E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift */,
 				C0870A022E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift */,
 				C0A1E0DA7E57000000000A02 /* PostHogClearedContentMaskingTest.swift */,
 				C0A1E0DA7E57000000000C02 /* PostHogAppLayerPresentationTest.swift */,
@@ -2003,6 +2027,7 @@
 				D6C0A7022E00000100000870 /* PostHogGPUCaptureTest.swift */,
 				D6C0A7022E00000100000871 /* PostHogGPUInlineMaskTest.swift */,
 				D6C0A7022E00000100000872 /* PostHogGPUSwiftUIMaskTest.swift */,
+				D6C0A7002F8000010000C015 /* PostHogMirrorNodeConvertTest.swift */,
 				D6C0A7022E00000100000873 /* PostHogGPUReactNativeMaskTest.swift */,
 				C02440022E00000100000244 /* PostHogViewControllerTraversalTest.swift */,
 				DACF6D5C2CD2F5BC00F14133 /* PostHogAutocaptureIntegrationSpec.swift */,
@@ -2159,6 +2184,7 @@
 				69B7F6062CF7702D00A48BCC /* UIImage+Util.swift */,
 				69EE82B92BA9C50400EB9542 /* PostHogReplayIntegration.swift */,
 				C0FFEE832FA000020000E002 /* PostHogReplayCaptureBackoff.swift */,
+				C0FFEE852FB000010000F002 /* PostHogFrameAlignedStarter.swift */,
 				DA0SAMP12E2302260001FF01 /* PostHogSampling.swift */,
 				DA0TRG112E2302260001FF01 /* PostHogTriggerGroups.swift */,
 				DA0TRG312E2302260001FF01 /* PostHogTriggerGroupsEvaluator.swift */,
@@ -2171,10 +2197,14 @@
 				E25D0AE93D314E7FBE8DA8C7 /* PostHogMaskSettleAnalysis.swift */,
 				C0FFEE002F8000010000C001 /* PostHogPresentationCover.swift */,
 				D6C0A7002F8000010000C001 /* PostHogGPUMirrorCapture.swift */,
+				D6C0A7002F8000010007D1B2 /* PostHogGPUMirrorCapture+Support.swift */,
+				D6C0A7002F80000100B4C051 /* PostHogLayerCandidateRecorder.swift */,
 				D6C0A7002F8000010000C003 /* PostHogGlassStandIn.swift */,
 				D6C0A7002F8000010000C005 /* PostHogPortalSource.swift */,
+				D6C0A7002F8000010000C011 /* PostHogMirrorNode.swift */,
 				D6C0A7002F8000010000C007 /* PostHogInlineMask.swift */,
 				D6C0A7002F8000010000C0B1 /* PostHogInlineMaskExtent.swift */,
+				D6C0A7002F8000010000C0C1 /* PostHogMaskWalkClassKinds.swift */,
 				D6C0A7002F8000010000C009 /* PostHogGPUMirrorTarget.swift */,
 				DA30AE682D3EFB4F00465A64 /* Optional+Util.swift */,
 				69F518192BAC81FC00F52C14 /* UITextInputTraits+Util.swift */,
@@ -2940,6 +2970,7 @@
 				3AC745C6296D6FE60025C109 /* PostHog.h in Headers */,
 				BF5E00000000000000000002 /* PHObjCExceptionCatcher.h in Headers */,
 				E1A0B0063A0B000100000001 /* PHURLSessionTaskSafeAccess.h in Headers */,
+				E1A0B0073A0B000100000001 /* PHLayerSafeAccess.h in Headers */,
 				DA0B66A52D64EC00006F5FF3 /* ph_sharpyuv_csp.h in Headers */,
 				DA0B66A62D64EC00006F5FF3 /* ph_sharpyuv_dsp.h in Headers */,
 				DA0B66A72D64EC00006F5FF3 /* ph_huffman_utils.h in Headers */,
@@ -3535,6 +3566,7 @@
 				DAB9E23F2DE8901D00E62DB9 /* URLSessionInterceptor.swift in Sources */,
 				BF5E00000000000000000003 /* PHObjCExceptionCatcher.m in Sources */,
 				E1A0B0013A0B000100000001 /* PHURLSessionTaskSafeAccess.m in Sources */,
+				E1A0B00A3A0B000100000001 /* PHLayerSafeAccess.m in Sources */,
 				DA5175B32F6C4CEA00F0E00A /* PostHogReplayBufferDelegate.swift in Sources */,
 				DA5175B42F6C4CEA00F0E00A /* PostHogReplayBufferQueue.swift in Sources */,
 				69F23A782BB30991001194F6 /* NetworkSample.swift in Sources */,
@@ -3574,10 +3606,14 @@
 				C0FFEE822FA000010000E001 /* ApplicationRunLoopPublisher.swift in Sources */,
 				C0FFEE002F8000010000C002 /* PostHogPresentationCover.swift in Sources */,
 				D6C0A7002F8000010000C002 /* PostHogGPUMirrorCapture.swift in Sources */,
+				D6C0A7002F8000010007D1B1 /* PostHogGPUMirrorCapture+Support.swift in Sources */,
+				D6C0A7002F80000100B4C151 /* PostHogLayerCandidateRecorder.swift in Sources */,
 				D6C0A7002F8000010000C004 /* PostHogGlassStandIn.swift in Sources */,
 				D6C0A7002F8000010000C006 /* PostHogPortalSource.swift in Sources */,
+				D6C0A7002F8000010000C012 /* PostHogMirrorNode.swift in Sources */,
 				D6C0A7002F8000010000C008 /* PostHogInlineMask.swift in Sources */,
 				D6C0A7002F8000010000C0B2 /* PostHogInlineMaskExtent.swift in Sources */,
+				D6C0A7002F8000010000C0C2 /* PostHogMaskWalkClassKinds.swift in Sources */,
 				D6C0A7002F8000010000C00A /* PostHogGPUMirrorTarget.swift in Sources */,
 				69261D192AD9673500232EC7 /* PostHogUploadInfo.swift in Sources */,
 				DAC699EC2CCA73E5000D1D6B /* ForwardingPickerViewDelegate.swift in Sources */,
@@ -3753,6 +3789,7 @@
 				DA263D422D80085D004C100D /* SurveyButton.swift in Sources */,
 				69EE82BA2BA9C50400EB9542 /* PostHogReplayIntegration.swift in Sources */,
 				C0FFEE832FA000020000E001 /* PostHogReplayCaptureBackoff.swift in Sources */,
+				C0FFEE852FB000010000F001 /* PostHogFrameAlignedStarter.swift in Sources */,
 				DA0E43BE2D70438100D39B93 /* PostHogSurveyIntegration.swift in Sources */,
 				A1C4E1022F0B4A0100C4E102 /* PostHogSurveyIntegration+CancelEvents.swift in Sources */,
 				EFAA01000000000000000001 /* SurveyProgressStore.swift in Sources */,
@@ -3897,6 +3934,7 @@
 				69ED1AB62C90711D00FE7A91 /* PostHogSDKPersonProfilesTest.swift in Sources */,
 				DA578E9E2D6858BA00B3A56C /* PostHogScreenViewIntegrationTest.swift in Sources */,
 				C08700012E00000100000870 /* PostHogReplayCameraTest.swift in Sources */,
+				C11550012E00000100001155 /* PostHogReplayUnreadablePresentationTest.swift in Sources */,
 				C0870A012E00000100000A01 /* PostHogReplayLayoutCaptureTest.swift in Sources */,
 				C0A1E0DA7E57000000000A01 /* PostHogClearedContentMaskingTest.swift in Sources */,
 				C0A1E0DA7E57000000000C01 /* PostHogAppLayerPresentationTest.swift in Sources */,
@@ -3904,6 +3942,7 @@
 				D6C0A7012E00000100000870 /* PostHogGPUCaptureTest.swift in Sources */,
 				D6C0A7012E00000100000871 /* PostHogGPUInlineMaskTest.swift in Sources */,
 				D6C0A7012E00000100000872 /* PostHogGPUSwiftUIMaskTest.swift in Sources */,
+				D6C0A7002F8000010000C016 /* PostHogMirrorNodeConvertTest.swift in Sources */,
 				D6C0A7012E00000100000873 /* PostHogGPUReactNativeMaskTest.swift in Sources */,
 				C02440012E00000100000244 /* PostHogViewControllerTraversalTest.swift in Sources */,
 				3A62646A29C9E385007E8C07 /* MockPostHogServer.swift in Sources */,
@@ -3943,6 +3982,7 @@
 				DA4FFB192DA93C78006BAEEA /* PostHogReplayScreenshotDedupTest.swift in Sources */,
 				C0FFEE832FA000030000E101 /* PostHogReplayWindowLayersTest.swift in Sources */,
 				C0FFEE812F9000010000D003 /* ApplicationRunLoopPublisherTest.swift in Sources */,
+				C0FFEE852FB000010000F003 /* PostHogFrameAlignedStarterTest.swift in Sources */,
 				8FC3C1EC874C8CDACB2620CF /* ApplicationEventPublisherTest.swift in Sources */,
 				C0FFEE812F9000030000D003 /* PostHogSurveysRunLoopTest.swift in Sources */,
 				EA5700012DA93C78006BAEEA /* PostHogReplayCaptureTouchesTest.swift in Sources */,

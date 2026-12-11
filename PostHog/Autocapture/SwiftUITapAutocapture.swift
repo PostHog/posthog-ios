@@ -133,7 +133,13 @@
                   !ancestors.contains(where: { $0.isNoCapture() || $0.isHidden || $0.alpha <= 0.01 || !$0.isUserInteractionEnabled })
             else { return nil }
 
-            let masks = PostHogSessionReplayMaskRegistry.shared.maskedRects(in: window)
+            // `postHogMask()` rects come from the presentation tree. Skip the tap while reading it would raise; a camera
+            // window is never walked, since copying its layers traps.
+            let registry = PostHogSessionReplayMaskRegistry.shared
+            if registry.hasLiveReporters, !window.hasCameraForReplay(), window.hasUnreadablePresentationForReplay() {
+                return nil
+            }
+            let masks = registry.maskedRects(in: window)
             guard !masks.hasUnsettledReporters, !masks.rects.contains(where: { $0.contains(point) }) else { return nil }
 
             // SwiftUI primitives often share one hosting view. Resolve passive label markers

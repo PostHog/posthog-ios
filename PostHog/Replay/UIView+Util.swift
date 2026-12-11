@@ -8,6 +8,7 @@
 #if os(iOS)
     import Foundation
     import IOSurface
+    internal import PostHogObjCExceptionSupport
     import UIKit
 
     extension UIView {
@@ -105,6 +106,18 @@
             postHogNoMask || containsAccessibilityToken("ph-no-mask")
         }
 
+        /// `isNoMask()` and `isNoCapture()`, from one read and one scan of the accessibility identifier and label.
+        func noMaskAndNoCapture() -> (noMask: Bool, noCapture: Bool) {
+            var tokens = accessibilityIdentifier.map { AccessibilityTokenScan.maskingTokens(in: $0) } ?? .init()
+            // read from the parent's view, as `containsAccessibilityToken` does
+            if !tokens.noMask || !tokens.noCapture, let label = super.accessibilityLabel {
+                let inLabel = AccessibilityTokenScan.maskingTokens(in: label)
+                tokens.noMask = tokens.noMask || inLabel.noMask
+                tokens.noCapture = tokens.noCapture || inLabel.noCapture
+            }
+            return (postHogNoMask || tokens.noMask, tokens.noCapture)
+        }
+
         /// Whether this view is explicitly marked to be excluded from rage click detection,
         /// via the `ph-no-rageclick` token on its `accessibilityIdentifier` or `accessibilityLabel`.
         func isNoRageClick() -> Bool {
@@ -112,12 +125,12 @@
         }
 
         private func containsAccessibilityToken(_ token: String) -> Bool {
-            if let identifier = accessibilityIdentifier, identifier.range(of: token, options: .caseInsensitive) != nil {
+            if let identifier = accessibilityIdentifier, AccessibilityTokenScan.contains(identifier, token: token) {
                 return true
             }
             // read accessibilityLabel from the parent's view to skip the RCTRecursiveAccessibilityLabel on RN which is slow and may cause an endless loop
             // see https://github.com/facebook/react-native/issues/33084
-            if let label = super.accessibilityLabel, label.range(of: token, options: .caseInsensitive) != nil {
+            if let label = super.accessibilityLabel, AccessibilityTokenScan.contains(label, token: token) {
                 return true
             }
             return false
@@ -357,9 +370,45 @@
             }
             return rootViewController.map(containsCamera) ?? false
         }
+
+        /// Whether a capture has to skip this window: reading its presentation tree would raise. See
+        /// `CALayer.hasUnreadablePresentation`. The next capture tries again. Call on main, after any commit the
+        /// reads that follow depend on: a presentation applies only committed animations.
+        func hasUnreadablePresentationForReplay() -> Bool {
+            guard layer.hasUnreadablePresentation else { return false }
+            hedgeLog("Skipping a capture: Core Animation raises reading an animation in the window")
+            return true
+        }
     }
 
     extension CALayer {
+        private static let sublayersGetter = #selector(getter: CALayer.sublayers)
+        private static let contentsGravityGetter = #selector(getter: CALayer.contentsGravity)
+        private static let minificationFilterGetter = #selector(getter: CALayer.minificationFilter)
+        private static let magnificationFilterGetter = #selector(getter: CALayer.magnificationFilter)
+
+        // These read the NSString CALayer returns, without bridging it to a Swift String.
+        var contentsGravityName: NSString? { string(Self.contentsGravityGetter) }
+        var minificationFilterName: NSString? { string(Self.minificationFilterGetter) }
+        var magnificationFilterName: NSString? { string(Self.magnificationFilterGetter) }
+
+        private func string(_ getter: Selector) -> NSString? {
+            guard let object = perform(getter)?.takeUnretainedValue() else { return nil }
+            return unsafeDowncast(object, to: NSString.self)
+        }
+
+        /// Calls `body` with each sublayer, read through the public getter without bridging the array to a Swift
+        /// Array. The getter returns the layer's live array, so the walk runs on a copy that holds each sublayer:
+        /// `body` may add or remove sublayers.
+        func forEachSublayer(_ body: (CALayer) -> Void) {
+            guard let sublayers = perform(Self.sublayersGetter)?.takeUnretainedValue(),
+                  let array = CFArrayCreateCopy(nil, unsafeBitCast(sublayers, to: CFArray.self))
+            else { return }
+            for index in 0 ..< CFArrayGetCount(array) {
+                body(Unmanaged<CALayer>.fromOpaque(CFArrayGetValueAtIndex(array, index)!).takeUnretainedValue())
+            }
+        }
+
         func toPresentationRect(_ window: UIWindow?, outsets: UIEdgeInsets = .zero) -> CGRect {
             if hasAppDefinedLayerInChain {
                 return failingClosedWhileAnimating(convert(bounds.outset(by: outsets), to: window?.layer), in: window)
@@ -399,6 +448,22 @@
             isAppDefined || mask?.containsAppDefinedLayer == true || sublayers?.contains(where: \.containsAppDefinedLayer) == true
         }
 
+        /// Whether reading this layer's presentation raises. Core Animation raises an Objective-C exception, which
+        /// Swift can't catch, when it interpolates an animation whose values it can't mix, such as an NSNumber and a
+        /// boxed CGPoint, and it raises again on every read while that animation runs. Every layer is probed, since
+        /// `animationKeys()` misses an animation added without a key and one removed but not yet committed. An
+        /// app-defined layer is skipped: replay doesn't read its presentation.
+        var hasUnreadableOwnPresentation: Bool {
+            !isAppDefined && !PHLayerSafeAccess.canReadPresentation(of: self)
+        }
+
+        /// Whether reading the presentation of this layer or a sublayer, at any depth, raises. Rendering the
+        /// presentation tree or converting through it reads each one, so a frame that would is skipped instead.
+        var hasUnreadablePresentation: Bool {
+            hasUnreadableOwnPresentation || mask?.hasUnreadablePresentation == true
+                || sublayers?.contains(where: \.hasUnreadablePresentation) == true
+        }
+
         /// `modelRect` for a layer in an app-defined chain, whose presentation can't be read. The model matches the
         /// screen only while nothing in the chain animates; while something does, the mask covers the whole window.
         func failingClosedWhileAnimating(_ modelRect: CGRect, in window: UIWindow?) -> CGRect {
@@ -434,7 +499,7 @@
             animationKeys() != nil || superlayer?.hasAnimationInChain == true
         }
 
-        private static func isAppDefined(_ cls: AnyClass) -> Bool {
+        static func isAppDefined(_ cls: AnyClass) -> Bool {
             let key = ObjectIdentifier(cls)
             appDefinedLock.lock()
             defer { appDefinedLock.unlock() }
@@ -535,6 +600,134 @@
 
         func setPostHogNoRageClick(_ enabled: Bool, owner: UIView) {
             setPostHogFlag(&AssociatedKeys.phNoRageClick, enabled: enabled, owner: owner)
+        }
+    }
+
+    /// Case-insensitive token search that answers exactly like `String.range(of:options: .caseInsensitive)`
+    /// for a lowercase ASCII token, without Foundation's slow case folding in the common case. It scans the
+    /// string's UTF-8 storage, or one UTF-16 copy of a bridged non-ASCII `NSString`, and asks Foundation only
+    /// when a scalar that folds to ASCII is present (Kelvin sign, long s, sharp s, ...) or a non-ASCII string has a hit.
+    enum AccessibilityTokenScan {
+        /// `token` must be lowercase ASCII.
+        static func contains(_ string: String, token: String) -> Bool {
+            if let answer = string.utf8.withContiguousStorageIfAvailable({ contains($0, in: string, token: token) }) {
+                return answer
+            }
+            // Bridged non-ASCII NSStrings: one bulk UTF-16 copy is cheaper than transcoding to UTF-8. String.utf16 has no
+            // contiguous storage here and copies one unit per call, so the copy goes through NSString.
+            let bridged = string as NSString
+            let length = bridged.length
+            guard length > 0 else { return false }
+            return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: length) { units in
+                bridged.getCharacters(units.baseAddress!, range: NSRange(location: 0, length: length))
+                return contains(UnsafeBufferPointer(units), in: string, token: token)
+            }
+        }
+
+        /// Whether Foundation's case-insensitive search can fold this non-ASCII scalar to ASCII letters.
+        static func foldsToASCII(_ value: UInt32) -> Bool {
+            switch value {
+            case 0xDF, 0x130, 0x131, 0x149, 0x17F, 0x1F0, 0x1E96 ... 0x1E9A, 0x1E9E, 0x212A, 0xFB00 ... 0xFB06:
+                return true
+            default:
+                return false
+            }
+        }
+
+        /// Whether a string holds `ph-no-mask` and `ph-no-capture`, each as `contains` answers it.
+        struct MaskingTokens: Equatable {
+            var noMask = false
+            var noCapture = false
+        }
+
+        /// `contains` for both masking tokens, in one scan for their shared prefix.
+        static func maskingTokens(in string: String) -> MaskingTokens {
+            if let answer = string.utf8.withContiguousStorageIfAvailable({ maskingTokens($0, in: string) }) {
+                return answer
+            }
+            let scan = { (units: UnsafeBufferPointer<UInt16>) in maskingTokens(units, in: string) }
+            return string.utf16.withContiguousStorageIfAvailable(scan) ?? Array(string.utf16).withUnsafeBufferPointer(scan)
+        }
+
+        private static func maskingTokens<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, in string: String
+        ) -> MaskingTokens {
+            guard let firstNonASCII = units.firstIndex(where: { $0 >= 0x80 }) else {
+                return asciiMaskingTokens(units)
+            }
+            // As in `contains`, per token: Foundation answers a hit, or any string that may fold.
+            let mayFold = Unit.bitWidth == 16
+                ? units[firstNonASCII...].contains { foldsToASCII(UInt32($0)) }
+                : string.unicodeScalars.contains { foldsToASCII($0.value) }
+            var tokens = mayFold ? MaskingTokens(noMask: true, noCapture: true) : asciiMaskingTokens(units)
+            if tokens.noMask { tokens.noMask = string.range(of: "ph-no-mask", options: .caseInsensitive) != nil }
+            if tokens.noCapture { tokens.noCapture = string.range(of: "ph-no-capture", options: .caseInsensitive) != nil }
+            return tokens
+        }
+
+        private static func asciiMaskingTokens<Unit: FixedWidthInteger & UnsignedInteger>(_ units: UnsafeBufferPointer<Unit>) -> MaskingTokens {
+            var tokens = MaskingTokens()
+            let prefixLength = 6 // "ph-no-"
+            let shortest = prefixLength + 4 // "mask"
+            guard units.count >= shortest else { return tokens }
+            for start in 0 ... units.count - shortest where asciiHas(units, "ph-no-", at: start) {
+                let suffix = start + prefixLength
+                if !tokens.noMask, asciiHas(units, "mask", at: suffix) { tokens.noMask = true }
+                if !tokens.noCapture, asciiHas(units, "capture", at: suffix) { tokens.noCapture = true }
+                if tokens.noMask, tokens.noCapture { break }
+            }
+            return tokens
+        }
+
+        /// Whether `needle`, lowercase ASCII, sits at `start`, ignoring ASCII case.
+        private static func asciiHas<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, _ needle: StaticString, at start: Int
+        ) -> Bool {
+            needle.withUTF8Buffer { needle in
+                guard start + needle.count <= units.count else { return false }
+                for index in 0 ..< needle.count where lowercased(units[start + index]) != Unit(needle[index]) {
+                    return false
+                }
+                return true
+            }
+        }
+
+        private static func contains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, in string: String, token: String
+        ) -> Bool {
+            guard let firstNonASCII = units.firstIndex(where: { $0 >= 0x80 }) else {
+                return asciiContains(units, token: token)
+            }
+            // Only Foundation can answer when a scalar folds to ASCII, or when a combining mark could split a hit.
+            let mayFold = Unit.bitWidth == 16
+                ? units[firstNonASCII...].contains { foldsToASCII(UInt32($0)) }
+                : string.unicodeScalars.contains { foldsToASCII($0.value) }
+            guard mayFold || asciiContains(units, token: token) else { return false }
+            return string.range(of: token, options: .caseInsensitive) != nil
+        }
+
+        private static func asciiContains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, token: String
+        ) -> Bool {
+            var token = token
+            return token.withUTF8 { needle in
+                let last = units.count - needle.count
+                guard last >= 0 else { return false }
+                for start in 0 ... last {
+                    var index = 0
+                    while index < needle.count, lowercased(units[start + index]) == Unit(needle[index]) {
+                        index += 1
+                    }
+                    if index == needle.count {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        private static func lowercased<Unit: FixedWidthInteger & UnsignedInteger>(_ unit: Unit) -> Unit {
+            unit >= 0x41 && unit <= 0x5A ? unit | 0x20 : unit
         }
     }
 #endif

@@ -229,16 +229,22 @@
             defer { frame.release() }
             let root = try #require(frame.rootCopy, sourceLocation: sourceLocation)
             let copies = frame.copies.index()
+            // Core Animation's conversion, on the layers the nodes become.
+            var layers: [ObjectIdentifier: CALayer] = [:]
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let rootLayer = root.materialize { node, layer in layers[ObjectIdentifier(node)] = layer }
+            CATransaction.commit()
             var placed = 0
-            func visit(_ layer: CALayer) {
-                if let placement = copies.placement(of: layer) {
+            func visit(_ node: MirrorNode) {
+                if let placement = copies.placement(of: node), let layer = layers[ObjectIdentifier(node)] {
                     placed += 1
-                    let stored = layer.bounds.applying(placement.toWindow), converted = layer.convert(layer.bounds, to: root)
+                    let stored = node.bounds.applying(placement.toWindow), converted = layer.convert(layer.bounds, to: rootLayer)
                     let agrees = abs(stored.minX - converted.minX) < 0.01 && abs(stored.minY - converted.minY) < 0.01
                         && abs(stored.width - converted.width) < 0.01 && abs(stored.height - converted.height) < 0.01
                     #expect(agrees, "\(layer): \(stored) vs \(converted)", sourceLocation: sourceLocation)
                 }
-                layer.sublayers?.forEach(visit)
+                node.sublayers?.forEach(visit)
             }
             visit(root)
             #expect(placed > 3, sourceLocation: sourceLocation)
@@ -365,6 +371,68 @@
             let copies = try expectPlacementsAgree(fixture)
             let copy = try #require(copies.copies(of: moved).first)
             #expect(copies.placement(of: copy) == nil)
+        }
+
+        @Test("A change another thread holds in an open transaction: the copy and its placement stay as today's mirror leaves them")
+        func changeHeldByAnotherThreadKeepsTodaysCopy() async throws {
+            let fixture = try await makeSwiftUIFixture()
+            defer { fixture.close() }
+            await show(card { boldText("Card holder", color: magenta) }.postHogMask(), in: fixture)
+            try expectPlacementsAgree(fixture)
+
+            let moved = try #require(fixture.window.rootViewController?.view.layer.sublayers?.first)
+            let committed = moved.position
+            let changed = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                moved.position.x += 10
+                changed.signal()
+                finish.wait()
+                CATransaction.commit()
+                finished.signal()
+            }
+            changed.wait()
+            defer {
+                finish.signal()
+                finished.wait()
+            }
+            let copies = try expectPlacementsAgree(fixture)
+            let copy = try #require(copies.copies(of: moved).first)
+            // Today the copy keeps the last committed position and the placement is forgotten. Pinned so the mirror keeps it.
+            #expect(copy.position == committed)
+            #expect(copies.placement(of: copy) == nil)
+        }
+
+        @Test("A layer with a running animation is copied where it's presented, not where its model is")
+        func animatingLayerIsCopiedAsPresented() async throws {
+            let fixture = try await makeSwiftUIFixture()
+            defer { fixture.close() }
+            await show(card { boldText("Card holder", color: magenta) }.postHogMask(), in: fixture)
+
+            let moved = try #require(fixture.window.rootViewController?.view.layer.sublayers?.first)
+            let start = moved.position
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            moved.position.x += 40
+            CATransaction.commit()
+            let animation = CABasicAnimation(keyPath: "position")
+            animation.fromValue = NSValue(cgPoint: start)
+            animation.toValue = NSValue(cgPoint: moved.position)
+            animation.duration = 1000
+            animation.timingFunction = CAMediaTimingFunction(name: .linear)
+            moved.add(animation, forKey: "position")
+            CATransaction.flush()
+            // A new animation reaches the presentation some time after its commit.
+            for _ in 0 ..< 200 where moved.presentation()?.position == moved.position {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+
+            let copies = try expectPlacementsAgree(fixture)
+            let copy = try #require(copies.copies(of: moved).first)
+            let presented = try #require(moved.presentation()).position
+            #expect(abs(presented.x - start.x) < 1)
+            #expect(abs(copy.position.x - presented.x) < 0.5)
         }
 
         @available(iOS 14.0, *)

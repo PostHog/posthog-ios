@@ -1,4 +1,4 @@
-.PHONY: testSurveyUI build buildSdk buildExamples format swiftLint swiftFormat swiftLintCheck swiftFormatCheck installSwiftLint installSwiftFormat test testUploadSymbols recordEventShapeSnapshots testDowngradeCompatibility checkTestRegistration testOniOSSimulator testOnMacSimulator maskSnapshots recordMaskSnapshots gpuMaskSnapshots recordGPUMaskSnapshots gpuMaskBenchmarks checkMaskSnapshotRuntime lint bootstrap api apiCheck apiUpdate buildIOS buildSdkSpm buildSdkSpmNoTraits buildTestsSpmTraitsIOS testNoTraits
+.PHONY: testSurveyUI build buildSdk buildExamples format swiftLint swiftFormat swiftLintCheck swiftFormatCheck installSwiftLint installSwiftFormat test testUploadSymbols recordEventShapeSnapshots testDowngradeCompatibility checkTestRegistration checkLibwebpSymbolPrefix testOniOSSimulator testOnMacSimulator maskSnapshots recordMaskSnapshots gpuMaskSnapshots recordGPUMaskSnapshots gpuMaskBenchmarks checkMaskSnapshotRuntime lint bootstrap api apiCheck apiUpdate buildIOS buildSdkSpm buildSdkSpmNoTraits buildTestsSpmTraitsIOS testNoTraits
 
 build: buildSdk buildExamples
 
@@ -225,8 +225,20 @@ testUploadSymbols:
 testIOSResultParser:
 	bash scripts/check-ios-test-result.test.sh
 
-test: testUploadSymbols testIOSResultParser
+.PHONY: testLibwebpSymbolPrefixCheck
+testLibwebpSymbolPrefixCheck:
+	bash scripts/check-libwebp-symbol-prefix.test.sh
+
+test: testUploadSymbols testIOSResultParser testLibwebpSymbolPrefixCheck
 	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
+
+# PostHogAI needs Swift 6.4 (Xcode 27). With an older toolchain it builds empty and no test runs,
+# so fail unless the suite actually ran.
+.PHONY: testAI
+testAI:
+	mkdir -p .build
+	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING --filter PostHogAITests 2>&1 | tee .build/ai-tests.log
+	@grep -Eq 'Test run with [1-9][0-9]* tests? .*passed' .build/ai-tests.log || { echo "No PostHogAI tests ran: they need Xcode 27 (Swift 6.4)."; exit 1; }
 
 testNoTraits:
 	set -o pipefail && swift test --no-parallel --disable-default-traits -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
@@ -239,6 +251,10 @@ testDowngradeCompatibility:
 
 checkTestRegistration:
 	scripts/check-test-registration.sh
+
+# Compiles vendored libwebp for x86_64 and arm64 and fails on any exported symbol without the PH prefix.
+checkLibwebpSymbolPrefix:
+	scripts/check-libwebp-symbol-prefix.sh
 
 
 lint: swiftFormatCheck swiftLintCheck

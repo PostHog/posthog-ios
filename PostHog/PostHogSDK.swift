@@ -128,6 +128,7 @@ let maxRetryDelay = 30.0
     let onEventContextChanged = PostHogMulticastCallback<[String: Any]>()
     private var sessionIdChangedToken: RegistrationToken?
     private var didEnterBackgroundToken: RegistrationToken?
+    private var remoteConfigRetryTokens: [RegistrationToken] = []
     private var pushRemoteConfigToken: RegistrationToken?
     /// Public `onFeatureFlags` listeners. Owned by the SDK rather than `remoteConfig`, so listeners
     /// registered before `setup()` (or across `close()`/`setup()`) keep receiving updates.
@@ -152,6 +153,16 @@ let maxRetryDelay = 30.0
             get { setupLock.withLock { _replayIntegration } }
             set { setupLock.withLock { _replayIntegration = newValue } }
         }
+
+        /// Sends replay plugin records as a `$snapshot` now, with any touches still batched. Dropped when replay
+        /// isn't installed.
+        func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
+            replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
+        }
+
+        /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
+        /// autocapture integration subscribes to keep them in the crash report, so a crash before the send doesn't lose them.
+        let onPendingReplayTouchesChanged = PostHogMulticastCallback<[String: Any]?>()
 
         /// Whether `optIn()` starts session replay: whether the app wants it, from `config.sessionReplay`
         /// and the app's last `startSessionRecording()`/`stopSessionRecording()` while opted in, so consent
@@ -422,6 +433,21 @@ let maxRetryDelay = 30.0
                     self?.flush()
                 }
             }
+
+            // A failed `/config` is requested again when the network comes back or the app comes to
+            // the foreground, so a first launch that started offline still gets session replay.
+            remoteConfigRetryTokens = [
+                DI.main.appLifecyclePublisher.onDidBecomeActive.subscribe { [weak self] in
+                    self?.remoteConfig?.reloadRemoteConfigIfNotLoaded()
+                },
+            ]
+            #if !os(watchOS)
+                if let token = reachability?.onReachable.subscribe({ [weak self] _ in
+                    self?.remoteConfig?.reloadRemoteConfigIfNotLoaded()
+                }) {
+                    remoteConfigRetryTokens.append(token)
+                }
+            #endif
 
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: PostHogSDK.didStartNotification, object: nil)
@@ -998,6 +1024,37 @@ let maxRetryDelay = 30.0
         logsQueue?.flush()
         aiQueue?.flush()
         pushSubscriptionHandler?.retryIfNeeded()
+    }
+
+    /// Sends queued analytics events for a process that is about to exit, and blocks until the
+    /// requests finish or `timeout` passes.
+    ///
+    /// For wrappers that capture a fatal `$exception` right before the app is terminated, such as
+    /// React Native's fatal JS errors. Without the wait, the app can exit after the server received
+    /// the event but before it left the disk queue, so the next launch sends it again. posthog-android
+    /// sends a fatal `$exception` synchronously the same way.
+    ///
+    /// It flushes only when the queue holds `flushAt` events or a flush is already running, then sends
+    /// until every event queued before the call has been sent. It ignores a retry backoff (not a
+    /// missing connection) and stops early if a request fails. Don't call it on the main thread.
+    ///
+    /// SPI, not public API: no stability guarantees.
+    ///
+    /// ```swift
+    /// @_spi(PostHogInternal) import PostHog
+    ///
+    /// PostHogSDK.shared.capture("$exception", properties: ["$exception_level": "fatal"])
+    /// PostHogSDK.shared.flushBeforeExit(timeout: 1.5)
+    /// ```
+    ///
+    /// - Parameter timeout: The longest the call blocks, in seconds.
+    /// - Returns: `false` if `timeout` passed before the flush finished, otherwise `true`.
+    @_spi(PostHogInternal) @discardableResult
+    public func flushBeforeExit(timeout: TimeInterval) -> Bool {
+        if !isEnabled() {
+            return true
+        }
+        return queue?.flushIfOverThresholdBeforeExit(timeout: timeout) ?? true
     }
 
     func surveyEventDistinctId(generation: String?) -> String? {
@@ -1983,7 +2040,8 @@ let maxRetryDelay = 30.0
         skipBuildProperties: Bool = false,
         propertyAllowlist: Set<String>? = nil,
         deduplicatePersonProperties: Bool = false,
-        aiLane: Bool = false
+        aiLane: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> String? {
         let buildSetup = currentSetupGeneration()
         guard let prepared = prepareCaptureEvent(
@@ -2007,7 +2065,8 @@ let maxRetryDelay = 30.0
             hedgeLog("PostHog event \(event) was built before the SDK was closed or set up again, so it was dropped")
             return nil
         }
-        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties)?
+        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties,
+                                  bypassReplayBuffer: bypassReplayBuffer)?
             .uuid.postHogUuidString
     }
 
@@ -2156,7 +2215,8 @@ let maxRetryDelay = 30.0
         _ prepared: PostHogEvent,
         aiLane: Bool,
         queues: CaptureQueues,
-        deduplicatePersonProperties: Bool = false
+        deduplicatePersonProperties: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> PostHogEvent? {
         guard let queue = queues.lane else {
             releaseClaimIfCarried(prepared)
@@ -2195,7 +2255,7 @@ let maxRetryDelay = 30.0
         // Session Replay has its own queue
         if isSnapshotEvent {
             releaseClaimIfCarried(posthogEvent)
-            queues.replay?.add(posthogEvent)
+            queues.replay?.add(posthogEvent, bypassBuffer: bypassReplayBuffer)
             onEventCaptured.invoke(posthogEvent)
             return queues.replay == nil ? nil : posthogEvent
         }
@@ -3579,8 +3639,18 @@ let maxRetryDelay = 30.0
         "$feature_flag_request_id",
         "$feature_flag_evaluated_at",
         "$feature_flag_error",
+        "locally_evaluated",
         "$groups",
         "$process_person_profile",
+        // The allowlist keeps these ingestion inputs whether or not the event is cookieless. Ingestion skips GeoIP
+        // enrichment for an event that carries $geoip_disable. It takes $ip from the request only when the event has none.
+        // A cookieless event needs the others to get the same distinct id and session as the user's other events.
+        "$geoip_disable",
+        "$ip",
+        "$raw_user_agent",
+        "$host",
+        "$timezone",
+        "$cookieless_extra",
         // Legacy option properties, e.g. registered as super properties, so they still become options.
         "$cookieless_mode",
         "$ignore_sent_at",
@@ -3588,14 +3658,24 @@ let maxRetryDelay = 30.0
         "$session_id",
         "$lib",
         "$lib_version",
-        // Mobile's debug/breakdown analog to python's $os/$os_version/$python_runtime and browser
-        // JS's $current_url/$pathname: kept so OS- and app-version-segmented insights still work.
+        // These are mobile's analog to python's $os, $os_version and $python_runtime. They keep OS- and app-version breakdowns working.
         "$os_name",
         "$os_version",
         "$app_version",
+        // Sessions v2 stores a session's initial device properties and entry URL from the session's first event.
+        // That event can be a minimal flag call. iOS sets only $device_type itself. Apps can register the others.
+        "$device_type",
+        "$browser",
+        "$browser_version",
+        "$os",
+        "$viewport_width",
+        "$viewport_height",
+        "$current_url",
+        "$pathname",
         // Session attribution: web analytics reads session-initial attribution from the first event
         // in a session, which can be a minimized $feature_flag_called. iOS doesn't register these
         // itself, but apps can via register(). The full $referrer is intentionally excluded.
+        // The campaign params match posthog-js's MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES.
         "$referring_domain",
         "utm_source",
         "utm_medium",
@@ -3605,17 +3685,40 @@ let maxRetryDelay = 30.0
         "gad_source",
         "mc_cid",
         "gclid",
+        "gclsrc",
+        "dclid",
+        "gbraid",
+        "wbraid",
         "fbclid",
+        "msclkid",
+        "twclid",
+        "li_fat_id",
+        "igshid",
+        "ttclid",
+        "rdt_cid",
+        "epik",
+        "qclid",
+        "sccid",
+        "oppref",
+        "bfcid",
+        "irclid",
+        "_kx",
         // Forward-looking cross-SDK contract entries: not produced by buildProperties for
         // $feature_flag_called on iOS today ($device_id is added later by PostHogApi on the
         // /flags request only; $window_id is snapshot-only). Kept so the allowlist matches the
         // shared contract as those signals land.
         "$window_id",
         "$device_id",
+        "$is_server",
+        "$release_id",
     ]
 
     private func reportFeatureFlagCalled(flagKey: String, flagValue: Any?) {
         if remoteConfig == nil {
+            return
+        }
+        // Capture drops the event while opted out, so marking the flag as reported would suppress it after opt in.
+        if isOptOutState() {
             return
         }
         var shouldCapture = true
@@ -3709,6 +3812,9 @@ let maxRetryDelay = 30.0
     /// wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called,
     /// and `stopSessionRecording()` wasn't called after. Sampling, linked flags and event triggers apply
     /// again to the new session.
+    ///
+    /// A feature flag read while opted out doesn't send `$feature_flag_called`, and opting in doesn't send it later.
+    /// Read the flag again after `optIn()` to record the exposure.
     @objc public func optIn() {
         if !isEnabled() {
             return
@@ -3886,6 +3992,7 @@ let maxRetryDelay = 30.0
             context = nil
             sessionManager.endSession()
             didEnterBackgroundToken = nil
+            remoteConfigRetryTokens = []
             logger = nil
             toggleHedgeLog(false)
 

@@ -113,8 +113,10 @@ class RRScreenshotFrame {
         private static func nativePixelMapping(of image: UIImage) -> CGAffineTransform? {
             guard image.size.width > 0, image.size.height > 0 else { return nil }
             guard let cgImage = image.cgImage else { return CGAffineTransform(scaleX: image.scale, y: image.scale) }
-            return CGAffineTransform(scaleX: CGFloat(cgImage.width) / image.size.width,
-                                     y: CGFloat(cgImage.height) / image.size.height)
+            // A quarter-turn orientation swaps the bitmap's axes against the image's size.
+            let turned = [.left, .leftMirrored, .right, .rightMirrored].contains(image.imageOrientation)
+            let width = turned ? cgImage.height : cgImage.width, height = turned ? cgImage.width : cgImage.height
+            return CGAffineTransform(scaleX: CGFloat(width) / image.size.width, y: CGFloat(height) / image.size.height)
         }
     #endif
 

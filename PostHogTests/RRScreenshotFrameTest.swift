@@ -252,6 +252,31 @@ struct RRScreenshotFrameTest {
             #expect(first == second)
         }
 
+        /// The same picture stored turned a quarter turn, as a camera image would be.
+        static func rotated(_ image: UIImage) throws -> UIImage {
+            let cgImage = try #require(image.cgImage)
+            let context = try #require(CGContext(
+                data: nil, width: cgImage.height, height: cgImage.width, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.interpolationQuality = .none
+            context.translateBy(x: CGFloat(cgImage.height), y: 0)
+            context.rotate(by: .pi / 2)
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            return try UIImage(cgImage: #require(context.makeImage()), scale: image.scale, orientation: .right)
+        }
+
+        @Test("a screenshot stored rotated hides what's under its masks", arguments: scales, pixelScales)
+        func rotatedHidesMaskedContent(scale: CGFloat, pixelScale: CGFloat) throws {
+            let image = try Self.rotated(Self.noise(scale: scale, seed: 7, secretSeed: 11))
+            try #require(image.size == Self.size)
+            let first = try Self.masked(image, pixelScale: pixelScale)
+            let second = try Self.masked(Self.rotated(Self.noise(scale: scale, seed: 7, secretSeed: 99)), pixelScale: pixelScale)
+            #expect(first == second)
+            let leaks = Self.covered(first, scale: scale).filter { first.pixel($0) != [0, 0, 0, 255] }
+            #expect(leaks.isEmpty, "\(leaks.count) masked pixels are not black")
+        }
+
         @Test("pixels away from the masks match the unmasked screenshot", arguments: scales, pixelScales)
         func farPixelsMatchUnmasked(scale: CGFloat, pixelScale: CGFloat) throws {
             let image = try Self.noise(scale: scale, seed: 3)

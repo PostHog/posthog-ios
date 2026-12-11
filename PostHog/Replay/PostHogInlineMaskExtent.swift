@@ -481,7 +481,8 @@
                                              others: [MirrorNode]) -> Bool
         {
             guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
-                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false)
+                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false),
+                  pinBackingStore(of: [entry.copy] + others, toWindow: toWindow)
             else { return false }
             apply(PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale), to: entry.copy, others: others)
             return true
@@ -505,9 +506,53 @@
             }
         }
 
+        /// Main thread. Gives each copy sharing a backing store a bitmap of the buffer it shows now: a host redraw swaps
+        /// the store's buffers in place, and the frame reads them only when the encode queue makes its layers, so a redraw
+        /// before then would show new content under covers placed for the old. False when one can't be drawn.
+        private func pinBackingStore(of copies: [MirrorNode], toWindow: CGAffineTransform) -> Bool {
+            let windowScale = scale * sqrt(abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c))
+            for copy in copies {
+                guard let contents = copy.contents, PostHogGPUMirrorCapture.isBackingStore(contents) else { continue }
+                let pixelScale = min(copy.contentsScale, windowScale)
+                guard let pinned = PostHogInlineMask.bitmap(of: copy, scale: pixelScale) else { return false }
+                copy.contents = pinned
+                copy.contentsScale = pixelScale
+                copy.contentsGravity = .resize
+                copy.contentsRect = PostHogGPUMirrorCapture.unitRect
+                copy.contentsCenter = PostHogGPUMirrorCapture.unitRect
+            }
+            return true
+        }
+
         private mutating func hide(_ copy: MirrorNode) {
             copy.isHidden = true
             visited.insert(ObjectIdentifier(copy))
+        }
+    }
+
+    extension PostHogInlineMask {
+        /// Main thread. `copy`'s contents as it shows them in its bounds, at `scale`.
+        static func bitmap(of copy: MirrorNode, scale: CGFloat) -> CGImage? {
+            let size = copy.bounds.size
+            let width = Int((size.width * scale).rounded(.up)), height = Int((size.height * scale).rounded(.up))
+            guard width > 0, height > 0,
+                  let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: sRGB, bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)
+            else { return nil }
+            let layer = CALayer()
+            layer.bounds = CGRect(origin: .zero, size: size)
+            layer.contents = copy.contents
+            layer.contentsScale = copy.contentsScale
+            layer.contentsGravity = copy.contentsGravity
+            layer.contentsRect = copy.contentsRect
+            layer.contentsCenter = copy.contentsCenter
+            context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: scale, y: -scale)
+            // Low interpolation halves a downscaled copy's cost; the capture resamples it again anyway.
+            context.interpolationQuality = .low
+            layer.render(in: context)
+            return context.makeImage()
         }
     }
 #endif

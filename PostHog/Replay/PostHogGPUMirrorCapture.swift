@@ -206,7 +206,8 @@
         private static let backingStoreType = "CABackingStore"
         /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
         /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
-        /// part of them can miss what moved there. A backing store is redrawn into a new buffer instead.
+        /// part of them can miss what moved there. A backing store swaps in its redrawn buffer, which `materialize` would
+        /// copy if a redraw ran before it, so the mask walk gives a partly covered copy a bitmap of it on main instead.
         private static let inPlaceContentTypes: Set<String> = ["CAIOSurface"]
         /// Shareable contents that are Objective-C objects, so they have no CF type of their own: SwiftUI draws text on
         /// Liquid Glass into a tinted image, and hands an `Image` layer its bitmap as a proxy wrapping one CGImage. Both
@@ -938,6 +939,11 @@
         static func isWrittenInPlace(_ contents: Any) -> Bool {
             let typeID = CFGetTypeID(contents as AnyObject)
             return typeID == IOSurfaceGetTypeID() || privateTypeName(typeID).map(inPlaceContentTypes.contains) ?? false
+        }
+
+        /// Whether `contents` is a view's or drawn layer's backing store, which a redraw updates in place.
+        static func isBackingStore(_ contents: Any) -> Bool {
+            privateTypeName(CFGetTypeID(contents as AnyObject)) == backingStoreType
         }
 
         private static func privateTypeName(_ typeID: CFTypeID) -> String? {

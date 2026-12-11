@@ -256,7 +256,7 @@
         /// UTF-16 units past which text gets no signature and keeps its bars: keying it scans every character on main, every capture.
         static let maxTextLength = 4096
         private static let barHeightFraction: CGFloat = 0.55
-        private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         #if TESTING
             /// Replaces the colour masked text is drawn in, so a test can tell `*` from the source's own pixels.

@@ -219,8 +219,9 @@ gpuMaskBenchmarks:
 	  "-only-testing:PostHogTests/PostHogGPUInlineMaskTest/photoGridCost()" \
 	  "-only-testing:PostHogTests/PostHogGPUInlineMaskTest/turnOneCost()" \
 	  "-only-testing:PostHogTests/PostHogGPUInlineMaskTest/noCaptureCardsCost()" \
-	  "-only-testing:PostHogTests/PostHogGPUSwiftUIMaskTest/turnOneExtentCost()" 2>&1 | tee gpu-mask-benchmarks.log | xcpretty
-	@for prefix in PHOTO INLINE NOCAPTURE EXTENT; do \
+	  "-only-testing:PostHogTests/PostHogGPUSwiftUIMaskTest/turnOneExtentCost()" \
+	  "-only-testing:PostHogTests/PostHogGPUCaptureTest/pinnedBackingStoreCost()" 2>&1 | tee gpu-mask-benchmarks.log | xcpretty
+	@for prefix in PHOTO INLINE NOCAPTURE EXTENT PIN; do \
 	  grep -q "^$$prefix-COST" gpu-mask-benchmarks.log || { \
 	    echo "error: no $$prefix-COST line printed; the GPU_MASK_BENCHMARKS gate or an -only-testing selector likely broke."; \
 	    exit 1; }; \

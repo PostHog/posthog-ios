@@ -54,6 +54,16 @@
         }
     }
 
+    /// White, with a green tab near its bottom-right corner, so a frame shows where and which way up its pixels landed.
+    private final class CornerTabView: UIView {
+        override func draw(_: CGRect) {
+            UIColor.white.setFill()
+            UIRectFill(bounds)
+            UIColor.green.setFill()
+            UIRectFill(CGRect(x: 120, y: 70, width: 30, height: 20))
+        }
+    }
+
     private final class TransformLayerView: UIView {
         override class var layerClass: AnyClass { CATransformLayer.self }
     }
@@ -2535,31 +2545,37 @@
         }
 
         /// A GPU capture during which `redraw` runs on main after turn 1 froze the mirror: while the encode is held on
-        /// its queue, or in turn 1 itself, before the next turn hands the frame off.
-        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () async throws -> Void) async throws -> Pixels {
+        /// its queue, or before that queue makes the frame's layers, as when it's still busy with the previous frame.
+        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () -> Void) async throws -> Pixels {
+            guard held else {
+                fixture.window.layoutIfNeeded()
+                CATransaction.flush()
+                let release = blockEncodeQueue()
+                let result = await withCheckedContinuation { continuation in
+                    fixture.integration.gpuPathCaptureForTesting(window: fixture.window, mirror: fixture.mirror, scale: 1) {
+                        continuation.resume(returning: $0)
+                    }
+                    redraw()
+                    release()
+                }
+                return try Pixels(#require(result).image)
+            }
             let entered = DispatchSemaphore(value: 0)
             let proceed = DispatchSemaphore(value: 0)
-            if held {
-                PostHogReplayIntegration.beforeEncodeForTesting = {
-                    entered.signal()
-                    proceed.wait()
-                    return true
-                }
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                entered.signal()
+                proceed.wait()
+                return true
             }
             defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
             async let result = capture(fixture)
-            if held {
-                while entered.wait(timeout: .now()) == .timedOut {
-                    try await Task.sleep(nanoseconds: 1_000_000)
-                }
-                try await redraw()
-                // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
-                try await Task.sleep(nanoseconds: 50_000_000)
-                proceed.signal()
-            } else {
-                await Task.yield()
-                try await redraw()
+            while entered.wait(timeout: .now()) == .timedOut {
+                try await Task.sleep(nanoseconds: 1_000_000)
             }
+            redraw()
+            // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            proceed.signal()
             return try await Pixels(result.image)
         }
 
@@ -2598,10 +2614,61 @@
                     paint.background = last ? .yellow : (step.isMultiple(of: 2) ? .cyan : .white)
                     reporter.frame.origin.x = 100
                     CATransaction.flush()
-                    if redrawWhileEncodeHeld { try await Task.sleep(nanoseconds: 20_000_000) }
                 }
             }
             expectNoMagenta(pixels, "draw held=\(redrawWhileEncodeHeld) redraws=\(redraws)")
+        }
+
+        @Test("A drawn layer partly covered for a postHogMask extent shows its uncovered pixels where and as the app drew them")
+        func partlyCoveredDrawnLayerKeepsItsUncoveredPixels() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.window.addSubview(CornerTabView(frame: CGRect(x: 20, y: 40, width: 160, height: 100)))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let isGreen: (RGBA) -> Bool = { $0.green > 200 && $0.red < 60 && $0.blue < 60 }
+            let tab = CGRect(x: 140, y: 110, width: 30, height: 20)
+            #expect(pixels.count(in: tab.insetBy(dx: 1, dy: 1), where: isGreen) == 28 * 18)
+            #expect(pixels.count(where: isGreen) == pixels.count(in: tab, where: isGreen), "green outside the tab")
+            #expect(pixels.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+        }
+
+        @Test(
+            "Main-thread cost of pinning a partly covered layer's backing store, per layer (prints, doesn't assert)",
+            .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")
+        )
+        func pinnedBackingStoreCost() throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+            defer { window.isHidden = true }
+            let nativeScale = window.screen.scale
+            func median(_ values: [Double]) -> Double {
+                values.sorted()[values.count / 2]
+            }
+            var costs: [String] = []
+            for size in [CGSize(width: 402, height: 874), CGSize(width: 370, height: 44)] {
+                let view = SlidingSecretView(frame: CGRect(origin: .zero, size: size))
+                window.addSubview(view)
+                defer { view.removeFromSuperview() }
+                CATransaction.flush()
+                let node = MirrorNode(kind: .plain)
+                node.bounds = view.layer.bounds
+                node.contents = view.layer.contents
+                node.contentsScale = view.layer.contentsScale
+                #expect(node.contents.map(PostHogGPUMirrorCapture.isBackingStore) == true)
+                for scale in [1, nativeScale] {
+                    var times: [Double] = []
+                    for _ in 0 ..< 15 {
+                        let start = CACurrentMediaTime()
+                        _ = try #require(PostHogInlineMask.bitmap(of: node, scale: scale))
+                        times.append((CACurrentMediaTime() - start) * 1000)
+                    }
+                    costs.append("\(Int(size.width))x\(Int(size.height)) at \(scale)x \(median(times))")
+                }
+            }
+            print("PIN-COST per layer median ms (native \(nativeScale)x): \(costs.joined(separator: ", "))")
         }
 
         @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",

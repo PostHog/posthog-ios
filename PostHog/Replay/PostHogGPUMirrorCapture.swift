@@ -143,17 +143,23 @@
         /// key; nil where CALayer doesn't declare it, so older OSes skip it.
         struct PrivateLayerKey {
             let name: String
+            /// Bridged once: KVC takes an `NSString`, and bridging `name` for every layer shows in the mirror walk.
+            private let key: NSString
             private let defaultValue: NSObject?
+            private static let valueForKey = #selector(NSObject.value(forKey:))
 
             init?(_ name: String) {
                 guard CALayer.instancesRespond(to: NSSelectorFromString(name)) else { return nil }
                 self.name = name
+                key = name as NSString
                 defaultValue = CALayer().value(forKey: name) as? NSObject
             }
 
             /// The layer's value when it differs from a fresh layer's.
             func changedValue(in layer: CALayer) -> NSObject? {
-                guard let value = layer.value(forKey: name) as? NSObject, !value.isEqual(defaultValue) else { return nil }
+                guard let value = layer.perform(Self.valueForKey, with: key)?.takeUnretainedValue() as? NSObject,
+                      !value.isEqual(defaultValue)
+                else { return nil }
                 return value
             }
 

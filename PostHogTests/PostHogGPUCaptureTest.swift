@@ -509,6 +509,18 @@
             #expect(try maskedPixels(image, rects).points(where: Self.isMagenta).isEmpty)
         }
 
+        @Test("A layer key reports a value only where it differs from a fresh layer's")
+        func layerKeyReportsChangedValue() throws {
+            let key = try #require(PostHogGPUMirrorCapture.PrivateLayerKey("cornerRadius"))
+            let layer = CALayer()
+            #expect(key.changedValue(in: layer) == nil)
+            layer.cornerRadius = 8
+            #expect(key.changedValue(in: layer) == NSNumber(value: 8))
+            key.reset(on: layer)
+            #expect(layer.cornerRadius == 0)
+            #expect(PostHogGPUMirrorCapture.PrivateLayerKey("posthogNoSuchLayerKey") == nil)
+        }
+
         // MARK: - Masks of uncommitted changes
 
         /// Moves `layer` down by `distance` over a long linear animation, so its presentation stays near the start while

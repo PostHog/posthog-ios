@@ -3797,6 +3797,11 @@ let maxRetryDelay = 30.0
         }
     }
 
+    /// Whether `setup` has completed, without logging when it hasn't.
+    var isSetUp: Bool {
+        setupLock.withLock { enabled }
+    }
+
     private func isEnabled() -> Bool {
         let enabled = setupLock.withLock { self.enabled }
         if !enabled {

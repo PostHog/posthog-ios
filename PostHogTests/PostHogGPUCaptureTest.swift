@@ -108,6 +108,44 @@
         override class var layerClass: AnyClass { TrappingLayer.self }
     }
 
+    /// Adds `pendingSublayer` to its layer on its next layout.
+    private final class SublayerAddingView: UIView {
+        var pendingSublayer: CALayer?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let pendingSublayer { layer.addSublayer(pendingSublayer) }
+            pendingSublayer = nil
+        }
+    }
+
+    /// An app-defined layer that runs `onRead` once, the next time its `isHidden` is read.
+    private final class ReadObservingLayer: CALayer {
+        var onRead: (() -> Void)?
+
+        override init() {
+            super.init()
+        }
+
+        override init(layer: Any) {
+            super.init(layer: layer)
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+        }
+
+        override var isHidden: Bool {
+            get {
+                let onRead = onRead
+                self.onRead = nil
+                onRead?()
+                return super.isHidden
+            }
+            set { super.isHidden = newValue }
+        }
+    }
+
     @Suite("Replay GPU capture", .serialized)
     @MainActor
     struct PostHogGPUCaptureTest: GPUCaptureTesting {
@@ -520,6 +558,168 @@
             #expect(container.layoutCount == layouts)
             #expect(field.frame.minY == 20)
             #expect(try maskedPixels(image, rects).points(where: Self.isMagenta).isEmpty)
+        }
+
+        // MARK: - Layer candidates from the mirror walk
+
+        /// A layer of the class SwiftUI draws `Text` into on iOS 26, taken out of a hosting view: the class can't be
+        /// made directly.
+        private func swiftUITextLayer(_ frame: CGRect) async throws -> CALayer {
+            let type: AnyClass = try #require(NSClassFromString("_TtC7SwiftUIP33_863CCF9D49B535DAEB1C7D61BEE53B5914CGDrawingLayer"))
+            let window = makeWindow()
+            window.rootViewController = UIHostingController(rootView: Text("Secret").font(.title))
+            window.layoutIfNeeded()
+            try await Task.sleep(nanoseconds: 300_000_000)
+            window.layoutIfNeeded()
+            func find(_ layer: CALayer) -> CALayer? {
+                layer.isKind(of: type) ? layer : (layer.sublayers ?? []).lazy.compactMap(find).first
+            }
+            let layer = try #require(find(window.layer))
+            window.rootViewController = nil
+            window.isHidden = true
+            layer.removeFromSuperlayer()
+            try #require(!(layer.delegate is UIView))
+            layer.frame = frame
+            return layer
+        }
+
+        /// A view on the fixture's window that adds `text` to its layer on its next layout, with `extra` already under it.
+        private func textAddingHost(_ fixture: GPUCaptureFixture, extra: CALayer? = nil) async throws -> (host: SublayerAddingView, text: CALayer) {
+            let text = try await swiftUITextLayer(CGRect(x: 10, y: 40, width: 100, height: 30))
+            let host = SublayerAddingView(frame: CGRect(x: 20, y: 20, width: 160, height: 120))
+            extra.map(host.layer.addSublayer)
+            fixture.window.addSubview(host)
+            fixture.window.layoutIfNeeded()
+            CATransaction.flush()
+            host.pendingSublayer = text
+            return (host, text)
+        }
+
+        private func isRecorded(_ layer: CALayer, under owner: CALayer, in frame: PostHogGPUMirrorCapture.Frame) throws -> Bool {
+            try #require(frame.layerCandidates?[ObjectIdentifier(owner)]).contains {
+                if case let .layer(recorded) = $0 { return recorded === layer }
+                return false
+            }
+        }
+
+        /// The frame's mask walk equals the live one and masks `text`.
+        private func expectMaskWalkMatchesLive(_ fixture: GPUCaptureFixture, _ frame: PostHogGPUMirrorCapture.Frame, masking text: CALayer,
+                                               sourceLocation: SourceLocation = #_sourceLocation) throws
+        {
+            let rects = try #require(fixture.integration.maskableRects(for: frame, in: fixture.window).rects, sourceLocation: sourceLocation)
+            let live = try #require(fixture.integration.collectMaskedRegions(in: fixture.window, culledLayers: frame.culledLayers),
+                                    sourceLocation: sourceLocation).map(\.rect)
+            #expect(rects == live, sourceLocation: sourceLocation)
+            let textRect = text.convert(text.bounds, to: fixture.window.layer)
+            #expect(rects.contains { $0.insetBy(dx: -1, dy: -1).contains(textRect) }, "\(rects)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A layout pending at capture runs before the mirror walk records the layers the iOS 26 layer walk masks")
+        func pendingLayoutIsRecordedByTheMirrorWalk() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            host.setNeedsLayout()
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(!frame.containsAppDefinedLayer)
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            try expectMaskWalkMatchesLive(fixture, frame, masking: text)
+        }
+
+        /// The mask rects of `frame`, and the view layers whose walk came from the recorded candidates.
+        private func maskRectsAndRecordedWalks(_ fixture: GPUCaptureFixture, _ frame: PostHogGPUMirrorCapture.Frame) throws -> (rects: [CGRect], recorded: Set<ObjectIdentifier>) {
+            PostHogReplayIntegration.recordedLayerWalksForTesting = []
+            let rects = try #require(fixture.integration.maskableRects(for: frame, in: fixture.window).rects)
+            return (rects, PostHogReplayIntegration.recordedLayerWalksForTesting)
+        }
+
+        /// A rect within a point of `layer`'s own bounds, not just one that contains it.
+        private func isMasked(_ layer: CALayer, by rects: [CGRect], in window: UIWindow) -> Bool {
+            let layerRect = layer.convert(layer.bounds, to: window.layer)
+            return rects.contains { $0.insetBy(dx: -1, dy: -1).contains(layerRect) && layerRect.insetBy(dx: -1, dy: -1).contains($0) }
+        }
+
+        @Test("A recorded layer tagged no-mask stays unmasked, answered from the recorded candidates")
+        func recordedNoMaskLayerStaysUnmasked() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            text.setPostHogNoMask(true, owner: host)
+            host.setNeedsLayout()
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            let (rects, recorded) = try maskRectsAndRecordedWalks(fixture, frame)
+            #expect(recorded.contains(ObjectIdentifier(host.layer)), "the host's layer walk didn't use the recorded candidates")
+            #expect(!isMasked(text, by: rects, in: fixture.window), "\(rects)")
+        }
+
+        @Test("A no-mask tag removed between captures masks the layer on the next capture")
+        func removedNoMaskTagMasksOnTheNextCapture() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            text.setPostHogNoMask(true, owner: host)
+            host.setNeedsLayout()
+
+            let first = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            #expect(try isRecorded(text, under: host.layer, in: first))
+            let (firstRects, firstRecorded) = try maskRectsAndRecordedWalks(fixture, first)
+            first.release()
+            #expect(firstRecorded.contains(ObjectIdentifier(host.layer)), "the first host layer walk didn't use the recorded candidates")
+            #expect(!isMasked(text, by: firstRects, in: fixture.window), "\(firstRects)")
+
+            text.setPostHogNoMask(false, owner: host)
+            let second = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { second.release() }
+            #expect(try isRecorded(text, under: host.layer, in: second))
+            let (secondRects, secondRecorded) = try maskRectsAndRecordedWalks(fixture, second)
+            #expect(secondRecorded.contains(ObjectIdentifier(host.layer)), "the second host layer walk didn't use the recorded candidates")
+            #expect(isMasked(text, by: secondRects, in: fixture.window), "\(secondRects)")
+        }
+
+        @Test("A portal's source is masked where it sits, answered from the recorded candidates")
+        func portalSourceContentIsMaskedFromTheRecordedCandidates() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let (host, text) = try await textAddingHost(fixture)
+            host.setNeedsLayout()
+            fixture.window.layer.addSublayer(try makePortal(showing: host.layer, frame: CGRect(x: 20, y: 200, width: 160, height: 120)))
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(frame.portalSources.contains { $0.view === host })
+            #expect(try isRecorded(text, under: host.layer, in: frame))
+            let (rects, recorded) = try maskRectsAndRecordedWalks(fixture, frame)
+            #expect(recorded.contains(ObjectIdentifier(host.layer)), "the host's layer walk didn't use the recorded candidates")
+            #expect(isMasked(text, by: rects, in: fixture.window), "\(rects)")
+        }
+
+        @Test("A layout an app-defined layer dirties while the mirror walks it runs in build's commit, so the mask walk runs live")
+        func layoutDirtiedDuringTheMirrorWalkFallsBackToTheLiveWalk() async throws {
+            guard #available(iOS 26.0, *) else { return }
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let trigger = ReadObservingLayer()
+            trigger.frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+            trigger.backgroundColor = UIColor.blue.cgColor
+            let (host, text) = try await textAddingHost(fixture, extra: trigger)
+            trigger.onRead = { [weak host] in host?.setNeedsLayout() }
+
+            let frame = try #require(fixture.mirror.build(window: fixture.window, scale: 1))
+            defer { frame.release() }
+            #expect(trigger.onRead == nil, "the walk didn't read the layer")
+            #expect(text.superlayer === host.layer, "the layout didn't run in build")
+            #expect(frame.containsAppDefinedLayer)
+            #expect(try !isRecorded(text, under: host.layer, in: frame))
+            try expectMaskWalkMatchesLive(fixture, frame, masking: text)
         }
 
         @Test("A layer key reports a value only where it differs from a fresh layer's")

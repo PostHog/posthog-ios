@@ -1,5 +1,12 @@
 ## Next
 
+## 4.5.5
+
+### Patch Changes
+
+- bbdf74f: Session replay masks screenshots at the upload resolution in one pass instead of masking at native resolution and then resampling, which cuts the off-main-thread cost of each masked screenshot. Masks are rounded out to whole pixels, so they still cover everything they covered before.
+- 4bc61a8: Session replay masking reads layer classes without a lock on the main thread and, within one mask walk, remembers which layers sit under an app-defined layer instead of walking their ancestors again for each masked view.
+
 ## 4.5.4
 
 ### Patch Changes

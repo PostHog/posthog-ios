@@ -3555,6 +3555,40 @@
             #expect(copy.miterLimit == 2)
         }
 
+        /// A shape layer whose getter hands out the app's own path, which the host can still change.
+        private final class HostPathShapeLayer: CAShapeLayer {
+            nonisolated(unsafe) static var hostPath: CGPath?
+            override var path: CGPath? {
+                get { Self.hostPath }
+                set {}
+            }
+        }
+
+        @Test("A shape layer subclass's path can't be changed by the host after the frame is built")
+        func subclassShapePathIsDetached() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let original = CGRect(x: 0, y: 0, width: 10, height: 10)
+            let hostPath = CGMutablePath()
+            hostPath.addRect(original)
+            HostPathShapeLayer.hostPath = hostPath
+            defer { HostPathShapeLayer.hostPath = nil }
+            let shape = HostPathShapeLayer()
+            shape.frame = CGRect(x: 20, y: 20, width: 100, height: 100)
+            shape.strokeColor = UIColor.black.cgColor
+            shape.lineDashPattern = [7, 3]
+            window.layer.addSublayer(shape)
+            CATransaction.flush()
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            hostPath.addRect(CGRect(x: 0, y: 0, width: 90, height: 90))
+            freezeAndMaterialize(frame)
+            let copy = try #require(mirror.copiesForTesting.compactMap { $0 as? CAShapeLayer }.first { $0.lineDashPattern == [7, 3] })
+            #expect(try #require(copy.path).boundingBox == original)
+        }
+
         @Test("No GPU warm-up runs while the app is in the background, and one runs once it becomes active")
         func noWarmUpInBackground() async throws {
             let mirror = try makeMirror()

@@ -215,6 +215,9 @@
             let name: String
             /// Bridged once: KVC takes an `NSString`, and bridging `name` for every layer shows in the mirror walk.
             private let key: NSString
+            /// `key` for `shouldArchiveValue(forKey:)`, nil for a key that check doesn't skip reads of. NSString-backed,
+            /// so passing it back to Objective-C doesn't bridge it again.
+            private let archiveKey: String?
             private let defaultValue: NSObject?
             private static let valueForKey = #selector(NSObject.value(forKey:))
 
@@ -222,11 +225,15 @@
                 guard CALayer.instancesRespond(to: NSSelectorFromString(name)) else { return nil }
                 self.name = name
                 key = name as NSString
+                // UIKit's layers archive contentsMultiplyColor while it's unset, so checking first would only add a call.
+                archiveKey = name == "contentsMultiplyColor" ? nil : key as String
                 defaultValue = CALayer().value(forKey: name) as? NSObject
             }
 
             /// The layer's value when it differs from a fresh layer's.
             func changedValue(in layer: CALayer) -> NSObject? {
+                // A layer archives only the keys set on it: cheaper than reading a value KVC boxes, mostly to the default.
+                if let archiveKey, !layer.shouldArchiveValue(forKey: archiveKey) { return nil }
                 guard let value = layer.perform(Self.valueForKey, with: key)?.takeUnretainedValue() as? NSObject,
                       !value.isEqual(defaultValue)
                 else { return nil }
@@ -397,6 +404,9 @@
         private static let cullMargin: CGFloat = 1
         private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         private static let defaultAnchor = CGPoint(x: 0.5, y: 0.5)
+        private static let resize = CALayerContentsGravity.resize.rawValue as NSString
+        private static let resizeAspect = CALayerContentsGravity.resizeAspect.rawValue as NSString
+        private static let linear = CALayerContentsFilter.linear.rawValue as NSString
         private static let nextTurnFallbackDelay: TimeInterval = 0.02
         /// iOS 26 rounds UIKit's own views (button backgrounds, `cornerConfiguration`, sheets) per corner through this,
         /// leaving `cornerRadius` at 0.
@@ -712,7 +722,7 @@
             if info.copiesWithInitLayer, PostHogGlassStandIn.isGlassBackground(source) { walk.glass = PostHogGlassStandIn.kind(of: source) }
             defer { walk.glass = enclosingGlass }
             var children: [MirrorNode] = []
-            for child in source.sublayers ?? [] {
+            source.forEachSublayer { child in
                 if let childCopy = mirror(child, parent: space, walk: &walk) {
                     children.append(childCopy)
                 }
@@ -888,9 +898,10 @@
             if info.copiesWithInitLayer || info.kind == .shape || layer.filters != nil { return nil }
             if layer.shadowOpacity > 0, layer.shadowColor != nil { return nil }
             let bounds = layer.bounds
-            let gravity = layer.contentsGravity
-            guard !info.metal, let contents = layer.contents, gravity != .resize, gravity != .resizeAspect else { return bounds }
-            return Self.contentsExtent(contents, gravity: gravity, bounds: bounds, contentsScale: layer.contentsScale, contentsRect: layer.contentsRect)
+            guard !info.metal, let contents = layer.contents, let gravity = layer.contentsGravityName,
+                  !gravity.isEqual(Self.resize), !gravity.isEqual(Self.resizeAspect) else { return bounds }
+            return Self.contentsExtent(contents, gravity: CALayerContentsGravity(rawValue: gravity as String), bounds: bounds,
+                                       contentsScale: layer.contentsScale, contentsRect: layer.contentsRect)
         }
 
         /// `ownExtent` for contents drawn with a gravity that doesn't scale them to the bounds.
@@ -982,15 +993,15 @@
             if drawsPixels, source.contentsScale > scale {
                 // Minified from screen scale, the default filter drops thin strokes such as glyph stems; trilinear keeps them.
                 copy.minificationFilter = .trilinear
-            } else if source.minificationFilter != .linear {
-                copy.minificationFilter = source.minificationFilter
+            } else if let filter = source.minificationFilterName, !filter.isEqual(Self.linear) {
+                copy.minificationFilter = CALayerContentsFilter(rawValue: filter as String)
             }
             guard let contents else { return }
             copy.contents = contents
-            if source.contentsGravity != .resize { copy.contentsGravity = source.contentsGravity }
+            if let gravity = source.contentsGravityName, !gravity.isEqual(Self.resize) { copy.contentsGravity = .init(rawValue: gravity as String) }
             if presentation.contentsRect != Self.unitRect { copy.contentsRect = presentation.contentsRect }
             if source.contentsCenter != Self.unitRect { copy.contentsCenter = source.contentsCenter }
-            if source.magnificationFilter != .linear { copy.magnificationFilter = source.magnificationFilter }
+            if let filter = source.magnificationFilterName, !filter.isEqual(Self.linear) { copy.magnificationFilter = .init(rawValue: filter as String) }
             for key in Self.contentsKeys {
                 if let value = key.changedValue(in: presentation) { key.set(value, on: copy) }
             }
@@ -1040,7 +1051,8 @@
                 copy.truncationMode = text.truncationMode
             case .shape:
                 let shape = presentation as! CAShapeLayer
-                copy.path = shape.path.map(Self.detachedPath)
+                // CAShapeLayer's setter stores its own immutable copy; a subclass's getter may return the host's mutable path.
+                copy.path = type(of: shape) == CAShapeLayer.self ? shape.path : shape.path.map(Self.detachedPath)
                 copy.fillColor = shape.fillColor
                 copy.strokeColor = shape.strokeColor
                 copy.lineWidth = shape.lineWidth

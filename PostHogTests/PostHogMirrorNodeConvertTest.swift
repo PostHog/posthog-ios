@@ -170,4 +170,47 @@
             #expect(converted.isNull || converted.isInfinite || converted.size != .zero, "\(expected) vs \(converted)")
         }
     }
+
+    @Suite("Sublayer walk")
+    struct PostHogSublayerWalkTest {
+        private static func parent(_ names: String...) -> (CALayer, [CALayer]) {
+            let parent = CALayer()
+            let children = names.map { name -> CALayer in
+                let child = CALayer()
+                child.name = name
+                parent.addSublayer(child)
+                return child
+            }
+            return (parent, children)
+        }
+
+        @Test("visits every sublayer when the body removes the later ones")
+        func removingSublayersDuringTheWalk() {
+            let (parent, children) = Self.parent("a", "b", "c")
+            var visited: [String] = []
+            parent.forEachSublayer { layer in
+                visited.append(layer.name ?? "")
+                if layer === children[0] {
+                    children[1].removeFromSuperlayer()
+                    children[2].removeFromSuperlayer()
+                }
+            }
+            #expect(visited == ["a", "b", "c"])
+            #expect(parent.sublayers?.count == 1)
+        }
+
+        @Test("visits the sublayers it started with when the body inserts one")
+        func insertingASublayerDuringTheWalk() {
+            let (parent, children) = Self.parent("a", "b", "c")
+            let inserted = CALayer()
+            inserted.name = "d"
+            var visited: [String] = []
+            parent.forEachSublayer { layer in
+                visited.append(layer.name ?? "")
+                if layer === children[0] { parent.insertSublayer(inserted, at: 0) }
+            }
+            #expect(visited == ["a", "b", "c"])
+            #expect(parent.sublayers?.count == 4)
+        }
+    }
 #endif

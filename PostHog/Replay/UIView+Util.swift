@@ -382,6 +382,33 @@
     }
 
     extension CALayer {
+        private static let sublayersGetter = #selector(getter: CALayer.sublayers)
+        private static let contentsGravityGetter = #selector(getter: CALayer.contentsGravity)
+        private static let minificationFilterGetter = #selector(getter: CALayer.minificationFilter)
+        private static let magnificationFilterGetter = #selector(getter: CALayer.magnificationFilter)
+
+        // These read the NSString CALayer returns, without bridging it to a Swift String.
+        var contentsGravityName: NSString? { string(Self.contentsGravityGetter) }
+        var minificationFilterName: NSString? { string(Self.minificationFilterGetter) }
+        var magnificationFilterName: NSString? { string(Self.magnificationFilterGetter) }
+
+        private func string(_ getter: Selector) -> NSString? {
+            guard let object = perform(getter)?.takeUnretainedValue() else { return nil }
+            return unsafeDowncast(object, to: NSString.self)
+        }
+
+        /// Calls `body` with each sublayer, read through the public getter without bridging the array to a Swift
+        /// Array. The getter returns the layer's live array, so the walk runs on a copy that holds each sublayer:
+        /// `body` may add or remove sublayers.
+        func forEachSublayer(_ body: (CALayer) -> Void) {
+            guard let sublayers = perform(Self.sublayersGetter)?.takeUnretainedValue(),
+                  let array = CFArrayCreateCopy(nil, unsafeBitCast(sublayers, to: CFArray.self))
+            else { return }
+            for index in 0 ..< CFArrayGetCount(array) {
+                body(Unmanaged<CALayer>.fromOpaque(CFArrayGetValueAtIndex(array, index)!).takeUnretainedValue())
+            }
+        }
+
         func toPresentationRect(_ window: UIWindow?, outsets: UIEdgeInsets = .zero) -> CGRect {
             if hasAppDefinedLayerInChain {
                 return failingClosedWhileAnimating(convert(bounds.outset(by: outsets), to: window?.layer), in: window)

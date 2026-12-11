@@ -1,5 +1,22 @@
 ## Next
 
+## 4.5.4
+
+### Patch Changes
+
+- ef7b50c: Session replay finds the `ph-no-capture`, `ph-no-mask` and `ph-no-rageclick` tokens in accessibility identifiers and labels faster, for ASCII and most non-ASCII labels. This cuts main-thread time per masked snapshot on screens with many views. A label that contains a character which case-folds to ASCII letters (such as ß, ı or the Kelvin sign) still uses the full Foundation search. Matching is unchanged.
+- 9ab82bf: GPU session replay capture now renders and reads back each frame off the main thread. The main thread still mirrors and masks the window, then hands the frame off on its next run-loop turn.
+- a8d2958: Session replay checks a view's `ph-no-mask` and `ph-no-capture` tokens with one read and one scan, and the experimental GPU screenshot capture (`screenshotModeGPUCapture`) does less work per layer when it mirrors the window. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- c343fde: The experimental GPU screenshot capture (`screenshotModeGPUCapture`) reuses its walk of the window for the mask walk: for the app-defined layer check, and on iOS 26 for finding the SwiftUI text, image and drawing-group layers to mask. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- af7916b: GPU session replay capture now builds its mirror of the window as plain records and masks those, then makes the layers in one step before the render. Frames stay the same.
+- 93fe706: The experimental GPU screenshot capture (`screenshotModeGPUCapture`) reads layer properties more cheaply when it copies the window: it skips private layer properties a layer doesn't hold, reads sublayers and contents names without converting them to Swift types, and keeps shape paths without copying them. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- 1b1171c: Session replay's GPU capture now finds the views to mask from the views its mirror already walked, instead of walking the view tree a second time. A view whose recorded children don't match its subviews is walked as before. This cuts main-thread time per captured frame. What is masked is unchanged.
+- 112a8d6: Session replay's experimental GPU screenshot capture (`screenshotModeGPUCapture`) reads the private layer properties it copies with less work per layer. This cuts main-thread time per captured frame by a few percent on screens with many layers. What is captured and masked is unchanged.
+- be3d788: Session replay's mask walk now answers its class checks for a view (text, image, web view, React Native, SwiftUI and similar types) once per view class and layer class, instead of once per view. This cuts main-thread time per captured frame on both screenshot capture paths. What is masked is unchanged.
+- 70c49e6: Session replay captures on iOS now start just after the app's next display frame is committed, instead of at a time unrelated to the frame. The capture's main-thread work then gets the whole frame interval, which reduces dropped frames on 120 Hz screens. A capture can start up to one frame later than before, and at most 100 ms later when the screen does not update.
+- 9feb9ce: The session replay and surveys run-loop observer no longer reads `UIApplication.applicationState` on every run-loop cycle. It reads the state once when it starts, then follows the app's background and foreground notifications.
+- 88c785f: GPU session replay capture now makes and removes its mirror layers off the main thread, on the queue that renders them. The main thread only records and masks the window.
+
 ## 4.5.3
 
 ### Patch Changes

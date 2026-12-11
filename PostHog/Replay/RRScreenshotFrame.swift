@@ -83,9 +83,10 @@ class RRScreenshotFrame {
             }
         }
 
-        /// Resamples and masks in one pass, filling every upload pixel that a masked native pixel falls in: at `.medium`
-        /// a downsampled pixel only reads native pixels inside its own area. `.copy` skips the alpha blend, which on a
-        /// transparent bitmap gives the same result.
+        /// Resamples and masks in one pass, filling every upload pixel that a masked native pixel falls in. That hides
+        /// what a mask covers only because `.medium` downsampling reads no native pixel outside an upload pixel's own
+        /// area (`.high` and `.default` do; `RRScreenshotFrameOnePassMaskTest` checks it). `.copy` skips the alpha
+        /// blend, which on a transparent bitmap gives the same result.
         private static func paintMasks(_ masks: [CGRect], on image: UIImage, pixelScale: CGFloat) -> UIImage? {
             let downsampling = pixelScale < image.scale
             // A native pixel a mask edge only partly covers still holds some of what the mask covers.

@@ -15,10 +15,12 @@
         }
 
         let kind: Kind
-        /// The layer this node copies; nil for layers the mirror or the mask adds, and after `dropSources`.
+        /// The layer this node copies; nil for layers the mirror or the mask adds, and after `dropSource`.
         private(set) var source: CALayer?
-        /// Whether the node copies a window layer, which stays known after `dropSources`.
+        /// Whether the node copies a window layer, which stays known after `dropSource`.
         let isCopy: Bool
+        /// Whether the mirror made this copy outside any portal.
+        var isInPlaceCopy = false
         /// Where the mirror placed the node; nil when it couldn't (3D or flipped geometry above it, or through a portal).
         var placement: PostHogInlineMask.Placement?
         /// A layer made on main from a live one (a backdrop, glass panel material), in a transaction main committed.
@@ -94,9 +96,23 @@
             get { children.isEmpty ? nil : children }
             set {
                 children.forEach { $0.superlayer = nil }
-                children = []
                 hasSetSublayers = true
-                newValue?.forEach(addSublayer)
+                guard let newValue else {
+                    children = []
+                    return
+                }
+                // Fresh nodes are taken as given; from the first one already placed (or listed twice), each moves as
+                // `addSublayer` moves it.
+                children = newValue
+                for index in newValue.indices {
+                    let node = newValue[index]
+                    guard node.superlayer == nil else {
+                        children = Array(newValue[..<index])
+                        newValue[index...].forEach(addSublayer)
+                        return
+                    }
+                    node.superlayer = self
+                }
             }
         }
 
@@ -523,12 +539,10 @@
 
         // MARK: - Layers
 
-        /// Main thread. Lets go of the window's layers, so the nodes, freed off-main, never hold a window layer's last
+        /// Main thread. Lets go of the window's layer, so the node, freed off-main, never holds a window layer's last
         /// reference.
-        func dropSources() {
+        func dropSource() {
             source = nil
-            children.forEach { $0.dropSources() }
-            _mask??.dropSources()
         }
 
         /// Any thread, inside a transaction the caller commits. Builds the layer tree from the nodes alone and the layers

@@ -106,6 +106,18 @@
             postHogNoMask || containsAccessibilityToken("ph-no-mask")
         }
 
+        /// `isNoMask()` and `isNoCapture()`, from one read and one scan of the accessibility identifier and label.
+        func noMaskAndNoCapture() -> (noMask: Bool, noCapture: Bool) {
+            var tokens = accessibilityIdentifier.map { AccessibilityTokenScan.maskingTokens(in: $0) } ?? .init()
+            // read from the parent's view, as `containsAccessibilityToken` does
+            if !tokens.noMask || !tokens.noCapture, let label = super.accessibilityLabel {
+                let inLabel = AccessibilityTokenScan.maskingTokens(in: label)
+                tokens.noMask = tokens.noMask || inLabel.noMask
+                tokens.noCapture = tokens.noCapture || inLabel.noCapture
+            }
+            return (postHogNoMask || tokens.noMask, tokens.noCapture)
+        }
+
         /// Whether this view is explicitly marked to be excluded from rage click detection,
         /// via the `ph-no-rageclick` token on its `accessibilityIdentifier` or `accessibilityLabel`.
         func isNoRageClick() -> Bool {
@@ -592,6 +604,64 @@
                 return true
             default:
                 return false
+            }
+        }
+
+        /// Whether a string holds `ph-no-mask` and `ph-no-capture`, each as `contains` answers it.
+        struct MaskingTokens: Equatable {
+            var noMask = false
+            var noCapture = false
+        }
+
+        /// `contains` for both masking tokens, in one scan for their shared prefix.
+        static func maskingTokens(in string: String) -> MaskingTokens {
+            if let answer = string.utf8.withContiguousStorageIfAvailable({ maskingTokens($0, in: string) }) {
+                return answer
+            }
+            let scan = { (units: UnsafeBufferPointer<UInt16>) in maskingTokens(units, in: string) }
+            return string.utf16.withContiguousStorageIfAvailable(scan) ?? Array(string.utf16).withUnsafeBufferPointer(scan)
+        }
+
+        private static func maskingTokens<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, in string: String
+        ) -> MaskingTokens {
+            guard let firstNonASCII = units.firstIndex(where: { $0 >= 0x80 }) else {
+                return asciiMaskingTokens(units)
+            }
+            // As in `contains`, per token: Foundation answers a hit, or any string that may fold.
+            let mayFold = Unit.bitWidth == 16
+                ? units[firstNonASCII...].contains { foldsToASCII(UInt32($0)) }
+                : string.unicodeScalars.contains { foldsToASCII($0.value) }
+            var tokens = mayFold ? MaskingTokens(noMask: true, noCapture: true) : asciiMaskingTokens(units)
+            if tokens.noMask { tokens.noMask = string.range(of: "ph-no-mask", options: .caseInsensitive) != nil }
+            if tokens.noCapture { tokens.noCapture = string.range(of: "ph-no-capture", options: .caseInsensitive) != nil }
+            return tokens
+        }
+
+        private static func asciiMaskingTokens<Unit: FixedWidthInteger & UnsignedInteger>(_ units: UnsafeBufferPointer<Unit>) -> MaskingTokens {
+            var tokens = MaskingTokens()
+            let prefixLength = 6 // "ph-no-"
+            let shortest = prefixLength + 4 // "mask"
+            guard units.count >= shortest else { return tokens }
+            for start in 0 ... units.count - shortest where asciiHas(units, "ph-no-", at: start) {
+                let suffix = start + prefixLength
+                if !tokens.noMask, asciiHas(units, "mask", at: suffix) { tokens.noMask = true }
+                if !tokens.noCapture, asciiHas(units, "capture", at: suffix) { tokens.noCapture = true }
+                if tokens.noMask, tokens.noCapture { break }
+            }
+            return tokens
+        }
+
+        /// Whether `needle`, lowercase ASCII, sits at `start`, ignoring ASCII case.
+        private static func asciiHas<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, _ needle: StaticString, at start: Int
+        ) -> Bool {
+            needle.withUTF8Buffer { needle in
+                guard start + needle.count <= units.count else { return false }
+                for index in 0 ..< needle.count where lowercased(units[start + index]) != Unit(needle[index]) {
+                    return false
+                }
+                return true
             }
         }
 

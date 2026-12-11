@@ -107,7 +107,9 @@
         /// and under each portal that shows it. Each copy carries its source and placement.
         struct CopyMap {
             private var copies: [MirrorNode] = []
-            private var bySource: [ObjectIdentifier: [MirrorNode]] = [:]
+            /// Each source's first copy; `laterCopies` holds the rest, so most sources need no array.
+            private var bySource: [ObjectIdentifier: MirrorNode] = [:]
+            private var laterCopies: [ObjectIdentifier: [MirrorNode]] = [:]
             /// In-place copies hidden because a portal that hides its source draws the source instead.
             private var hiddenByPortal: Set<ObjectIdentifier> = []
 
@@ -122,7 +124,32 @@
             mutating func record(_ copy: MirrorNode) {
                 guard let source = copy.source else { return }
                 copies.append(copy)
-                bySource[ObjectIdentifier(source), default: []].append(copy)
+                let id = ObjectIdentifier(source)
+                if let first = bySource.updateValue(copy, forKey: id) {
+                    bySource[id] = first
+                    laterCopies[id, default: []].append(copy)
+                }
+            }
+
+            /// The last copy of `source` made outside any portal.
+            func inPlaceCopy(of source: CALayer) -> MirrorNode? {
+                Self.copies(of: ObjectIdentifier(source), bySource: bySource, laterCopies: laterCopies).last { $0.isInPlaceCopy }
+            }
+
+            func hasInPlaceCopy(of source: CALayer) -> Bool {
+                inPlaceCopy(of: source) != nil
+            }
+
+            fileprivate static func copies(of id: ObjectIdentifier, bySource: [ObjectIdentifier: MirrorNode],
+                                           laterCopies: [ObjectIdentifier: [MirrorNode]]) -> [MirrorNode]
+            {
+                guard let first = bySource[id] else { return [] }
+                return [first] + (laterCopies[id] ?? [])
+            }
+
+            /// Main thread. Only copies have a source, and every copy is recorded here.
+            func dropSources() {
+                copies.forEach { $0.dropSource() }
             }
 
             mutating func recordHiddenByPortal(_ copy: MirrorNode) {
@@ -141,7 +168,7 @@
             }
 
             func index() -> CopyIndex {
-                CopyIndex(bySource: bySource, hiddenByPortal: hiddenByPortal, count: copies.count)
+                CopyIndex(bySource: bySource, laterCopies: laterCopies, hiddenByPortal: hiddenByPortal, count: copies.count)
             }
         }
 
@@ -153,7 +180,8 @@
         }
 
         struct CopyIndex {
-            fileprivate let bySource: [ObjectIdentifier: [MirrorNode]]
+            fileprivate let bySource: [ObjectIdentifier: MirrorNode]
+            fileprivate let laterCopies: [ObjectIdentifier: [MirrorNode]]
             fileprivate let hiddenByPortal: Set<ObjectIdentifier>
             let count: Int
 
@@ -170,7 +198,7 @@
             }
 
             func copies(of source: CALayer) -> [MirrorNode] {
-                bySource[ObjectIdentifier(source)] ?? []
+                CopyMap.copies(of: ObjectIdentifier(source), bySource: bySource, laterCopies: laterCopies)
             }
 
             func source(of copy: MirrorNode) -> CALayer? {

@@ -452,6 +452,58 @@
             #expect(mapped.isEmpty)
         }
 
+        @Test("The fused masking-token scan answers as the per-token scan, on random and fold-case strings")
+        func maskingTokensAgreeWithPerTokenScan() {
+            let fixed = [
+                "", "PH-NO-MASK", "ph-no-maskph-no-capture", "PH-NO-CAPTUREph-no-mask", "ph-no-ph-no-mask", "ph-no-captur",
+                "ph-no-ma\u{301}sk", "ph-no-\u{301}capture", "ph-no-mask\u{301}", "ph\u{301}-no-capture", "ph-no-ma\u{17F}k",
+                "PH-NO-MA\u{17F}K", "ph-no-mas\u{212A}", "ph-no-captu\u{212A}e", "ph-no-capture\u{DF}", "\u{DF} ph-no-mask",
+                "Stra\u{DF}e ph-no-capture", "\u{130}ph-no-mask", "ph-no-capture\u{131}", "\u{FB01}ph-no-capture",
+                "\u{65E5}\u{672C} PH-NO-MASK \u{1F600}", "caf\u{E9} ph-no-capture",
+            ]
+            let pieces = [
+                "ph-no-", "PH-NO-", "Ph-No-", "mask", "MASK", "capture", "CaPtUrE", "ph-no-mask", "ph-no-capture", "ph-no-maskph-no-capture",
+                "ph", "-", "no", "-no-", "ma", "sk", "capt", "ure", "x", " ", ".", "\u{301}", "\u{308}", "\u{DF}", "\u{1E9E}", "\u{17F}",
+                "\u{212A}", "\u{130}", "\u{131}", "\u{FB01}", "\u{FB06}", "\u{E9}", "e\u{301}", "\u{65E5}", "\u{1F600}", "\u{200B}",
+            ]
+            var random = SplitMix64(seed: 0x5048_4E4F)
+            let generated = (0 ..< 20000).map { _ in
+                (0 ..< Int(random.next() % 9)).map { _ in pieces[Int(random.next() % UInt64(pieces.count))] }.joined()
+            }
+            var mismatches: [String] = []
+            for string in fixed + generated {
+                for candidate in [string, NSString(string: string) as String] {
+                    let expected = AccessibilityTokenScan.MaskingTokens(
+                        noMask: AccessibilityTokenScan.contains(candidate, token: "ph-no-mask"),
+                        noCapture: AccessibilityTokenScan.contains(candidate, token: "ph-no-capture")
+                    )
+                    if AccessibilityTokenScan.maskingTokens(in: candidate) != expected { mismatches.append(candidate.debugDescription) }
+                }
+            }
+            #expect(mismatches.isEmpty, "\(mismatches.prefix(10))")
+            #expect(generated.contains { $0.lowercased().contains("ph-no-mask") } && generated.contains { $0.lowercased().contains("ph-no-capture") })
+        }
+
+        @Test("A view's noMaskAndNoCapture answers as isNoMask and isNoCapture")
+        @MainActor
+        func viewMarksAgree() {
+            let carriers: [(String?, String?)] = [
+                (nil, nil), ("", ""), ("PH-NO-MASK", nil), (nil, "x ph-no-mask"), ("ph-no-capture", "ph-no-mask"),
+                ("ph-no-maskph-no-capture", nil), ("ph-no-mas\u{212A}", "ph-no-captur\u{212A}"), ("Stra\u{DF}e", "\u{65E5} ph-no-capture"),
+            ]
+            for (identifier, label) in carriers {
+                for flagged in [false, true] {
+                    let view = UIView()
+                    view.accessibilityIdentifier = identifier
+                    view.accessibilityLabel = label
+                    if flagged { view.setPostHogNoMask(true, owner: view) }
+                    let marks = view.noMaskAndNoCapture()
+                    #expect(marks.noMask == view.isNoMask() && marks.noCapture == view.isNoCapture(),
+                            "\(String(describing: identifier)) / \(String(describing: label)) / \(flagged)")
+                }
+            }
+        }
+
         @Test("Views agree for identifier, label, nil and empty carriers")
         @MainActor
         func viewCarriersAgree() {
@@ -471,6 +523,19 @@
                 #expect(actual == (expected("ph-no-mask"), expected("ph-no-capture"), expected("ph-no-rageclick")),
                         "\(String(describing: identifier)) / \(String(describing: label))")
             }
+        }
+    }
+
+    /// A seeded generator, so a failing random case reproduces.
+    private struct SplitMix64: RandomNumberGenerator {
+        var seed: UInt64
+
+        mutating func next() -> UInt64 {
+            seed &+= 0x9E37_79B9_7F4A_7C15
+            var value = seed
+            value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+            return value ^ (value >> 31)
         }
     }
 

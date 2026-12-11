@@ -113,12 +113,12 @@
         }
 
         private func containsAccessibilityToken(_ token: String) -> Bool {
-            if let identifier = accessibilityIdentifier, identifier.range(of: token, options: .caseInsensitive) != nil {
+            if let identifier = accessibilityIdentifier, AccessibilityTokenScan.contains(identifier, token: token) {
                 return true
             }
             // read accessibilityLabel from the parent's view to skip the RCTRecursiveAccessibilityLabel on RN which is slow and may cause an endless loop
             // see https://github.com/facebook/react-native/issues/33084
-            if let label = super.accessibilityLabel, label.range(of: token, options: .caseInsensitive) != nil {
+            if let label = super.accessibilityLabel, AccessibilityTokenScan.contains(label, token: token) {
                 return true
             }
             return false
@@ -561,6 +561,76 @@
 
         func setPostHogNoRageClick(_ enabled: Bool, owner: UIView) {
             setPostHogFlag(&AssociatedKeys.phNoRageClick, enabled: enabled, owner: owner)
+        }
+    }
+
+    /// Case-insensitive token search that answers exactly like `String.range(of:options: .caseInsensitive)`
+    /// for a lowercase ASCII token, without Foundation's slow case folding in the common case. It scans the
+    /// string's UTF-8 storage, or one UTF-16 copy of a bridged non-ASCII `NSString`, and asks Foundation only
+    /// when a scalar that folds to ASCII is present (Kelvin sign, long s, sharp s, ...) or a non-ASCII string has a hit.
+    enum AccessibilityTokenScan {
+        /// `token` must be lowercase ASCII.
+        static func contains(_ string: String, token: String) -> Bool {
+            if let answer = string.utf8.withContiguousStorageIfAvailable({ contains($0, in: string, token: token) }) {
+                return answer
+            }
+            // Bridged non-ASCII NSStrings: one bulk UTF-16 copy is cheaper than transcoding to UTF-8. String.utf16 has no
+            // contiguous storage here and copies one unit per call, so the copy goes through NSString.
+            let bridged = string as NSString
+            let length = bridged.length
+            guard length > 0 else { return false }
+            return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: length) { units in
+                bridged.getCharacters(units.baseAddress!, range: NSRange(location: 0, length: length))
+                return contains(UnsafeBufferPointer(units), in: string, token: token)
+            }
+        }
+
+        /// Whether Foundation's case-insensitive search can fold this non-ASCII scalar to ASCII letters.
+        static func foldsToASCII(_ value: UInt32) -> Bool {
+            switch value {
+            case 0xDF, 0x130, 0x131, 0x149, 0x17F, 0x1F0, 0x1E96 ... 0x1E9A, 0x1E9E, 0x212A, 0xFB00 ... 0xFB06:
+                return true
+            default:
+                return false
+            }
+        }
+
+        private static func contains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, in string: String, token: String
+        ) -> Bool {
+            guard let firstNonASCII = units.firstIndex(where: { $0 >= 0x80 }) else {
+                return asciiContains(units, token: token)
+            }
+            // Only Foundation can answer when a scalar folds to ASCII, or when a combining mark could split a hit.
+            let mayFold = Unit.bitWidth == 16
+                ? units[firstNonASCII...].contains { foldsToASCII(UInt32($0)) }
+                : string.unicodeScalars.contains { foldsToASCII($0.value) }
+            guard mayFold || asciiContains(units, token: token) else { return false }
+            return string.range(of: token, options: .caseInsensitive) != nil
+        }
+
+        private static func asciiContains<Unit: FixedWidthInteger & UnsignedInteger>(
+            _ units: UnsafeBufferPointer<Unit>, token: String
+        ) -> Bool {
+            var token = token
+            return token.withUTF8 { needle in
+                let last = units.count - needle.count
+                guard last >= 0 else { return false }
+                for start in 0 ... last {
+                    var index = 0
+                    while index < needle.count, lowercased(units[start + index]) == Unit(needle[index]) {
+                        index += 1
+                    }
+                    if index == needle.count {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        private static func lowercased<Unit: FixedWidthInteger & UnsignedInteger>(_ unit: Unit) -> Unit {
+            unit >= 0x41 && unit <= 0x5A ? unit | 0x20 : unit
         }
     }
 #endif

@@ -243,10 +243,7 @@
                 return false
             }
 
-            return postHog.isFeatureEnabled(
-                flagKey,
-                sendFeatureFlagEvent: postHog.config.sendFeatureFlagEvent && !flagKey.hasPrefix("survey-targeting-")
-            )
+            return postHog.isFeatureEnabled(flagKey, sendFeatureFlagEvent: false)
         }
 
         private func matchesLinkedFlagVariant(_ survey: PostHogSurvey) -> Bool {

@@ -15,8 +15,10 @@
         }
 
         let kind: Kind
-        /// The layer this node copies; nil for layers the mirror or the mask adds.
-        let source: CALayer?
+        /// The layer this node copies; nil for layers the mirror or the mask adds, and after `dropSources`.
+        private(set) var source: CALayer?
+        /// Whether the node copies a window layer, which stays known after `dropSources`.
+        let isCopy: Bool
         /// Where the mirror placed the node; nil when it couldn't (3D or flipped geometry above it, or through a portal).
         var placement: PostHogInlineMask.Placement?
         /// A layer made on main from a live one (a backdrop, glass panel material), in a transaction main committed.
@@ -33,6 +35,7 @@
         init(kind: Kind, source: CALayer? = nil) {
             self.kind = kind
             self.source = source
+            isCopy = source != nil
             prebuilt = nil
             isBackdrop = false
         }
@@ -40,6 +43,7 @@
         init(prebuilt: CALayer, kind: Kind, isBackdrop: Bool, source: CALayer? = nil) {
             self.kind = kind
             self.source = source
+            isCopy = source != nil
             self.prebuilt = prebuilt
             self.isBackdrop = isBackdrop
         }
@@ -518,6 +522,14 @@
         }
 
         // MARK: - Layers
+
+        /// Main thread. Lets go of the window's layers, so the nodes, freed off-main, never hold a window layer's last
+        /// reference.
+        func dropSources() {
+            source = nil
+            children.forEach { $0.dropSources() }
+            _mask??.dropSources()
+        }
 
         /// Any thread, inside a transaction the caller commits. Builds the layer tree from the nodes alone and the layers
         /// prebuilt on main: no host layer, UIKit or presentation is read. `made` sees each node with its layer.

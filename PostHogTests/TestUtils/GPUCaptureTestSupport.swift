@@ -62,6 +62,13 @@
             lifecycle.simulateAppDidEnterBackground()
         }
 
+        /// `freeze`, then waits for the encode queue to make the frame's layers, for a test that reads them or encodes on
+        /// main.
+        func freezeAndMaterialize(_ frame: PostHogGPUMirrorCapture.Frame) {
+            frame.freeze()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+        }
+
         func makeFixture(window: UIWindow? = nil, gpu: Bool = true) async throws -> GPUCaptureFixture {
             let mirror = try makeMirror()
             let window = window ?? makeWindow()

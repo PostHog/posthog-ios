@@ -2672,6 +2672,26 @@
             #expect(pixels.count(in: rest, where: Self.isBlack) == 220 * 640, "the layer was covered, not replaced")
         }
 
+        @Test("Partly covered drawn layers past the capture's pin budget are replaced whole")
+        func partlyCoveredLayersPastPinBudgetAreReplacedWhole() async throws {
+            let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
+            defer { fixture.close() }
+            // Five layers under the per-layer cap whose pins together run past the capture's budget.
+            var strips: [CGRect] = []
+            for index in 0 ..< 5 {
+                let x = CGFloat(index) * 64
+                fixture.window.addSubview(SlidingSecretView(frame: CGRect(x: x, y: 0, width: 900, height: 1000)))
+                let reporter = PostHogMaskReporterUIView(frame: CGRect(x: x, y: 0, width: 64, height: 100))
+                fixture.window.addSubview(reporter)
+                strips.append(CGRect(x: x + 2, y: 102, width: 60, height: 536))
+            }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let replaced = strips.filter { pixels.count(in: $0, where: Self.isBlack) == 60 * 536 }
+            #expect(!replaced.isEmpty, "every layer was covered, none replaced")
+        }
+
         @Test(
             "Main-thread cost of pinning a partly covered layer's backing store, per layer (prints, doesn't assert)",
             .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")

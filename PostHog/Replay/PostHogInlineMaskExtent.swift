@@ -511,13 +511,19 @@
         /// the store's buffers in place, and the frame reads them only when the encode queue makes its layers, so a redraw
         /// before then would show new content under covers placed for the old. Nil when one can't be drawn; true when one
         /// was drawn below its own scale, whose coarser pixels the frame can blend across the cover's edge.
-        private func pinBackingStore(of copies: [MirrorNode], toWindow: CGAffineTransform) -> Bool? {
+        private mutating func pinBackingStore(of copies: [MirrorNode], toWindow: CGAffineTransform) -> Bool? {
             let windowScale = scale * sqrt(abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c))
             var resampled = false
             for copy in copies {
                 guard let contents = copy.contents, PostHogGPUMirrorCapture.isBackingStore(contents) else { continue }
                 let pixelScale = min(copy.contentsScale, windowScale)
-                guard let pinned = PostHogInlineMask.bitmap(of: copy, scale: pixelScale) else { return nil }
+                let bytes = PostHogInlineMask.bitmapBytes(copy.bounds.size, scale: pixelScale)
+                // The bitmap is drawn upright into bounds, which a contents transform would turn or move again.
+                guard pinnedBytes + bytes <= PostHogInlineMask.maxCacheBytes,
+                      PostHogGPUMirrorCapture.contentsTransformKey.flatMap({ $0.changedValue(in: copy) }) == nil,
+                      let pinned = PostHogInlineMask.bitmap(of: copy, scale: pixelScale)
+                else { return nil }
+                pinnedBytes += bytes
                 resampled = resampled || pixelScale < copy.contentsScale
                 copy.contents = pinned
                 copy.contentsScale = pixelScale
@@ -539,7 +545,7 @@
         static func bitmap(of copy: MirrorNode, scale: CGFloat) -> CGImage? {
             let size = copy.bounds.size
             let width = Int((size.width * scale).rounded(.up)), height = Int((size.height * scale).rounded(.up))
-            guard width > 0, height > 0, width * height * 4 <= maxBitmapBytes,
+            guard width > 0, height > 0, bitmapBytes(size, scale: scale) <= maxBitmapBytes,
                   let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: sRGB, bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)
             else { return nil }

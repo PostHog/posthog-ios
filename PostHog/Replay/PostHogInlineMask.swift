@@ -250,7 +250,7 @@
             let layer: ObjectIdentifier
         }
 
-        private static let maxCacheBytes = 16 * 1024 * 1024
+        static let maxCacheBytes = 16 * 1024 * 1024
         /// Larger text isn't drawn and keeps its bars, so one bitmap evicts at most a quarter of the cache.
         static let maxBitmapBytes = maxCacheBytes / 4
         /// UTF-16 units past which text gets no signature and keeps its bars: keying it scans every character on main, every capture.
@@ -465,6 +465,8 @@
             fileprivate var blocked: Set<ObjectIdentifier> = []
             fileprivate var spent: CFTimeInterval = 0
             fileprivate var presentedSpent: CFTimeInterval = 0
+            /// Bytes of backing stores pinned on main this capture, held to the text bitmap cache's size.
+            var pinnedBytes = 0
             /// Whether text with a signature showed bars: its `*` weren't drawn yet.
             fileprivate(set) var textPending = false
 
@@ -879,7 +881,7 @@
             }
         }
 
-        private static func bitmapBytes(_ size: CGSize, scale: CGFloat) -> Int {
+        static func bitmapBytes(_ size: CGSize, scale: CGFloat) -> Int {
             Int((size.width * scale).rounded(.up)) * Int((size.height * scale).rounded(.up)) * 4
         }
 

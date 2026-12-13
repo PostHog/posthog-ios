@@ -1730,6 +1730,16 @@
                                   containsAppDefinedLayer: Bool? = nil, layerCandidates: LayerCandidates? = nil,
                                   viewRecords: [ViewRecord]? = nil) -> [MaskedRegion]?
         {
+            CALayer.memoizingChains {
+                walkMaskedRegions(in: window, culledLayers: culledLayers, portalSources: portalSources,
+                                  containsAppDefinedLayer: containsAppDefinedLayer, layerCandidates: layerCandidates, viewRecords: viewRecords)
+            }
+        }
+
+        private func walkMaskedRegions(in window: UIWindow, culledLayers: Culled, portalSources: [PostHogPortalSource],
+                                       containsAppDefinedLayer: Bool?, layerCandidates: LayerCandidates?,
+                                       viewRecords: [ViewRecord]?) -> [MaskedRegion]?
+        {
             guard !window.hasCameraForReplay() else {
                 return nil
             }

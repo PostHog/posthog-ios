@@ -244,8 +244,9 @@
 
         /// `clip`: what the clipping ancestors let `view` draw into. `ancestorsDrawAsIs`: whether every ancestor's model
         /// draws its subtree unchanged. `appDefinedAbove`: whether an ancestor's layer is app-defined, so its presentation
-        /// can't be read safely.
-        mutating func visit(_ view: UIView, clip: CGRect, ancestorsDrawAsIs: Bool, appDefinedAbove: Bool) {
+        /// can't be read safely. `orderKnown`: whether every ancestor's paint order was read, so `view` is drawn where the
+        /// walk visits it.
+        mutating func visit(_ view: UIView, clip: CGRect, ancestorsDrawAsIs: Bool, appDefinedAbove: Bool, orderKnown: Bool = true) {
             let id = ObjectIdentifier(view)
             // Before any masked view is drawn, only the way to one matters.
             if active.isEmpty, !pathToRegions.contains(id) { return }
@@ -261,8 +262,9 @@
             }
 
             if let indices = regionIndices[id] {
-                // A masked view's subviews are its own content: they're masked with it, never cut out of it.
-                active += indices
+                // A masked view's subviews are its own content: they're masked with it, never cut out of it. One whose
+                // place in paint order is unknown may be drawn after anything that would cut it, so nothing does.
+                if orderKnown { active += indices }
                 return
             }
 
@@ -276,11 +278,12 @@
                 }
             }
             let ordered = Self.paintOrder(of: view)
-            // Subviews whose drawing order can't be read are still walked for masked views, but nothing in them cuts.
+            // Subviews whose drawing order can't be read are still walked, but nothing in them cuts or is cut.
             if ordered == nil { childrenDrawAsIs = false }
             chain.append(view)
             for child in ordered ?? view.subviews {
-                visit(child, clip: childClip, ancestorsDrawAsIs: childrenDrawAsIs, appDefinedAbove: appDefined)
+                visit(child, clip: childClip, ancestorsDrawAsIs: childrenDrawAsIs, appDefinedAbove: appDefined,
+                      orderKnown: orderKnown && ordered != nil)
             }
             chain.removeLast()
         }

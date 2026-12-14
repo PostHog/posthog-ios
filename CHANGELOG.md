@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.7
+
+### Patch Changes
+
+- 586e8a3: Swift Package Manager releases now tag the exact version bump commit, even if `main` advances during publishing. No SDK runtime changes.
+
 ## 4.5.6
 
 ### Patch Changes

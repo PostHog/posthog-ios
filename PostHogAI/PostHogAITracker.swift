@@ -126,6 +126,9 @@
             /// from while the user was opted out. An opt-out and opt-in again within one turn isn't
             /// seen, and the turn is sent. `nil` when the turn's start wasn't seen.
             var startedAs: (distinctId: String, optedOut: Bool)?
+            /// Observation can deliver the prompt together with its response. Only usage before
+            /// the model started this prompt belongs to the preceding turn.
+            var tokensAtStart: TokenCounts?
         }
 
         init(model: some LanguageModel, postHog: PostHogSDK, privacyMode: Bool, properties: [String: Any]?,
@@ -242,10 +245,14 @@
         }
 
         func turnStarted(promptId: String) {
+            turnStarted(promptId: promptId, tokens: session.map { TokenCounts($0.usage) })
+        }
+
+        func turnStarted(promptId: String, tokens: TokenCounts?) {
             let startedAs = (distinctId: postHog.getDistinctId(), optedOut: postHog.isOptOut())
             lock.withLock {
                 guard turnSpans[promptId] == nil else { return }
-                turnSpans[promptId] = TurnSpan(startedAs: startedAs)
+                turnSpans[promptId] = TurnSpan(startedAs: startedAs, tokensAtStart: tokens)
             }
         }
 
@@ -272,7 +279,8 @@
                     // A new prompt ends the previous turn, even if the session never stopped responding
                     // in between.
                     if let previous = turn {
-                        let tokens = tokensAtRejection.removeValue(forKey: entry.id) ?? tokens
+                        let start = lock.withLock { turnSpans[entry.id]?.tokensAtStart }
+                        let tokens = tokensAtRejection.removeValue(forKey: entry.id) ?? start ?? tokens
                         finish(previous, entries: Array(entries[..<index]), tokens: tokens, now: now)
                     }
                     turn = Turn(promptIndex: index, promptId: entry.id, observedStart: now, entries: entries)

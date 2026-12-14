@@ -116,6 +116,32 @@
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Back-to-back turns keep their tokens when the second prompt and response arrive in one observation")
+        func coalescedTurnUsage() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            let first = Transcript.Entry.prompt(Transcript.Prompt(segments: [.text(.init(content: "Lisbon?"))]))
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "Warm"))]))
+            let second = Transcript.Entry.prompt(Transcript.Prompt(segments: [.text(.init(content: "Porto?"))]))
+            let reply = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "Cool"))]))
+            var usage = PostHogAITracker.TokenCounts()
+            tracker.turnStarted(promptId: first.id, tokens: usage)
+            usage.input = 52
+            usage.output = 9
+            tracker.update(responding: true, entries: [first, answer], tokens: usage, now: .now)
+            tracker.turnStarted(promptId: second.id, tokens: usage)
+            usage.input = 64
+            usage.output = 12
+            tracker.update(responding: false, entries: [first, answer, second, reply], tokens: usage, now: .now, force: true)
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [52, 12])
+            #expect(generations.map { $0["$ai_output_tokens"] as? Int } == [9, 3])
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
         @Test("A streamed turn reports the time to its first token")
         func streamingTimeToFirstToken() async throws {
             let (sdk, events) = makeSDK()

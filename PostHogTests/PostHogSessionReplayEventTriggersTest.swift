@@ -522,8 +522,8 @@
             return try await getServerEvents(server).filter { $0.event == "$feature_flag_called" }
         }
 
-        @Test("a trigger group flag leg sends one $feature_flag_called event")
-        func triggerGroupFlagLegSendsOneFeatureFlagCalledEvent() async throws {
+        @Test("a trigger group flag leg sends no $feature_flag_called event")
+        func triggerGroupFlagLegSendsNoFeatureFlagCalledEvent() async throws {
             server.featureFlags = ["flag-a": true]
             let sut = getSut(triggerGroups: [
                 ["id": "g1", "sampleRate": 1, "conditions": ["matchType": "any", "flag": "flag-a"]],
@@ -536,8 +536,7 @@
             await reloadFlags(sut)
 
             let calls = try await flagCalledEvents(sut).filter { $0.properties["$feature_flag"] as? String == "flag-a" }
-            #expect(calls.count == 1)
-            #expect(calls.first?.properties["$feature_flag_response"] as? Bool == true)
+            #expect(calls.isEmpty)
         }
 
         @Test("an unmatched v1 linked flag next to trigger groups sends no $feature_flag_called event")
@@ -556,8 +555,8 @@
             #expect(calls.allSatisfy { $0.properties["$feature_flag"] as? String != "unmatched_replay_flag" })
         }
 
-        @Test("the v1 linked flag read by replay sends one $feature_flag_called event")
-        func linkedFlagReadByReplaySendsOneFeatureFlagCalledEvent() async throws {
+        @Test("the v1 linked flag read by replay sends no $feature_flag_called event")
+        func linkedFlagReadByReplaySendsNoFeatureFlagCalledEvent() async throws {
             server.featureFlags = ["unmatched_replay_flag": true]
             let sut = getSut(linkedFlagNotMatched: true)
             defer { sut.close() }
@@ -566,15 +565,11 @@
             await reloadFlags(sut)
 
             let calls = try await flagCalledEvents(sut).filter { $0.properties["$feature_flag"] as? String == "unmatched_replay_flag" }
-            #expect(calls.count == 1)
+            #expect(calls.isEmpty)
         }
 
-        @Test("under react native the v1 linked flag read by replay sends no event but an app read does")
-        func reactNativeLinkedFlagReplayReadSendsNoEventButAppReadDoes() async throws {
-            let original = postHogSdkName
-            postHogSdkName = "posthog-react-native"
-            defer { postHogSdkName = original }
-
+        @Test("an app read of the replay linked flag still sends $feature_flag_called")
+        func appReadOfReplayLinkedFlagStillSends() async throws {
             server.featureFlags = ["unmatched_replay_flag": true]
             let sut = getSut(linkedFlagNotMatched: true)
             defer { sut.close() }

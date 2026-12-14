@@ -82,6 +82,8 @@ module.exports = async function releaseFailureNotification({ github, context, ch
         status = '⚠️ GitHub/SPM released; follow-up problems';
     } else if (stepSucceeded('Tag and push to GitHub')) {
         status = '⚠️ SwiftPM tag published; check the GitHub release';
+    } else if (stepSucceeded('Commit version bump')) {
+        status = '⚠️ Version bump landed on main; check the tag and GitHub release';
     }
 
     return {

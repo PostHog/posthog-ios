@@ -268,7 +268,9 @@ jobs:
               "packageVersion": "${{ steps.apply-changesets.outputs.new-version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
               "alertText": ":rotating_light: Release workflow failed for posthog-ios@${{ steps.apply-changesets.outputs.new-version }} :rotating_light:",
-              "alertContext": "${{ steps.tag.outcome == 'success' && 'SwiftPM tag published, but GitHub release creation failed.' || 'The version bump or tag push failed.' }}"
+              "alertContext": "${{ steps.tag.outcome == 'success' && 'SwiftPM tag published, but GitHub release creation failed.' ||
+                steps.commit-version-bump.outcome == 'success' && 'Version bump landed on main; check the tag and GitHub release before retrying.' ||
+                'The version bump failed.' }}"
             }
 
   notify-rejected:

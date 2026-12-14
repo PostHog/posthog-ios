@@ -76,7 +76,10 @@ Make sure the PR includes a changeset file and was merged to `main`, or trigger 
 
 ### Failed or cancelled release
 
-If the version bump landed on `main`, the changesets have already been consumed. Before retrying, check the commit SHA from the **Commit version bump** step and whether its tag and GitHub release exist. If the tag was pushed, SwiftPM already sees the version. Complete any missing GitHub release against the existing tag rather than moving the tag or bumping again.
+Once **Commit version bump** succeeds, **do not re-run the version bump**. The commit consumed the changesets on `main`. A rerun could pick up a later change and skip the version you are trying to release.
+
+- **Version bump landed on main:** Check the remote tag against the SHA from **Commit version bump**. If the tag is missing, have a maintainer review a one-off recovery workflow that runs under the `Release` environment and uses the Releaser App to push the annotated version tag at that exact SHA, not the current tip of `main`. If the tag points elsewhere, stop and investigate rather than moving it.
+- **SwiftPM tag published:** The version is already available to SwiftPM. If the GitHub release is missing, create it from the existing tag using the changelog at that commit.
 
 The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. The workflow also alerts if the GitHub release exists but the released Slack notification was skipped. Once the GitHub/SPM release exists, alerts describe follow-up problems rather than claiming the release failed. It only acts on runs that a push or a manual dispatch started in this repository.
 

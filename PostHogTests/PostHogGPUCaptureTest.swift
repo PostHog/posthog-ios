@@ -3768,6 +3768,26 @@
             #expect(fixture.mask.extentStatsForTesting.replaced == 0)
         }
 
+        @Test("Freezing a left-aligned backing store preserves the mask when its layer is wider than its drawing")
+        func partlyCoveredBackingStoreKeepsGravity() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = LeftSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            paint.contentMode = .left
+            fixture.window.addSubview(paint)
+            paint.layer.displayIfNeeded()
+            let contents = try #require(paint.layer.contents as AnyObject?)
+            paint.frame.size.width = 240
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(paint.layer.contents as AnyObject? === contents)
+            expectNoMagenta(pixels)
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96)
+        }
+
         @Test("A partially masked backing store too large to freeze is redacted in full")
         func oversizedBackingStoreIsMaskedWhole() async throws {
             let fixture = try await makeFixture()

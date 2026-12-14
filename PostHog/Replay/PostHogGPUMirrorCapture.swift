@@ -1107,10 +1107,17 @@
             let layer = CALayer()
             layer.bounds = CGRect(origin: .zero, size: size)
             layer.contents = contents
+            layer.contentsGravity = copy.contentsGravity
+            layer.contentsScale = copy.contentsScale
+            layer.contentsRect = copy.contentsRect
+            layer.contentsCenter = copy.contentsCenter
             let renderer = PostHogGraphicsImageRenderer(size: size, scale: pixelScale, roundingUp: true)
             guard let image = renderer.image(actions: { layer.render(in: $0) })?.cgImage else { return false }
             copy.contents = image
+            copy.contentsGravity = .resize
             copy.contentsScale = pixelScale
+            copy.contentsRect = unitRect
+            copy.contentsCenter = unitRect
             return true
         }
 

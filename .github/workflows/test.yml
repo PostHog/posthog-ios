@@ -40,6 +40,9 @@ jobs:
           key: ${{ runner.os }}-spm-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-
+      - name: Test release failure notifications
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: node --test scripts/release-failure-notification.test.cjs
       - name: Test SDK
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
         run: make test

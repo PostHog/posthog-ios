@@ -207,8 +207,7 @@
         private let reactNativeParagraphView: AnyClass? = NSClassFromString("RCTParagraphComponentView")
         private let reactNativeImageComponentView: AnyClass? = NSClassFromString("RCTImageComponentView")
         private let reactNativeSvgView: AnyClass? = NSClassFromString("RNSVGSvgView")
-        private let reactNativeSvgRenderableView: AnyClass? = NSClassFromString("RNSVGRenderable")
-        private let reactNativeSvgGroupView: AnyClass? = NSClassFromString("RNSVGGroup")
+        private let reactNativeSvgImageView: AnyClass? = NSClassFromString("RNSVGImage")
         private let reactNativeSvgTextView: AnyClass? = NSClassFromString("RNSVGText")
         // These are usually views that don't belong to the current process and are most likely sensitive
         private let systemSandboxedView: AnyClass? = NSClassFromString("_UIRemoteView")
@@ -1335,9 +1334,12 @@
             return wireframe
         }
 
-        private func reactNativeSvgContent(in view: UIView) -> (hasText: Bool, hasGraphic: Bool) {
+        /// What a react-native-svg root holds that masking cares about: text, and bitmaps (`<Image>`).
+        /// Vector shapes (paths, rects, circles, gradients, patterns) are drawn by the app, like SwiftUI
+        /// shapes and SF Symbols, so they are not images: an icon or a decorative backdrop stays visible.
+        private func reactNativeSvgContent(in view: UIView) -> (hasText: Bool, hasImage: Bool) {
             var hasText = false
-            var hasGraphic = false
+            var hasImage = false
 
             for subview in view.subviews {
                 if let reactNativeSvgTextView, subview.isKind(of: reactNativeSvgTextView) {
@@ -1345,19 +1347,17 @@
                     continue
                 }
 
-                if let reactNativeSvgRenderableView, subview.isKind(of: reactNativeSvgRenderableView) {
-                    let isGroup = reactNativeSvgGroupView.map { subview.isKind(of: $0) } ?? false
-                    if !isGroup {
-                        hasGraphic = true
-                    }
+                if let reactNativeSvgImageView, subview.isKind(of: reactNativeSvgImageView) {
+                    hasImage = true
+                    continue
                 }
 
                 let nestedContent = reactNativeSvgContent(in: subview)
                 hasText = hasText || nestedContent.hasText
-                hasGraphic = hasGraphic || nestedContent.hasGraphic
+                hasImage = hasImage || nestedContent.hasImage
             }
 
-            return (hasText, hasGraphic)
+            return (hasText, hasImage)
         }
 
         /// `replay`: the view's record in a GPU capture's walk, to visit its children from; nil reads its subviews.
@@ -1428,8 +1428,8 @@
             if kinds.contains(.reactNativeSvg) {
                 let content = reactNativeSvgContent(in: view)
                 let shouldMaskText = content.hasText && maskAllTextInputs
-                let shouldMaskGraphics = content.hasGraphic && maskAllImages
-                if shouldMaskText || shouldMaskGraphics {
+                let shouldMaskImages = content.hasImage && maskAllImages
+                if shouldMaskText || shouldMaskImages {
                     // SVG nodes share a drawing surface, so mask the root when enabled content is present.
                     maskableWidgets.append(.init(view, in: window))
                     return

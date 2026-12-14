@@ -24,6 +24,10 @@
     @objc(RNSVGGroup) private class SvgGroupViewStub: SvgRenderableViewStub {}
     @objc(RNSVGText) private final class SvgTextViewStub: SvgGroupViewStub {}
     @objc(RNSVGImage) private final class SvgImageViewStub: SvgRenderableViewStub {}
+    @objc(RNSVGRect) private final class SvgRectViewStub: SvgRenderableViewStub {}
+    @objc(RNSVGPath) private final class SvgPathViewStub: SvgRenderableViewStub {}
+    @objc(RNSVGDefs) private final class SvgDefsViewStub: UIView {}
+    @objc(RNSVGPattern) private final class SvgPatternViewStub: SvgGroupViewStub {}
 
     /// Derives its label from its subviews the way RCTView does when none is assigned.
     private final class DerivedLabelContainerView: UIView {
@@ -100,6 +104,68 @@
             let window = makeWindow(containing: svg)
 
             #expect(sut.integration.collectMaskableRects(in: window) == [CGRect(x: 10, y: 300, width: 300, height: 180)])
+        }
+
+        @Test("react-native-svg vector shapes are not masked under maskAllImages")
+        func svgShapesNotMaskedAsImages() {
+            let sut = makeSut(maskText: false, maskImages: true)
+            defer { teardown(sut) }
+
+            // An icon: <Svg><G><Path/></G></Svg>
+            let icon = SvgViewStub(frame: CGRect(x: 10, y: 300, width: 24, height: 24))
+            let group = SvgGroupViewStub()
+            group.addSubview(SvgPathViewStub())
+            icon.addSubview(group)
+            let window = makeWindow(containing: icon)
+
+            #expect(sut.integration.collectMaskableRects(in: window) == [])
+        }
+
+        @Test("a window-sized react-native-svg pattern behind a screen does not mask the whole frame")
+        func svgBackdropDoesNotMaskTheFrame() {
+            let sut = makeSut(maskText: true, maskImages: true)
+            defer { teardown(sut) }
+
+            // <Svg><Defs><Pattern><Circle/></Pattern></Defs><Rect fill="url(#pattern)"/></Svg>, as large as
+            // the window and behind the screen's content.
+            let backdrop = SvgViewStub(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+            let defs = SvgDefsViewStub()
+            let pattern = SvgPatternViewStub()
+            pattern.addSubview(SvgPathViewStub())
+            defs.addSubview(pattern)
+            backdrop.addSubview(defs)
+            backdrop.addSubview(SvgRectViewStub())
+            let text = FabricParagraphViewStub(frame: CGRect(x: 24, y: 120, width: 200, height: 32))
+            let window = makeWindow(containing: backdrop, text)
+
+            #expect(sut.integration.collectMaskableRects(in: window) == [CGRect(x: 24, y: 120, width: 200, height: 32)])
+        }
+
+        @Test("a react-native-svg image nested in a group or a pattern masks the svg under maskAllImages")
+        func svgNestedImageMasked() {
+            let sut = makeSut(maskText: false, maskImages: true)
+            defer { teardown(sut) }
+
+            let grouped = SvgViewStub(frame: CGRect(x: 10, y: 100, width: 120, height: 80))
+            let group = SvgGroupViewStub()
+            group.addSubview(SvgImageViewStub())
+            grouped.addSubview(group)
+            grouped.addSubview(SvgRectViewStub())
+
+            let patterned = SvgViewStub(frame: CGRect(x: 10, y: 300, width: 120, height: 80))
+            let defs = SvgDefsViewStub()
+            let pattern = SvgPatternViewStub()
+            pattern.addSubview(SvgImageViewStub())
+            defs.addSubview(pattern)
+            patterned.addSubview(defs)
+            patterned.addSubview(SvgRectViewStub())
+
+            let window = makeWindow(containing: grouped, patterned)
+
+            #expect(Set(sut.integration.collectMaskableRects(in: window) ?? []) == [
+                CGRect(x: 10, y: 100, width: 120, height: 80),
+                CGRect(x: 10, y: 300, width: 120, height: 80),
+            ])
         }
 
         @Test("react-native-svg text content is masked under maskAllTextInputs")

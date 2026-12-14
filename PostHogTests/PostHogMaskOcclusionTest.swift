@@ -229,9 +229,11 @@
                 views = [backdrop, custom]
             case .smallMask:
                 backdrop.frame = CGRect(x: 20, y: 40, width: 120, height: 120)
-            case .blurOverCard:
+            case .blurOverCard, .hiddenBlurOverCard:
                 let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
                 blur.frame = CGRect(x: 100, y: 100, width: 80, height: 80)
+                // Hidden in the model, it can still be drawn while an animation shows it.
+                blur.isHidden = occlusionCase == .hiddenBlurOverCard
                 views = [backdrop, card, blur]
             case .replicatedSmallMask:
                 let replicator = ReplicatorView(frame: CGRect(x: 0, y: 200, width: 100, height: 40))
@@ -251,11 +253,20 @@
                 card.layer.addSublayer(backdrop)
             case .leftOutOfScreenshots:
                 card.layer.setValue(NSNumber(value: UInt32(1)), forKey: "disableUpdateMask")
-            case .uncommittedMove, .reorderedLayer, .snapshotOverCard: break
+            case .uncommittedMove, .reorderedLayer, .snapshotOverCard, .replicatedSnapshot: break
             }
             let window = makeWindow(views)
             if occlusionCase == .uncommittedMove { card.frame = card.frame.offsetBy(dx: 0, dy: 40) }
             if occlusionCase == .reorderedLayer { window.layer.insertSublayer(card.layer, at: 0) }
+            if occlusionCase == .replicatedSnapshot {
+                // Away from the card: the replicator can draw a copy anywhere.
+                let copy = try #require(backdrop.snapshotView(afterScreenUpdates: false))
+                copy.frame = CGRect(x: 0, y: 0, width: 30, height: 30)
+                let replicator = ReplicatorView(frame: CGRect(x: 160, y: 260, width: 40, height: 40))
+                replicator.addSubview(copy)
+                window.addSubview(replicator)
+                CATransaction.flush()
+            }
             if occlusionCase == .snapshotOverCard {
                 // A replicant draws a copy of the masked view. A portal draws one too, but can't be made with public API.
                 let copy = try #require(backdrop.snapshotView(afterScreenUpdates: false))
@@ -275,7 +286,7 @@
             case translucentBackground, noBackground, patternBackground, alpha, ancestorAlpha, rotated, ancestorRotated,
                  layerMask, compositingFilter, animating, behind, lowerZPosition, tooSmall, noCaptureBackdrop, childOfMaskedView,
                  hidden, rasterized, ancestorSublayerTransform, ancestorPerspective, replicatedBackdrop, appDefinedLayer, smallMask,
-                 blurOverCard, snapshotOverCard, replicatedSmallMask, replicatorMask, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer
+                 blurOverCard, hiddenBlurOverCard, snapshotOverCard, replicatedSnapshot, replicatedSmallMask, replicatorMask, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer
         }
 
         private final class ReplicatorView: UIView {
@@ -490,6 +501,47 @@
             #expect(try rects(sut, window) == [Self.windowBounds])
         }
 
+        /// Counts the copies `presentation()` makes. A Swift layer without its own `init(layer:)` traps on the first one.
+        private final class CopyCountingLayer: CALayer {
+            nonisolated(unsafe) static var copies = 0
+
+            override init() {
+                super.init()
+            }
+
+            override init(layer: Any) {
+                Self.copies += 1
+                super.init(layer: layer)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) {
+                fatalError("init(coder:) has not been implemented")
+            }
+        }
+
+        private final class AppDefinedLayerWindow: UIWindow {
+            override class var layerClass: AnyClass { CopyCountingLayer.self }
+        }
+
+        @Test("nothing is cut in a window whose layer the app defines")
+        func appDefinedWindowIsNotCut() throws {
+            let sut = makeSut()
+            let window = AppDefinedLayerWindow(frame: Self.windowBounds)
+            try #require(window.layer.isAppDefined)
+            let card = card()
+            window.addSubview(maskedImage())
+            window.addSubview(card)
+            window.isHidden = false
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            defer { teardown(sut, window) }
+
+            CopyCountingLayer.copies = 0
+            #expect(try isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: rects(sut, window)))
+            #expect(CopyCountingLayer.copies == 0, "the window's presentation was copied")
+        }
+
         // MARK: - Settle check
 
         /// One settled capture: both settle samples, as `scheduleSettledCapture` takes them.
@@ -545,6 +597,25 @@
             }
             #expect(bands == [.still], "the masks held still")
             #expect(maskRects[0] == [Self.windowBounds])
+        }
+
+        @Test("an occluder that held still but now hides a different masked view isn't cut on that capture")
+        func maskMovedBehindOccluderIsNotCut() throws {
+            let sut = makeSut()
+            let card = card()
+            let front = maskedImage(CGRect(x: 0, y: 40, width: 200, height: 150))
+            let window = makeWindow(maskedImage(), card, front)
+            defer { teardown(sut, window) }
+            _ = settledCapture(sut, [window])
+            _ = settledCapture(sut, [window])
+
+            let (bands, maskRects) = settledCapture(sut, [window]) {
+                window.insertSubview(front, belowSubview: card)
+            }
+            #expect(bands == [.still])
+            #expect(isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: try #require(maskRects[0])))
+            let next = settledCapture(sut, [window])
+            #expect(!isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: try #require(next.maskRects[0])))
         }
 
         enum SettleChange: CaseIterable {

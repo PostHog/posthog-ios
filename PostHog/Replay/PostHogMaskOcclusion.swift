@@ -12,9 +12,11 @@
             /// Held so `owner`'s address can't be reused by another view between the two settle samples.
             let view: UIView
             let rect: CGRect
+            /// The masked views it's cut out of: a masked view moved in front of it or behind it changes them.
+            var cut: Set<ObjectIdentifier> = []
 
             static func == (lhs: Self, rhs: Self) -> Bool {
-                lhs.owner == rhs.owner && lhs.rect == rhs.rect
+                lhs.owner == rhs.owner && lhs.rect == rhs.rect && lhs.cut == rhs.cut
             }
         }
 
@@ -23,8 +25,10 @@
             weak var view: UIView?
             let rect: CGRect
 
+            let cut: Set<ObjectIdentifier>
+
             func matches(_ occluder: MaskOccluder) -> Bool {
-                view === occluder.view && rect == occluder.rect
+                view === occluder.view && rect == occluder.rect && cut == occluder.cut
             }
         }
 
@@ -55,7 +59,9 @@
                 if regionIndices[region.owner] == nil { regionViews.append(view) }
                 regionIndices[region.owner, default: []].append(index)
             }
-            guard !regionIndices.isEmpty, let windowPresentation = window.layer.presentation() else { return nil }
+            // An app-defined layer's presentation can't be copied safely.
+            guard !regionIndices.isEmpty, !window.layer.isAppDefined, let windowPresentation = window.layer.presentation()
+            else { return nil }
             // A replicator draws copies of a masked view that no mask covers, and wherever they land, the full mask of a
             // region they land in is all that hides them.
             if regions.contains(where: { region in
@@ -79,7 +85,7 @@
         }
 
         /// Whether a replicator at or above `layer` draws copies of it.
-        private static func isReplicated(_ layer: CALayer?) -> Bool {
+        fileprivate static func isReplicated(_ layer: CALayer?) -> Bool {
             var current = layer
             while let ancestor = current {
                 if ancestor is CAReplicatorLayer { return true }
@@ -120,7 +126,7 @@
                                              occlusionBefore: rendersWithFidelity ? sentinels[index].occlusion : nil)
                 {
                     guard let now = regions.flatMap({ self.maskOcclusion(of: $0, in: layers[index]) }) else { return nil }
-                    settled[window] = now.occluders.map { SettledOccluder(view: $0.view, rect: $0.rect) }
+                    settled[window] = now.occluders.map { SettledOccluder(view: $0.view, rect: $0.rect, cut: $0.cut) }
                     let held = now.occluders.count == previous.count && zip(previous, now.occluders).allSatisfy { $0.matches($1) }
                     return held ? now : nil
                 }
@@ -291,7 +297,7 @@
             }
             guard !hits.isEmpty, screenMatchesModel(for: view, shown: shown) else { return }
             let occluder = occluders.count
-            occluders.append(.init(owner: ObjectIdentifier(view), view: view, rect: rect))
+            occluders.append(.init(owner: ObjectIdentifier(view), view: view, rect: rect, cut: Set(hits.map { regions[$0].owner })))
             for index in hits {
                 regionCuts[index, default: []].append(occluder)
                 let remaining = PostHogReplayIntegration.removing(rect, from: uncut(index))
@@ -306,9 +312,15 @@
         /// pixels from elsewhere on screen, so it can carry a masked view's pixels into a cut: a backdrop (a blur, Liquid
         /// Glass) draws what's behind it, a portal or replicant draws a copy of another view.
         mutating func voidOccludersUnderSamplers(in layer: CALayer) {
-            guard !occluders.isEmpty, voided.count < occluders.count, !layer.isHidden else { return }
+            // Hidden layers are walked too: one being shown may be drawn before its model says so.
+            guard !occluders.isEmpty, voided.count < occluders.count else { return }
             if Self.isSampler(layer) {
-                let rect = layer.toPresentationRect(window).union(layer.convert(layer.bounds, to: window.layer))
+                // A portal can draw its source outside its own bounds, and a replicator draws copies anywhere: they void
+                // every cut.
+                let anywhere = NSStringFromClass(type(of: layer)).contains("Portal")
+                    || PostHogReplayIntegration.isReplicated(layer)
+                let rect = anywhere ? CGRect.infinite
+                    : layer.toPresentationRect(window).union(layer.convert(layer.bounds, to: window.layer))
                 for (index, occluder) in occluders.enumerated() where occluder.rect.intersects(rect) {
                     voided.insert(index)
                 }

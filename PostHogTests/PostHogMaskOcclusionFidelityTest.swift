@@ -8,6 +8,8 @@
     @Suite("Replay mask occlusion in a hosted window", .serialized)
     @MainActor
     struct PostHogMaskOcclusionFidelityTest {
+        /// Main actor: its async helpers would otherwise resume on the cooperative pool, off the main thread UIKit needs.
+        @MainActor
         private final class Harness {
             let server = MockPostHogServer()
             let sdk: PostHogSDK
@@ -59,7 +61,7 @@
                 _ = try await settledMasks()
                 let (bands, maskRects) = try await settledMasks()
                 let wireframe = try #require(integration.prepareScreenshotWireframe(window, overrideMaskRects: maskRects[0]))
-                wireframe.image = try #require(window.toImage(renderer: .fidelity))
+                wireframe.image = window.toImage(renderer: .fidelity)
                 let base64 = try #require(wireframe.toDict()["base64"] as? String)
                 let encoded = try #require(base64.split(separator: ",").last)
                 let data = try #require(Data(base64Encoded: String(encoded)))

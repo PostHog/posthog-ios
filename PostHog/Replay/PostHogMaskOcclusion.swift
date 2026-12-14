@@ -313,7 +313,8 @@
         /// Voids every occluder a sampler overlaps, after the walk: one anywhere in the window, a view's layer or not, in
         /// front of the occluder or behind it, since telling which costs more than the cut is worth. A sampler draws
         /// pixels from elsewhere on screen, so it can carry a masked view's pixels into a cut: a backdrop (a blur, Liquid
-        /// Glass) draws what's behind it, a portal or replicant draws a copy of another view.
+        /// Glass) draws what's behind it, a compositing filter blends with it, a portal or replicant draws a copy of
+        /// another view.
         mutating func voidOccludersUnderSamplers(in layer: CALayer) {
             // Hidden layers are walked too: one being shown may be drawn before its model says so.
             guard !occluders.isEmpty, voided.count < occluders.count else { return }
@@ -336,6 +337,8 @@
         private static func isSampler(_ layer: CALayer) -> Bool {
             if let backdropClass = backdropLayerClass, layer.isKind(of: backdropClass) { return true }
             if !(layer.backgroundFilters?.isEmpty ?? true) { return true }
+            // Blends with what's under it: `destinationOut` and the like can clear an occluder's pixels.
+            if layer.compositingFilter != nil { return true }
             // `CAPortalLayer`, and the `_UIReplicantLayer` of a `snapshotView`.
             let name = NSStringFromClass(type(of: layer))
             return name.contains("Portal") || name.contains("Replicant")

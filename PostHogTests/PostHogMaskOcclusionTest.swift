@@ -245,6 +245,12 @@
                 let replicator = ReplicatorView(frame: CGRect(x: 0, y: 200, width: 100, height: 40))
                 replicator.accessibilityIdentifier = "ph-no-capture"
                 views = [backdrop, card, replicator]
+            case .compositingChildInCard:
+                let hole = CALayer()
+                hole.frame = CGRect(x: 20, y: 20, width: 40, height: 30)
+                hole.backgroundColor = UIColor.black.cgColor
+                hole.compositingFilter = "destinationOut"
+                card.layer.addSublayer(hole)
             case .backdropInCard:
                 // A layer that isn't a view's, as SwiftUI's materials are.
                 let backdropClass = try #require(NSClassFromString("CABackdropLayer") as? CALayer.Type)
@@ -286,7 +292,7 @@
             case translucentBackground, noBackground, patternBackground, alpha, ancestorAlpha, rotated, ancestorRotated,
                  layerMask, compositingFilter, animating, behind, lowerZPosition, tooSmall, noCaptureBackdrop, childOfMaskedView,
                  hidden, rasterized, ancestorSublayerTransform, ancestorPerspective, replicatedBackdrop, appDefinedLayer, smallMask,
-                 blurOverCard, hiddenBlurOverCard, snapshotOverCard, replicatedSnapshot, replicatedSmallMask, replicatorMask, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer
+                 blurOverCard, hiddenBlurOverCard, snapshotOverCard, replicatedSnapshot, replicatedSmallMask, replicatorMask, compositingChildInCard, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer
         }
 
         private final class ReplicatorView: UIView {

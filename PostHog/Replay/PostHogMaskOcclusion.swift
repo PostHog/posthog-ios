@@ -113,7 +113,11 @@
         /// `.fidelity`): it draws what the screen last showed, which the occluders were checked against. And only with
         /// the occluders the last settled capture also found: an occluder committed just before the first sample may
         /// not be drawn yet when a slow frame (a new screen's first) takes longer than the settle window.
-        func settledMasks(since sentinels: [SettleSample], in layers: [UIWindow]) -> (bands: [SettleBand], maskRects: [[CGRect]?]) {
+        /// `uncutMaskRects` are the same rects without the cuts, for masking the windows below: their uploaded images
+        /// don't have this window's occluders on top.
+        func settledMasks(since sentinels: [SettleSample], in layers: [UIWindow])
+            -> (bands: [SettleBand], maskRects: [[CGRect]?], uncutMaskRects: [[CGRect]?])
+        {
             let regionsNow = layers.map { collectMaskedRegions(in: $0) }
             let verdicts = zip(sentinels, regionsNow).map { Self.settleVerdict(before: $0.regions, after: $1) }
             let rendersWithFidelity = verdicts.allSatisfy(\.band.usesFidelity)
@@ -132,7 +136,8 @@
                 }
             }
             lastSettledOccluders = settled
-            return (verdicts.map(\.band), maskRects)
+            let uncutMaskRects = zip(verdicts, regionsNow).map { $0.inflatedRects ?? $1?.map(\.rect) }
+            return (verdicts.map(\.band), maskRects, uncutMaskRects)
         }
 
         /// The settled path's mask rects for one window: swept when the masks drifted; cut by occluders only when the masks

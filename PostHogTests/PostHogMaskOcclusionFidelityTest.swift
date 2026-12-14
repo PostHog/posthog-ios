@@ -52,7 +52,8 @@
             func settledMasks() async throws -> (bands: [PostHogReplayIntegration.SettleBand], maskRects: [[CGRect]?]) {
                 let sentinels = integration.settleSamples(of: [window])
                 try await Task.sleep(nanoseconds: UInt64(PostHogReplayIntegration.settleWindowSeconds * 1_000_000_000))
-                return integration.settledMasks(since: sentinels, in: [window])
+                let masks = integration.settledMasks(since: sentinels, in: [window])
+                return (masks.bands, masks.maskRects)
             }
 
             /// A settled capture after an earlier one, so occluders that held still are cut: the `drawHierarchy` render

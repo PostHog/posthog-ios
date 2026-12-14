@@ -552,7 +552,7 @@
 
         /// One settled capture: both settle samples, as `scheduleSettledCapture` takes them.
         private func settledCapture(_ sut: Sut, _ windows: [UIWindow], between change: () -> Void = {})
-            -> (bands: [PostHogReplayIntegration.SettleBand], maskRects: [[CGRect]?])
+            -> (bands: [PostHogReplayIntegration.SettleBand], maskRects: [[CGRect]?], uncutMaskRects: [[CGRect]?])
         {
             let sentinels = sut.integration.settleSamples(of: windows)
             change()
@@ -589,7 +589,7 @@
             _ = settledCapture(sut, [window])
             _ = settledCapture(sut, [window])
 
-            let (bands, maskRects) = settledCapture(sut, [window]) {
+            let (bands, maskRects, _) = settledCapture(sut, [window]) {
                 switch change {
                 case .moved: card.frame = card.frame.offsetBy(dx: 0, dy: 40)
                 case .swapped:
@@ -615,7 +615,7 @@
             _ = settledCapture(sut, [window])
             _ = settledCapture(sut, [window])
 
-            let (bands, maskRects) = settledCapture(sut, [window]) {
+            let (bands, maskRects, _) = settledCapture(sut, [window]) {
                 window.insertSubview(front, belowSubview: card)
             }
             #expect(bands == [.still])
@@ -658,7 +658,7 @@
 
             _ = settledCapture(sut, [still, moving])
             _ = settledCapture(sut, [still, moving])
-            let (bands, maskRects) = settledCapture(sut, [still, moving]) {
+            let (bands, maskRects, _) = settledCapture(sut, [still, moving]) {
                 movingImage.frame = movingImage.frame.offsetBy(dx: 0, dy: 150)
             }
             #expect(bands == [.still, .motion])
@@ -677,10 +677,11 @@
             }
 
             _ = settledCapture(sut, [lower, upper])
-            let (bands, maskRects) = settledCapture(sut, [lower, upper])
+            let (bands, maskRects, uncutMaskRects) = settledCapture(sut, [lower, upper])
             #expect(bands == [.still, .still])
             #expect(maskRects[0] == [Self.windowBounds])
             #expect(!isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: try #require(maskRects[1])))
+            #expect(uncutMaskRects[1] == [Self.windowBounds], "the lower window is uploaded without the upper one's card")
         }
 
         // MARK: - Pixels
@@ -688,7 +689,7 @@
         /// The frame the settled path uploads: both settle samples, the render, and the WebP encode.
         private func uploadedFrame(_ sut: Sut, _ window: UIWindow) throws -> Pixels {
             _ = settledCapture(sut, [window])
-            let (_, maskRects) = settledCapture(sut, [window])
+            let (_, maskRects, _) = settledCapture(sut, [window])
             let wireframe = try #require(sut.integration.prepareScreenshotWireframe(window, overrideMaskRects: maskRects[0]))
             // drawHierarchy has no window scene in this hostless bundle, so only the presentation-tree renderer yields a frame.
             wireframe.image = try #require(window.toImage(renderer: .presentationTree))

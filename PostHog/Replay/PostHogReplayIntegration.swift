@@ -2183,7 +2183,7 @@
                 guard let self else { return }
                 // Banded on mask geometry alone, not on layout-event counts: layout events arrive in
                 // bursts, so a count false-positives on the very burst that triggered the capture.
-                let (bands, maskRects) = self.settledMasks(since: sentinels, in: layers)
+                let (bands, maskRects, uncutMaskRects) = self.settledMasks(since: sentinels, in: layers)
                 let renderer: PostHogScreenshotRenderer = bands.allSatisfy(\.usesFidelity) ? .fidelity : .presentationTree
                 if renderer == .presentationTree, CACurrentMediaTime() < self.presentationTreeResumeTime {
                     hedgeLog("[Session Replay] Skipping snapshot: the motion renderer is paused after a slow render")
@@ -2201,7 +2201,8 @@
                     return
                 }
                 self.performLayeredScreenshotCapture(layers: layers, screenName: screenName, postHog: postHog,
-                                                     renderer: renderer, overrideMaskRects: maskRects)
+                                                     renderer: renderer, overrideMaskRects: maskRects,
+                                                     upperMaskRects: uncutMaskRects)
             }
         }
 
@@ -4104,9 +4105,11 @@
         }
 
         /// Main thread, settled path. A layer that can't be captured drops the frame, so a window is never sent without
-        /// the ones under it.
+        /// the ones under it. `upperMaskRects` are each layer's masks without occlusion cuts, carried to the layers below
+        /// it, which are uploaded without its occluders; a nil entry carries that layer's own masks.
         fileprivate func performLayeredScreenshotCapture(layers: [UIWindow], screenName: String?, postHog: PostHogSDK,
-                                                         renderer: PostHogScreenshotRenderer, overrideMaskRects: [[CGRect]?])
+                                                         renderer: PostHogScreenshotRenderer, overrideMaskRects: [[CGRect]?],
+                                                         upperMaskRects: [[CGRect]?])
         {
             defer { finishScreenshotRender() }
             guard postHog.isSessionReplayActive() else { return }
@@ -4136,7 +4139,8 @@
                 }
                 wireframe.image = image
             }
-            Self.addUpperLayerMasks(to: wireframes, of: layers, maskRects: wireframes.map { $0.maskableWidgets ?? [] }, in: layers)
+            let carried = zip(wireframes, upperMaskRects).map { $1 ?? $0.maskableWidgets ?? [] }
+            Self.addUpperLayerMasks(to: wireframes, of: layers, maskRects: carried, in: layers)
             enqueueLayers(wireframes, of: layers, screenName: screenName, postHog: postHog, timestampDate: timestampDate)
         }
 

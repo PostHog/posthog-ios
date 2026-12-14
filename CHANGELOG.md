@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.6
+
+### Patch Changes
+
+- 093fc8c: Survey eligibility checks and session replay's linked flag and trigger group flags no longer capture `$feature_flag_called`. Reads your app makes through `getFeatureFlag`, `isFeatureEnabled`, and `getFeatureFlagResult` still capture it. This stops internal reads from counting as experiment exposures.
+
 ## 4.5.5
 
 ### Patch Changes

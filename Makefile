@@ -87,10 +87,16 @@ testOniOSSimulator:
 
 # Mounted interaction tests use a small test host and the SDK's real survey views.
 # Override SURVEY_UI_DESTINATION to select an installed simulator explicitly.
-SURVEY_UI_DESTINATION ?= platform=iOS Simulator,name=$$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/^[[:space:]]*//; s/ \(.*//')
 testSurveyUI:
+	@destination="$(SURVEY_UI_DESTINATION)"; \
+	if [ -z "$$destination" ]; then \
+	  device="$$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')"; \
+	  [ -n "$$device" ] || { echo "No available iPhone simulator found."; exit 1; }; \
+	  xcrun simctl bootstatus "$$device" -b || exit 1; \
+	  destination="platform=iOS Simulator,id=$$device"; \
+	fi; \
 	set -o pipefail && xcrun xcodebuild test -project PostHog.xcodeproj -scheme PostHogSurveyUI \
-	  -destination "$(SURVEY_UI_DESTINATION)" -parallel-testing-enabled NO \
+	  -destination "$$destination" -parallel-testing-enabled NO \
 	  $(SURVEY_UI_XCODEBUILD_ARGS) | tee survey-ui-tests.log | xcpretty
 	@grep -qE "Test Case .*SurveyAutoSubmitUITests.* passed" survey-ui-tests.log || { \
 	  echo "error: no survey UI tests executed."; exit 1; }

@@ -459,6 +459,8 @@
             let tag: (AnyClass?, AnyClass) -> Tag
             let presentedBudget: CFTimeInterval
             var visited: Set<ObjectIdentifier> = []
+            /// Bound the synchronous copies for partial covers across the entire frame.
+            var remainingCoverBytes = CGFloat(PostHogInlineMask.maxBitmapBytes)
             fileprivate var signatures: [ObjectIdentifier: TextSignature?] = [:]
             /// Whether each view looked up is `ph-no-capture` or under one, for this capture.
             fileprivate var noCapture: [ObjectIdentifier: Bool] = [:]

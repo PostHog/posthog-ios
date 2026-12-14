@@ -75,9 +75,8 @@
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
             /// the walk read, so host changes after this don't reach it, and queues making its layers on `encodeQueue`,
-            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then. A host redraw doesn't
-            /// reach the frame, as Core Animation draws it into a new backing store, but an `IOSurface` the host writes in place
-            /// before the render does.
+            /// ahead of the encode. The render can see later writes to shared contents, so partial masks must
+            /// freeze mutable pixels during the mask walk.
             func freeze() {
                 let sealed = stageLock.withLock {
                     guard stage == .built else { return false }
@@ -387,10 +386,6 @@
         /// What a view or layer draws into. Core Animation can discard one shared with a mirror while the app is
         /// suspended, without asking its layer to draw again (see `redrawSharedBackingStores`).
         private static let backingStoreType = "CABackingStore"
-        /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
-        /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
-        /// part of them can miss what moved there. A backing store is redrawn into a new buffer instead.
-        private static let inPlaceContentTypes: Set<String> = ["CAIOSurface"]
         /// Shareable contents that are Objective-C objects, so they have no CF type of their own: SwiftUI draws text on
         /// Liquid Glass into a tinted image, and hands an `Image` layer its bitmap as a proxy wrapping one CGImage. Both
         /// are replaced, not redrawn in place, when the content changes.
@@ -1094,10 +1089,29 @@
                              isAppDefined: CALayer.isAppDefined(cls))
         }
 
-        /// Whether a copy sharing `contents` can show pixels written after the mask walk.
-        static func isWrittenInPlace(_ contents: Any) -> Bool {
+        /// A redraw can reuse the backing store before the render reads it, moving pixels out from under
+        /// a partial mask. Freeze only the layer's own pixels, never its sublayers, which have their own masks.
+        /// Surfaces can change even during the copy, so they still require whole-layer redaction.
+        static func prepareForPartialCover(_ copy: MirrorNode, scale: CGFloat, remainingBytes: inout CGFloat) -> Bool {
+            guard let contents = copy.contents else { return true }
             let typeID = CFGetTypeID(contents as AnyObject)
-            return typeID == IOSurfaceGetTypeID() || privateTypeName(typeID).map(inPlaceContentTypes.contains) ?? false
+            let name = privateTypeName(typeID)
+            guard typeID != IOSurfaceGetTypeID(), name != "CAIOSurface" else { return false }
+            guard name == backingStoreType else { return true }
+
+            let size = copy.bounds.size
+            let pixelScale = copy.contentsGravity == .resize ? min(copy.contentsScale, scale) : copy.contentsScale
+            let bytes = (size.width * pixelScale).rounded(.up) * (size.height * pixelScale).rounded(.up) * 4
+            guard size.width > 0, size.height > 0, pixelScale > 0, bytes > 0, bytes <= remainingBytes else { return false }
+            remainingBytes -= bytes
+            let layer = CALayer()
+            layer.bounds = CGRect(origin: .zero, size: size)
+            layer.contents = contents
+            let renderer = PostHogGraphicsImageRenderer(size: size, scale: pixelScale, roundingUp: true)
+            guard let image = renderer.image(actions: { layer.render(in: $0) })?.cgImage else { return false }
+            copy.contents = image
+            copy.contentsScale = pixelScale
+            return true
         }
 
         private static func privateTypeName(_ typeID: CFTypeID) -> String? {

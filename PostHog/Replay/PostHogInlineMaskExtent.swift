@@ -481,7 +481,7 @@
                                              others: [MirrorNode]) -> Bool
         {
             guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
-                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false)
+                  PostHogGPUMirrorCapture.prepareForPartialCover(entry.copy, scale: scale, remainingBytes: &remainingCoverBytes)
             else { return false }
             apply(PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale), to: entry.copy, others: others)
             return true
@@ -495,7 +495,8 @@
             PostHogInlineMask.cover(hole, in: copy)
             for other in others {
                 if other.bounds == copy.bounds, CATransform3DIsIdentity(other.sublayerTransform), !other.isGeometryFlipped,
-                   PostHogInlineMask.layerAllowsCover(other), !PostHogInlineMask.ancestorFadesApart(other)
+                   PostHogInlineMask.layerAllowsCover(other), !PostHogInlineMask.ancestorFadesApart(other),
+                   PostHogGPUMirrorCapture.prepareForPartialCover(other, scale: scale, remainingBytes: &remainingCoverBytes)
                 {
                     PostHogInlineMask.cover(hole, in: other)
                 } else {

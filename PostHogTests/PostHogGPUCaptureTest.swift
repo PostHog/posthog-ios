@@ -2533,31 +2533,30 @@
             #expect(tick > 0, "main never scrolled during the captures")
         }
 
-        /// A GPU capture during which `redraw` runs on main after turn 1 froze the mirror: while the encode is held on
-        /// its queue, or in turn 1 itself, before the next turn hands the frame off.
+        /// Redraw after the mask walk, either before the queue makes the mirror layers or just before it encodes them.
         private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () async throws -> Void) async throws -> Pixels {
-            let entered = DispatchSemaphore(value: 0)
+            let ready = AsyncLatch()
             let proceed = DispatchSemaphore(value: 0)
             if held {
                 PostHogReplayIntegration.beforeEncodeForTesting = {
-                    entered.signal()
+                    ready.signal()
                     proceed.wait()
                     return true
                 }
+            } else {
+                PostHogReplayIntegration.gpuEncodeQueueForTesting.async { proceed.wait() }
             }
             defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
-            async let result = capture(fixture)
-            if held {
-                while entered.wait(timeout: .now()) == .timedOut {
-                    try await Task.sleep(nanoseconds: 1_000_000)
+            async let result = capture(fixture, afterFreeze: held ? nil : ready.signal)
+            do {
+                defer { proceed.signal() }
+                await ready.wait()
+                try #require(ready.isSignaled)
+                try await redraw()
+                if held {
+                    // Let the redraw reach the display before the render reads the layer.
+                    try await Task.sleep(nanoseconds: 50_000_000)
                 }
-                try await redraw()
-                // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
-                try await Task.sleep(nanoseconds: 50_000_000)
-                proceed.signal()
-            } else {
-                await Task.yield()
-                try await redraw()
             }
             return try await Pixels(result.image)
         }
@@ -2575,8 +2574,8 @@
             let fixture = try await makeFixture()
             defer { fixture.close() }
             let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            paint.background = .green
             fixture.window.addSubview(paint)
-            // The left half of the drawn layer is the extent, so its copy is covered there and keeps its shared contents.
             let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
             fixture.window.addSubview(reporter)
             defer { reporter.removeFromSuperview() }
@@ -2585,8 +2584,8 @@
             let before = try await Pixels(capture(fixture).image)
             #expect(before.count(where: Self.isMagenta) == 0)
             #expect(before.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
-            #expect(before.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
-                    "the right half kept, so the layer was covered, not replaced")
+            let visible = CGRect(x: 102, y: 42, width: 76, height: 96)
+            #expect(before.count(in: visible) { $0.red < 20 && $0.green > 240 && $0.blue < 20 } == 76 * 96)
 
             // The secret moves right in place, its reporter with it, as a layout change would. The last redraw turns the
             // background yellow, so the frame tells which contents it read.
@@ -2601,6 +2600,7 @@
                 }
             }
             expectNoMagenta(pixels, "draw held=\(redrawWhileEncodeHeld) redraws=\(redraws)")
+            #expect(pixels.count(in: visible) { $0.red < 20 && $0.green > 240 && $0.blue < 20 } == 76 * 96)
         }
 
         @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",
@@ -3709,12 +3709,12 @@
 
             // The secret moves right in place, its reporter with it, after turn 1 froze the mirror and before the next
             // turn encodes it.
-            async let result = capture(fixture)
-            await Task.yield()
-            write(surface, of: layer, background: .yellow, secretX: 90)
-            reporter.frame.origin.x = 100
-            CATransaction.flush()
-            expectNoMagenta(try await Pixels(result.image))
+            let result = try await capture(fixture, afterFreeze: {
+                write(surface, of: layer, background: .yellow, secretX: 90)
+                reporter.frame.origin.x = 100
+                CATransaction.flush()
+            })
+            expectNoMagenta(try Pixels(result.image))
             #expect(fixture.mask.extentStatsForTesting.replaced == 1, "replaced whole, not covered")
         }
 
@@ -3766,6 +3766,23 @@
             #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
                     "the right half kept, so the layer was covered, not replaced")
             #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A partially masked backing store too large to freeze is redacted in full")
+        func oversizedBackingStoreIsMaskedWhole() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = LeftSecretView(frame: CGRect(x: 0, y: 0, width: 1100, height: 1100))
+            fixture.window.addSubview(paint)
+            paint.contentScaleFactor = 1
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            expectNoMagenta(pixels)
+            #expect(pixels.count(in: CGRect(x: 100, y: 10, width: 80, height: 80), where: Self.isBlack) == 80 * 80)
+            #expect(fixture.mask.extentStatsForTesting.replaced == 1)
         }
 
         @Test("Copies share image, surface, backing-store and tinted-image contents, and drop any other kind")

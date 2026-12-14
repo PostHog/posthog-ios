@@ -78,7 +78,7 @@
             return GPUCaptureFixture(mirror: mirror, window: window, sut: sut, integration: integration)
         }
 
-        func capture(_ fixture: GPUCaptureFixture, scale: CGFloat = 1) async throws -> PostHogReplayIntegration.MaskCaptureForTesting {
+        func capture(_ fixture: GPUCaptureFixture, scale: CGFloat = 1, afterFreeze: (() -> Void)? = nil) async throws -> PostHogReplayIntegration.MaskCaptureForTesting {
             fixture.window.layoutIfNeeded()
             // Displays freshly added views, as the app's own commit would have before a capture.
             CATransaction.flush()
@@ -86,6 +86,7 @@
                 fixture.integration.gpuPathCaptureForTesting(window: fixture.window, mirror: fixture.mirror, scale: scale) {
                     continuation.resume(returning: $0)
                 }
+                afterFreeze?()
             }
             return try #require(result)
         }

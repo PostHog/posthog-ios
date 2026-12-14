@@ -662,6 +662,9 @@ final class PostHogCaptureV1OptionsTest {
         server.reset(batchCount: 1)
         capture(sut)
         _ = try await getServerEvents(server)
+        // The stub sees the request before the queue finishes flushing. A second capture in that
+        // window skips its flush, and this fixture has no queue timer to pick it up.
+        try #require(sut.flushBeforeExit(timeout: testRequestTimeout))
         let request = try #require(server.batchRequests.first)
         return try #require((server.parseRequest(request)?["batch"] as? [[String: Any]])?.first)
     }

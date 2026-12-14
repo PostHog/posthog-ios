@@ -142,14 +142,6 @@ jobs:
           message: '✅ Release approved! Version bump in progress...'
           emoji_reaction: 'white_check_mark'
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_PRIVATE_KEY }}
-          permission-contents: write
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -200,6 +192,15 @@ jobs:
           else
             echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # Mint the token after install and build steps so dependency code never runs while it exists.
+      - name: Get GitHub App token
+        id: releaser
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Commit version bump
         id: commit-version-bump

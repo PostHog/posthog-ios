@@ -56,7 +56,7 @@ module.exports = async function releaseFailureNotification({ github, context, ch
     }
 
     const failedJobs = jobs.filter(job => unsuccessful.has(job.conclusion));
-    const versionBump = jobs.find(job => job.name === 'Bump version and commit to main');
+    const versionBump = jobs.find(job => job.name === 'Bump version and publish release');
     if (run.conclusion === 'failure' && failedJobs.length === 1
         && versionBump?.conclusion === 'failure' && versionBump.steps?.length === 0
         && jobs.some(job => job.name === 'Notify Slack - Rejected'
@@ -64,7 +64,8 @@ module.exports = async function releaseFailureNotification({ github, context, ch
         return null;
     }
 
-    const releaseCreated = jobs.some(job => job.name === 'Tag and create GitHub release' && job.conclusion === 'success');
+    const stepSucceeded = name => jobs.some(job => job.steps?.some(step => step.name === name && step.conclusion === 'success'));
+    const releaseCreated = stepSucceeded('Create GitHub release');
     const releasedNotification = jobs.find(job => job.name === 'Notify Slack - Released');
     const problems = failedJobs.map(job => `• <${job.html_url}|${job.name}>: ${job.conclusion}`);
 
@@ -76,12 +77,19 @@ module.exports = async function releaseFailureNotification({ github, context, ch
         return null;
     }
 
+    let status = '❌ Release process failed or was cancelled';
+    if (releaseCreated) {
+        status = '⚠️ GitHub/SPM released; follow-up problems';
+    } else if (stepSucceeded('Tag and push to GitHub')) {
+        status = '⚠️ SwiftPM tag published; check the GitHub release';
+    } else if (stepSucceeded('Commit version bump')) {
+        status = '⚠️ Version bump landed on main; check the tag and GitHub release';
+    }
+
     return {
         ...destination,
         text: [
-            releaseCreated
-                ? `⚠️ GitHub/SPM released; follow-up problems for \`${context.repo.owner}/${context.repo.repo}\` (attempt ${run.run_attempt}).`
-                : `❌ Release process failed or was cancelled for \`${context.repo.owner}/${context.repo.repo}\` (attempt ${run.run_attempt}).`,
+            `${status} for \`${context.repo.owner}/${context.repo.repo}\` (attempt ${run.run_attempt}).`,
             ...problems,
             `<${run.html_url}|View release logs> (run: ${run.conclusion})`,
         ].join('\n'),

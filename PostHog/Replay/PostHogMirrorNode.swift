@@ -499,10 +499,25 @@
             set { _strokeEnd = newValue }
         }
 
-        private var _contents: Any??
+        private enum Contents {
+            case value(Any?)
+            case liveBackingStore(Any)
+        }
+
+        private var _contents: Contents?
         var contents: Any? {
-            get { _contents ?? defaults.contents }
-            set { _contents = .some(newValue) }
+            get {
+                switch _contents {
+                case let .value(value): return value
+                case let .liveBackingStore(backingStore): return backingStore
+                case nil: return defaults.contents
+                }
+            }
+            set { _contents = .value(newValue) }
+        }
+
+        func setBackingStoreContents(_ value: Any) {
+            _contents = .liveBackingStore(value)
         }
 
         /// The frame setter of a layer with no transform: its bounds keep their origin.
@@ -547,7 +562,7 @@
 
         /// Any thread, inside a transaction the caller commits. Builds the layer tree from the nodes alone and the layers
         /// prebuilt on main: no host layer, UIKit or presentation is read. `made` sees each node with its layer.
-        func materialize(_ made: (MirrorNode, CALayer) -> Void) -> CALayer { // swiftlint:disable:this cyclomatic_complexity
+        func materialize(captureScale: CGFloat = 1, _ made: (MirrorNode, CALayer) -> Void) -> CALayer { // swiftlint:disable:this cyclomatic_complexity
             let layer = prebuilt ?? Self.makeLayer(kind)
             if let gradient = layer as? CAGradientLayer {
                 if let value = _colors { gradient.colors = value }
@@ -617,16 +632,73 @@
                 key.apply(value, to: layer)
             }
             if hasSetSublayers || !children.isEmpty {
-                layer.sublayers = children.isEmpty ? nil : children.map { $0.materialize(made) }
+                layer.sublayers = children.isEmpty ? nil : children.map { $0.materialize(captureScale: captureScale, made) }
             }
             if let mask = _mask {
-                layer.mask = mask?.materialize(made)
+                layer.mask = mask?.materialize(captureScale: captureScale, made)
             }
             // Last: a text layer queues a redisplay when its string or scale changes, which would draw over the
             // contents at commit. Setting contents cancels it.
-            if let value = _contents { layer.contents = value }
+            applyContents(to: layer, captureScale: captureScale)
             made(self, layer)
             return layer
+        }
+
+        private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        private static let maxBackingStorePixels = 4_194_304
+
+        /// CARenderer drawing a host's live backing store can leave the host's own static drawing blank on screen.
+        private func applyContents(to layer: CALayer, captureScale: CGFloat) {
+            switch _contents {
+            case let .value(value):
+                layer.contents = value
+            case let .liveBackingStore(backingStore):
+                if let copied = Self.copyBackingStore(backingStore, drawnAs: layer, captureScale: captureScale) {
+                    layer.contents = copied.image
+                    layer.contentsGravity = .resize
+                    layer.contentsScale = copied.scale
+                    layer.contentsRect = Self.unitRect
+                    layer.contentsCenter = Self.unitRect
+                } else {
+                    layer.contents = nil
+                }
+            case nil:
+                break
+            }
+        }
+
+        private static func copyPixelScale(for layer: CALayer, captureScale: CGFloat) -> CGFloat {
+            let safeContentsScale = layer.contentsScale > 0 ? layer.contentsScale : 1
+            let safeCaptureScale = captureScale > 0 ? captureScale : safeContentsScale
+            return layer.contentsGravity == .resize ? min(safeContentsScale, safeCaptureScale) : safeContentsScale
+        }
+
+        private static func copyBackingStore(_ contents: Any, drawnAs layer: CALayer, captureScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+            let size = layer.bounds.size
+            let safeContentsScale = layer.contentsScale > 0 ? layer.contentsScale : 1
+            let pixelScale = copyPixelScale(for: layer, captureScale: captureScale)
+            guard size.width > 0, size.height > 0, pixelScale > 0 else { return nil }
+            let pixelsWidth = Int((size.width * pixelScale - 0.001).rounded(.up))
+            let pixelsHeight = Int((size.height * pixelScale - 0.001).rounded(.up))
+            guard pixelsWidth > 0, pixelsHeight > 0, pixelsWidth <= maxBackingStorePixels / pixelsHeight,
+                  let context = CGContext(data: nil, width: pixelsWidth, height: pixelsHeight, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB) ?? PostHogGraphicsImageRenderer.colorSpace(for: .unspecified),
+                                          bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)
+            else { return nil }
+            context.interpolationQuality = .high
+            context.translateBy(x: 0, y: CGFloat(pixelsHeight))
+            context.scaleBy(x: CGFloat(pixelsWidth) / size.width, y: -CGFloat(pixelsHeight) / size.height)
+            let tmp = CALayer()
+            tmp.bounds = CGRect(origin: .zero, size: size)
+            tmp.contents = contents
+            tmp.contentsGravity = layer.contentsGravity
+            tmp.contentsScale = safeContentsScale
+            tmp.contentsRect = layer.contentsRect
+            tmp.contentsCenter = layer.contentsCenter
+            tmp.render(in: context)
+            tmp.contents = nil
+            guard let image = context.makeImage() else { return nil }
+            return (image, pixelScale)
         }
 
         // MARK: - Conversion

@@ -75,9 +75,9 @@
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
             /// the walk read, so host changes after this don't reach it, and queues making its layers on `encodeQueue`,
-            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then. A host redraw doesn't
-            /// reach the frame, as Core Animation draws it into a new backing store, but an `IOSurface` the host writes in place
-            /// before the render does.
+            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then, except a backing store,
+            /// copied into an image as the layers are made. An `IOSurface` the host writes in place before the render reaches
+            /// the frame.
             func freeze() {
                 let sealed = stageLock.withLock {
                     guard stage == .built else { return false }
@@ -113,7 +113,7 @@
                 guard let rootNode else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                let root = rootNode.materialize { node, layer in
+                let root = rootNode.materialize(captureScale: target.scale) { node, layer in
                     #if TESTING
                         if node.isCopy { madeForTesting(layer) }
                     #endif
@@ -835,6 +835,7 @@
                     copy.contents = nil
                 } else if backingStoreTypeIDs.contains(CFGetTypeID(contents as AnyObject)) {
                     sharedBackingStoreLayers.add(source)
+                    copy.setBackingStoreContents(contents)
                 }
             }
 

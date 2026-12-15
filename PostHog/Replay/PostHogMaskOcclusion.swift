@@ -400,6 +400,9 @@
                 && shown.zPosition == layer.zPosition && shown.cornerRadius == layer.cornerRadius
                 && cornerRadii(of: shown) == cornerRadii(of: layer)
                 && shown.masksToBounds == layer.masksToBounds && (shown.mask == nil) == (layer.mask == nil)
+                // What `modelDrawsAsIs` required of the model.
+                && shown.compositingFilter == nil && (shown.filters?.isEmpty ?? true)
+                && (shown.backgroundFilters?.isEmpty ?? true) && !shown.shouldRasterize && !isLeftOutOfScreenshots(shown)
         }
 
         private mutating func orderMatchesModel(_ layer: CALayer) -> Bool {

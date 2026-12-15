@@ -317,6 +317,32 @@
             #expect(isMasked(center, by: try rects(sut, window)))
         }
 
+        @Test("an occluder whose screen still shows what its model just cleared keeps the mask", arguments: ClearedOnModel.allCases)
+        func clearedOnModelKeepsMask(_ cleared: ClearedOnModel) throws {
+            let sut = makeSut()
+            let card = card()
+            switch cleared {
+            case .leftOutOfScreenshots: card.layer.setValue(NSNumber(value: UInt32(1)), forKey: "disableUpdateMask")
+            case .compositingFilter: card.layer.compositingFilter = "multiplyBlendMode"
+            case .rasterized: card.layer.shouldRasterize = true
+            }
+            let window = makeWindow(maskedImage(), card)
+            defer { teardown(sut, window) }
+
+            // Not committed, so the screen still draws the card as before.
+            switch cleared {
+            case .leftOutOfScreenshots: card.layer.setValue(NSNumber(value: UInt32(0)), forKey: "disableUpdateMask")
+            case .compositingFilter: card.layer.compositingFilter = nil
+            case .rasterized: card.layer.shouldRasterize = false
+            }
+            let regions = try #require(sut.integration.collectMaskedRegions(in: window))
+            #expect(sut.integration.maskOcclusion(of: regions, in: window) == nil)
+        }
+
+        enum ClearedOnModel: CaseIterable {
+            case leftOutOfScreenshots, compositingFilter, rasterized
+        }
+
         enum OcclusionCase: CaseIterable {
             case translucentBackground, noBackground, patternBackground, alpha, ancestorAlpha, rotated, ancestorRotated,
                  layerMask, compositingFilter, animating, behind, lowerZPosition, tooSmall, noCaptureBackdrop, childOfMaskedView,

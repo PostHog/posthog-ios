@@ -419,6 +419,20 @@
             return (window, wrapper)
         }
 
+        /// Whether UIKit wraps a root view controller's view in a layer that isn't a view's. iOS 27 doesn't, and there a
+        /// view whose layer is re-parented counts as detached, so no wrapper can be built in its place.
+        private nonisolated static func uikitWrapsControllerView() async -> Bool {
+            await MainActor.run {
+                let window = UIWindow(frame: windowBounds)
+                window.rootViewController = UIViewController()
+                window.isHidden = false
+                window.layoutIfNeeded()
+                defer { window.isHidden = true }
+                guard let wrapped = window.rootViewController?.view.superview else { return false }
+                return wrapped.layer.superlayer !== wrapped.superview?.layer
+            }
+        }
+
         @Test("an opaque view in a root view controller's view is cut out")
         func controllerViewIsCut() throws {
             let sut = makeSut()
@@ -430,7 +444,8 @@
         }
 
         /// Core Animation sorts a wrapped view by its wrapper's zPosition, not its own.
-        @Test("a raised wrapped view is still drawn where its wrapper is, behind a masked view after it")
+        @Test("a raised wrapped view is still drawn where its wrapper is, behind a masked view after it",
+              .enabled("needs UIKit to wrap the controller's view, as iOS 26 does", uikitWrapsControllerView))
         func raisedWrappedViewKeepsWrapperOrder() throws {
             let sut = makeSut()
             let card = card()
@@ -447,7 +462,8 @@
             #expect(try isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: rects(sut, window)))
         }
 
-        @Test("nothing is cut through a wrapping layer that changes how its views draw", arguments: [Wrapping.translucent, .clipping, .raised])
+        @Test("nothing is cut through a wrapping layer that changes how its views draw",
+              .enabled("needs UIKit to wrap the controller's view, as iOS 26 does", uikitWrapsControllerView), arguments: [Wrapping.translucent, .clipping, .raised])
         func changingWrapperKeepsMask(_ wrapping: Wrapping) throws {
             let sut = makeSut()
             let card = card()

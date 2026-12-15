@@ -553,6 +553,12 @@
             // drop replay's demand on the shared run-loop publisher
             stopCaptureScheduler()
             stopInstalledPlugins()
+            // Main thread only: a later start must not trust occluders settled before this stop.
+            if Thread.isMainThread {
+                lastSettledOccluders = [:]
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.lastSettledOccluders = [:] }
+            }
 
             hedgeLog("Session replay recording stopped.")
             notifyRecordingStatusChanged()

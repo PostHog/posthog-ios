@@ -14,21 +14,36 @@
             let rect: CGRect
             /// The masked views it's cut out of: a masked view moved in front of it or behind it changes them.
             var cut: Set<ObjectIdentifier> = []
+            /// The masked views in `cut`, held for the same reason as `view`.
+            var cutObjects: [AnyObject] = []
 
             static func == (lhs: Self, rhs: Self) -> Bool {
                 lhs.owner == rhs.owner && lhs.rect == rhs.rect && lhs.cut == rhs.cut
             }
         }
 
+        struct WeakObject {
+            weak var object: AnyObject?
+        }
+
         /// An occluder as the last settled capture found it, held weakly so a view removed since isn't kept alive.
         struct SettledOccluder {
             weak var view: UIView?
             let rect: CGRect
-
             let cut: Set<ObjectIdentifier>
+            /// The masked views in `cut`: while they're alive, no other view can have their addresses.
+            let cutObjects: [WeakObject]
+
+            init(_ occluder: MaskOccluder) {
+                view = occluder.view
+                rect = occluder.rect
+                cut = occluder.cut
+                cutObjects = occluder.cutObjects.map(WeakObject.init)
+            }
 
             func matches(_ occluder: MaskOccluder) -> Bool {
                 view === occluder.view && rect == occluder.rect && cut == occluder.cut
+                    && cutObjects.allSatisfy { $0.object != nil }
             }
         }
 
@@ -132,7 +147,7 @@
                     guard let now = regions.flatMap({ self.maskOcclusion(of: $0, in: layers[index]) }) else { return nil }
                     // Only a capture whose two samples agree is settled, so only it vouches for the next one.
                     if now.occluders == sentinels[index].occlusion?.occluders {
-                        settled[window] = now.occluders.map { SettledOccluder(view: $0.view, rect: $0.rect, cut: $0.cut) }
+                        settled[window] = now.occluders.map(SettledOccluder.init)
                     }
                     let held = now.occluders.count == previous.count && zip(previous, now.occluders).allSatisfy { $0.matches($1) }
                     return held ? now : nil
@@ -313,7 +328,8 @@
             }
             guard !hits.isEmpty, screenMatchesModel(for: view, shown: shown) else { return }
             let occluder = occluders.count
-            occluders.append(.init(owner: ObjectIdentifier(view), view: view, rect: rect, cut: Set(hits.map { regions[$0].owner })))
+            occluders.append(.init(owner: ObjectIdentifier(view), view: view, rect: rect, cut: Set(hits.map { regions[$0].owner }),
+                                   cutObjects: hits.map { regions[$0].object }))
             for index in hits {
                 regionCuts[index, default: []].append(occluder)
                 let remaining = PostHogReplayIntegration.removing(rect, from: uncut(index))

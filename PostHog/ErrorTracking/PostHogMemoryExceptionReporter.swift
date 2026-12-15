@@ -46,8 +46,14 @@ import Foundation
         func capture(_ diagnostic: MemoryExceptionDiagnostic, report: DiagnosticReport) {
             guard let postHog else { return }
 
-            let saved = report.environment.pid.flatMap { contextStore.takeContext(pid: $0, notAfter: report.timeRange.end) }
-            if saved?[PostHogCrashCustomDataWriter.optedOutKey] as? Bool == true {
+            // A process running the SDK opted in with autocapture saves a context. MetricKit also reports processes
+            // that didn't: ones that never called `setup()` (an app waiting for consent), launched opted out, or had
+            // autocapture off. Without a context there's no sign the user agreed to diagnostics.
+            guard let saved = report.environment.pid.flatMap({ contextStore.takeContext(pid: $0, notAfter: report.timeRange.end) }) else {
+                hedgeLog("Memory exception report dropped: the process saved no context")
+                return
+            }
+            if saved[PostHogCrashCustomDataWriter.optedOutKey] as? Bool == true {
                 hedgeLog("Memory exception report dropped: it was recorded while opted out")
                 return
             }
@@ -57,24 +63,12 @@ import Foundation
                 config: postHog.config.errorTrackingConfig
             )
 
-            var distinctId: String?
-            var options: [String: Any]?
-            if let saved {
-                distinctId = saved["distinct_id"] as? String
-                options = saved["options"] as? [String: Any]
-                let eventProperties = saved["event_properties"] as? [String: Any] ?? [:]
-                properties = eventProperties.merging(properties) { _, new in new }
-                if let steps = saved[PostHogExceptionStepFields.stepsKey] as? [[String: Any]], !steps.isEmpty {
-                    properties[PostHogExceptionStepFields.stepsKey] = steps
-                }
-            } else {
-                // No saved context: describe the device and SDK, but not the current session.
-                if let context = postHog.context {
-                    properties.merge(context.staticContext()) { current, _ in current }
-                    properties.merge(context.sdkInfo()) { current, _ in current }
-                }
-                properties["$app_version"] = report.environment.applicationVersion
-                properties["$app_build"] = report.environment.applicationBuildVersion
+            let distinctId = saved["distinct_id"] as? String
+            let options = saved["options"] as? [String: Any]
+            let eventProperties = saved["event_properties"] as? [String: Any] ?? [:]
+            properties = eventProperties.merging(properties) { _, new in new }
+            if let steps = saved[PostHogExceptionStepFields.stepsKey] as? [[String: Any]], !steps.isEmpty {
+                properties[PostHogExceptionStepFields.stepsKey] = steps
             }
 
             postHog.captureInternal(

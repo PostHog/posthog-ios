@@ -163,8 +163,8 @@ import Testing
             sut.close()
         }
 
-        @Test("without a saved context, still captures with device, SDK and app version properties")
-        func capturesWithoutContext() throws {
+        @Test("drops a report with no saved context: that process never ran the SDK opted in with autocapture")
+        func dropsReportWithoutContext() throws {
             guard #available(iOS 27.0, *) else { return }
             let sut = getSut()
             let store = PostHogProcessContextStore(directory: directory, currentPid: 1)
@@ -172,13 +172,11 @@ import Testing
             let (diagnostic, report) = try Self.memoryException(end: Date())
             PostHogMemoryExceptionReporter(postHog: sut, contextStore: store).capture(diagnostic, report: report)
 
-            let event = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
-            #expect(event.properties["$app_version"] as? String == "9.9")
-            #expect(event.properties["$app_build"] as? String == "99")
-            #expect(event.properties["$lib"] as? String == postHogSdkName)
-            #expect(event.properties["$lib_version"] as? String == postHogVersion)
-            #expect(event.properties["$os_name"] != nil)
-            #expect(event.properties["$session_id"] == nil)
+            // Any `$exception` would be queued, and flushed, before this event.
+            sut.capture("after report")
+            let events = getBatchedEvents(server)
+            #expect(events.contains { $0.event == "after report" })
+            #expect(!events.contains { $0.event == "$exception" })
 
             sut.reset()
             sut.close()

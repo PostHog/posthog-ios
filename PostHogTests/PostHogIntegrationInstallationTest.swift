@@ -324,7 +324,7 @@ class PostHogIntegrationInstallationTest {
         }
 
         @Test("error tracking integration installs when live remote config enables after a cached-disabled start")
-        func errorTrackingInstallsWhenRemoteConfigEnablesAfterCachedDisable() async {
+        func errorTrackingInstallsWhenRemoteConfigEnablesAfterCachedDisable() async throws {
             // Disk cache disables autocapture → integration is skipped at startup. The live /config
             // then enables it → the integration must install rather than wait for the next launch.
             server.remoteConfigErrorTracking = ["autocaptureExceptions": true]
@@ -352,6 +352,10 @@ class PostHogIntegrationInstallationTest {
             // Live /config enables autocapture → integration installs.
             await waitUntil(timeout: 10) { sut.getErrorTrackingIntegration() != nil }
             #expect(sut.getErrorTrackingIntegration() != nil)
+
+            // It gets the crash context at once, not at the next context change.
+            let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
+            #expect(try crashCustomData(reporter)["distinct_id"] as? String == sut.getDistinctId())
         }
 
         @Test("error tracking integration stays uninstalled when opted out before live remote config enables it")

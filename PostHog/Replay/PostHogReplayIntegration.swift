@@ -86,6 +86,8 @@
         private var isScreenshotRenderInFlight = false
         /// Main thread only. Motion frames skip until this `CACurrentMediaTime()`, see `presentationTreePauseFactor`.
         private var presentationTreeResumeTime: CFTimeInterval = 0
+        /// Main thread only. Each window's occluders at the last settled capture, see `settledMasks(since:in:)`.
+        var lastSettledOccluders: [ObjectIdentifier: [SettledOccluder]] = [:]
         #if canImport(Metal)
             /// Main thread only. Tests swap in their own instance.
             lazy var gpuMirror = PostHogGPUMirrorCapture.shared
@@ -551,6 +553,12 @@
             // drop replay's demand on the shared run-loop publisher
             stopCaptureScheduler()
             stopInstalledPlugins()
+            // Main thread only: a later start must not trust occluders settled before this stop.
+            if Thread.isMainThread {
+                lastSettledOccluders = [:]
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.lastSettledOccluders = [:] }
+            }
 
             hedgeLog("Session replay recording stopped.")
             notifyRecordingStatusChanged()
@@ -1705,7 +1713,8 @@
             // nil = a mask reporter has no geometry yet; capturing now could show that
             // content unmasked. Skip the tick (fail closed), like the transition bail.
             // overrideMaskRects: the settle check's drift band passes swept-region rects
-            // measured moments ago, so masks cover the travel path instead of one instant.
+            // measured moments ago, so masks cover the travel path instead of one instant; its
+            // still band can pass rects cut where an opaque view in front hides a masked one.
             let maskingGeneration = currentMaskingGeneration
             guard let maskableWidgets = overrideMaskRects ?? collectMaskableRects(in: window) else {
                 hedgeLog("[Session Replay] Skipping snapshot: a masked view hasn't been laid out yet")
@@ -2161,7 +2170,9 @@
         /// displayed frame identical to the current tree, so full-fidelity drawHierarchy is safe
         /// (blur/video/Metal intact); drift within budget keeps drawHierarchy with masks swept to
         /// cover it, only motion or an unpairable sample drops to render(in:) for alignment, and
-        /// skips instead until `presentationTreeResumeTime`.
+        /// skips instead until `presentationTreeResumeTime`. When still, and every window renders with
+        /// drawHierarchy, masks are cut where an opaque view in front hides the masked view (see
+        /// `maskOcclusion(of:in:)`).
         /// `layers` are the screen's windows, bottom first (see `screenshotLayers(for:)`); each is settle-checked on its
         /// own, and motion in any of them renders them all with the presentation tree.
         private func scheduleSettledCapture(layers: [UIWindow], screenName: String?, postHog: PostHogSDK) {
@@ -2173,20 +2184,18 @@
                 return
             }
 
-            let sentinelRegions = layers.map { collectMaskedRegions(in: $0) }
+            let sentinels = settleSamples(of: layers)
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleWindowSeconds) { [weak self] in
                 guard let self else { return }
-                let regionsNow = layers.map { self.collectMaskedRegions(in: $0) }
                 // Banded on mask geometry alone, not on layout-event counts: layout events arrive in
                 // bursts, so a count false-positives on the very burst that triggered the capture.
-                let verdicts = zip(sentinelRegions, regionsNow).map { Self.settleVerdict(before: $0, after: $1) }
-                let renderer: PostHogScreenshotRenderer = verdicts.allSatisfy(\.band.usesFidelity) ? .fidelity : .presentationTree
+                let (bands, maskRects, uncutMaskRects) = self.settledMasks(since: sentinels, in: layers)
+                let renderer: PostHogScreenshotRenderer = bands.allSatisfy(\.usesFidelity) ? .fidelity : .presentationTree
                 if renderer == .presentationTree, CACurrentMediaTime() < self.presentationTreeResumeTime {
                     hedgeLog("[Session Replay] Skipping snapshot: the motion renderer is paused after a slow render")
                     self.finishScreenshotRender()
                     return
                 }
-                let maskRects = zip(verdicts, regionsNow).map { $0.inflatedRects ?? $1?.map(\.rect) }
                 guard layers.count > 1 else {
                     self.performScreenshotCapture(
                         window: layers[0],
@@ -2198,7 +2207,8 @@
                     return
                 }
                 self.performLayeredScreenshotCapture(layers: layers, screenName: screenName, postHog: postHog,
-                                                     renderer: renderer, overrideMaskRects: maskRects)
+                                                     renderer: renderer, overrideMaskRects: maskRects,
+                                                     upperMaskRects: uncutMaskRects)
             }
         }
 
@@ -4101,9 +4111,11 @@
         }
 
         /// Main thread, settled path. A layer that can't be captured drops the frame, so a window is never sent without
-        /// the ones under it.
+        /// the ones under it. `upperMaskRects` are each layer's masks without occlusion cuts, carried to the layers below
+        /// it, which are uploaded without its occluders; a nil entry carries that layer's own masks.
         fileprivate func performLayeredScreenshotCapture(layers: [UIWindow], screenName: String?, postHog: PostHogSDK,
-                                                         renderer: PostHogScreenshotRenderer, overrideMaskRects: [[CGRect]?])
+                                                         renderer: PostHogScreenshotRenderer, overrideMaskRects: [[CGRect]?],
+                                                         upperMaskRects: [[CGRect]?])
         {
             defer { finishScreenshotRender() }
             guard postHog.isSessionReplayActive() else { return }
@@ -4133,7 +4145,8 @@
                 }
                 wireframe.image = image
             }
-            Self.addUpperLayerMasks(to: wireframes, of: layers, maskRects: wireframes.map { $0.maskableWidgets ?? [] }, in: layers)
+            let carried = zip(wireframes, upperMaskRects).map { $1 ?? $0.maskableWidgets ?? [] }
+            Self.addUpperLayerMasks(to: wireframes, of: layers, maskRects: carried, in: layers)
             enqueueLayers(wireframes, of: layers, screenName: screenName, postHog: postHog, timestampDate: timestampDate)
         }
 

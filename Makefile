@@ -112,11 +112,13 @@ testPresentationMasks:
 	  -only-testing:PostHogTests/PostHogMaskPresentationPrivacyTest \
 	  -only-testing:PostHogTests/PostHogReplayLayoutCaptureTest \
 	  -only-testing:PostHogTests/PostHogReplayWindowLayerPresentedCoverTests \
+	  -only-testing:PostHogTests/PostHogMaskOcclusionFidelityTest \
 	  2>&1 | tee presentation-masks.log | xcpretty
 	@grep -q 'Suite "Replay masking behind a cover" passed' presentation-masks.log
 	@grep -q 'Suite "Replay presentation privacy" passed' presentation-masks.log
 	@grep -q 'Suite "Replay layout-driven capture" passed' presentation-masks.log
 	@grep -q 'Suite "Replay window layers: presented cover" passed' presentation-masks.log
+	@grep -q 'Suite "Replay mask occlusion in a hosted window" passed' presentation-masks.log
 
 .PHONY: testCameraReplay
 

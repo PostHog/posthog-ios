@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.8
+
+### Patch Changes
+
+- 4aba3ff: Add an internal accessor for the remote network timing setting of session replay, for first-party wrappers.
+
 ## 4.5.7
 
 ### Patch Changes

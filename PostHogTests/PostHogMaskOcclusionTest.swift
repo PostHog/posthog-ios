@@ -259,6 +259,15 @@
                 card.layer.addSublayer(backdrop)
             case .leftOutOfScreenshots:
                 card.layer.setValue(NSNumber(value: UInt32(1)), forKey: "disableUpdateMask")
+            case .backdropInTransformLayer:
+                // A transform layer doesn't flatten: the backdrop's zPosition sorts it in front of the card.
+                let container = TransformLayerView(frame: Self.windowBounds)
+                backdrop.layer.zPosition = 10
+                container.addSubview(backdrop)
+                card.layer.zPosition = 1
+                views = [container, card]
+            case .backdropZTranslated:
+                backdrop.layer.transform = CATransform3DMakeTranslation(0, 0, 10)
             case .uncommittedMove, .reorderedLayer, .snapshotOverCard, .replicatedSnapshot: break
             }
             let window = makeWindow(views)
@@ -292,11 +301,16 @@
             case translucentBackground, noBackground, patternBackground, alpha, ancestorAlpha, rotated, ancestorRotated,
                  layerMask, compositingFilter, animating, behind, lowerZPosition, tooSmall, noCaptureBackdrop, childOfMaskedView,
                  hidden, rasterized, ancestorSublayerTransform, ancestorPerspective, replicatedBackdrop, appDefinedLayer, smallMask,
-                 blurOverCard, hiddenBlurOverCard, snapshotOverCard, replicatedSnapshot, replicatedSmallMask, replicatorMask, compositingChildInCard, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer
+                 blurOverCard, hiddenBlurOverCard, snapshotOverCard, replicatedSnapshot, replicatedSmallMask, replicatorMask, compositingChildInCard, backdropInCard, leftOutOfScreenshots, uncommittedMove, reorderedLayer,
+                 backdropInTransformLayer, backdropZTranslated
         }
 
         private final class ReplicatorView: UIView {
             override class var layerClass: AnyClass { CAReplicatorLayer.self }
+        }
+
+        private final class TransformLayerView: UIView {
+            override class var layerClass: AnyClass { CATransformLayer.self }
         }
 
         private final class AppDefinedLayer: CALayer {}
@@ -322,7 +336,7 @@
                 hold.duration = 60
                 // Started already: a hostless bundle has no render server to start it, so the presentation reads it now.
                 hold.beginTime = CACurrentMediaTime() - 1
-                (animation == .backdropZPosition ? backdrop.layer : animation == .ancestorOpacity ? parent.layer : card.layer)
+                (animation == .backdropZPosition || animation == .backdropZTranslation ? backdrop.layer : animation == .ancestorOpacity ? parent.layer : card.layer)
                     .add(hold, forKey: nil)
             }
             switch animation {
@@ -330,6 +344,7 @@
             case .backgroundColor: hold("backgroundColor", UIColor.green.withAlphaComponent(0.3).cgColor)
             case .cornerRadius: hold("cornerRadius", 40)
             case .backdropZPosition: hold("zPosition", 10)
+            case .backdropZTranslation: hold("transform.translation.z", 10)
             }
             CATransaction.flush()
             try #require(card.layer.animationKeys() == nil && backdrop.layer.animationKeys() == nil && parent.layer.animationKeys() == nil)
@@ -338,7 +353,7 @@
         }
 
         enum KeylessAnimation: CaseIterable {
-            case opacity, ancestorOpacity, backgroundColor, cornerRadius, backdropZPosition
+            case opacity, ancestorOpacity, backgroundColor, cornerRadius, backdropZPosition, backdropZTranslation
         }
 
         /// A window showing `views` in a root view controller's view. UIKit draws that view inside a layer that isn't a

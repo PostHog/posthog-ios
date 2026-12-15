@@ -180,6 +180,50 @@
             #expect(pixels.count(where: Self.isGreen) == 0)
         }
 
+        /// The render server depth-sorts these in front of the card the walk draws after them.
+        @Test("a masked view raised in 3D in front of a card stays masked", arguments: Raised3D.allCases)
+        func raisedIn3DMasked(_ raised: Raised3D) async throws {
+            let h = try Harness()
+            defer { h.close() }
+            let bounds = h.root.view.bounds
+            let backdrop = maskedBackdrop(bounds)
+            let card = card(CGRect(x: 20, y: 120, width: bounds.width - 40, height: 300))
+            switch raised {
+            case .transformLayer:
+                let container = TransformLayerView(frame: bounds)
+                backdrop.layer.zPosition = 10
+                container.addSubview(backdrop)
+                card.layer.zPosition = 1
+                h.root.view.addSubview(container)
+            case .translated:
+                backdrop.layer.transform = CATransform3DMakeTranslation(0, 0, 10)
+                h.root.view.addSubview(backdrop)
+            case .keylessTranslation:
+                h.root.view.addSubview(backdrop)
+            }
+            h.root.view.addSubview(card)
+            try await settle(h.window)
+            if raised == .keylessTranslation {
+                let raise = CABasicAnimation(keyPath: "transform.translation.z")
+                raise.fromValue = 10
+                raise.toValue = 10
+                raise.duration = 30
+                backdrop.layer.add(raise, forKey: nil)
+                try await settle(h.window)
+            }
+
+            let (pixels, _) = try await h.uploadedFrame()
+            #expect(pixels.count(where: Self.showsBackdrop) == 0)
+        }
+
+        enum Raised3D: CaseIterable {
+            case transformLayer, translated, keylessTranslation
+        }
+
+        private final class TransformLayerView: UIView {
+            override class var layerClass: AnyClass { CATransformLayer.self }
+        }
+
         @Test("a blur over a card's edge voids that card's cut")
         func blurVoidsCut() async throws {
             let h = try Harness()

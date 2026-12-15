@@ -266,10 +266,13 @@
                 cut(rect, by: view, shown: shown)
             }
 
+            // A 3D transform can depth-sort a layer in front of siblings drawn after it, and a transform layer doesn't
+            // flatten its sublayers, so they're depth-sorted against what's outside it.
+            let selfOrderKnown = orderKnown && !(layer is CATransformLayer) && CATransform3DIsAffine(layer.transform)
             if let indices = regionIndices[id] {
                 // A masked view's subviews are its own content: they're masked with it, never cut out of it. One whose
                 // place in paint order is unknown may be drawn after anything that would cut it, so nothing does.
-                if orderKnown { active += indices }
+                if selfOrderKnown { active += indices }
                 return
             }
 
@@ -288,7 +291,7 @@
             chain.append(view)
             for child in ordered ?? view.subviews {
                 visit(child, clip: childClip, ancestorsDrawAsIs: childrenDrawAsIs, appDefinedAbove: appDefined,
-                      orderKnown: orderKnown && ordered != nil)
+                      orderKnown: selfOrderKnown && CATransform3DIsAffine(layer.sublayerTransform) && ordered != nil)
             }
             chain.removeLast()
         }
@@ -508,14 +511,16 @@
             return committedInModelOrder(layer, shown: shown)
         }
 
-        /// Whether `shown`, `layer`'s presentation, has the model's sublayers in the model's order and `zPosition`s.
-        /// Reading `shown.sublayers` copies each one's presentation, so none may be app-defined.
+        /// Whether `shown`, `layer`'s presentation, has the model's sublayers in the model's order and `zPosition`s, none
+        /// with a 3D transform that could depth-sort it out of that order (an animation added without a key sets one on
+        /// the presentation only). Reading `shown.sublayers` copies each one's presentation, so none may be app-defined.
         private static func committedInModelOrder(_ layer: CALayer, shown: CALayer) -> Bool {
             let model = layer.sublayers ?? []
             guard !model.contains(where: \.isAppDefined) else { return false }
             let committed = shown.sublayers ?? []
             return model.count == committed.count && zip(model, committed).allSatisfy { model, committed in
                 committed.model() === model && committed.zPosition == model.zPosition
+                    && CATransform3DIsAffine(model.transform) && CATransform3DIsAffine(committed.transform)
             }
         }
     }

@@ -130,7 +130,10 @@
                                              occlusionBefore: rendersWithFidelity ? sentinels[index].occlusion : nil)
                 {
                     guard let now = regions.flatMap({ self.maskOcclusion(of: $0, in: layers[index]) }) else { return nil }
-                    settled[window] = now.occluders.map { SettledOccluder(view: $0.view, rect: $0.rect, cut: $0.cut) }
+                    // Only a capture whose two samples agree is settled, so only it vouches for the next one.
+                    if now.occluders == sentinels[index].occlusion?.occluders {
+                        settled[window] = now.occluders.map { SettledOccluder(view: $0.view, rect: $0.rect, cut: $0.cut) }
+                    }
                     let held = now.occluders.count == previous.count && zip(previous, now.occluders).allSatisfy { $0.matches($1) }
                     return held ? now : nil
                 }

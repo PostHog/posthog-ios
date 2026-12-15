@@ -697,9 +697,30 @@
                 window.insertSubview(front, belowSubview: card)
             }
             #expect(bands == [.still])
-            #expect(isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: try #require(maskRects[0])))
+            let center = CGPoint(x: card.frame.midX, y: card.frame.midY)
+            #expect(isMasked(center, by: try #require(maskRects[0])))
+            // The first settled capture since the change only vouches for the next one.
             let next = settledCapture(sut, [window])
-            #expect(!isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: try #require(next.maskRects[0])))
+            #expect(isMasked(center, by: try #require(next.maskRects[0])))
+            let after = settledCapture(sut, [window])
+            #expect(!isMasked(center, by: try #require(after.maskRects[0])))
+        }
+
+        @Test("an occluder change between the samples doesn't vouch for the next capture's cut")
+        func unsettledChangeDoesNotSeedNextCapture() throws {
+            let sut = makeSut()
+            let card = card()
+            let window = makeWindow(maskedImage(), card)
+            defer { teardown(sut, window) }
+
+            _ = settledCapture(sut, [window]) {
+                card.frame = card.frame.offsetBy(dx: 0, dy: 40)
+            }
+            let movedCenter = CGPoint(x: card.frame.midX, y: card.frame.midY)
+            let firstSettled = settledCapture(sut, [window])
+            #expect(isMasked(movedCenter, by: try #require(firstSettled.maskRects[0])))
+            let secondSettled = settledCapture(sut, [window])
+            #expect(!isMasked(movedCenter, by: try #require(secondSettled.maskRects[0])))
         }
 
         enum SettleChange: CaseIterable {

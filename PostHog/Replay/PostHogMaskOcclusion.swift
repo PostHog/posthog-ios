@@ -279,8 +279,10 @@
             var childClip = clip
             var childrenDrawAsIs = drawsAsIs
             if drawsAsIs, view.clipsToBounds {
-                if let (rect, _) = stableWindowRect(of: view, appDefined: appDefined) {
-                    childClip = clip.intersection(Self.insetForCorners(rect, of: layer))
+                if let (rect, _) = stableWindowRect(of: view, appDefined: appDefined),
+                   let inset = Self.insetForCorners(rect, of: layer)
+                {
+                    childClip = clip.intersection(inset)
                 } else {
                     childrenDrawAsIs = false
                 }
@@ -357,9 +359,10 @@
         private func occluderRect(_ view: UIView, clip: CGRect, appDefined: Bool) -> (CGRect, CALayer)? {
             let layer = view.layer
             guard let background = layer.backgroundColor, background.alpha >= 1, background.pattern == nil,
-                  let (windowRect, shown) = stableWindowRect(of: view, appDefined: appDefined)
+                  let (windowRect, shown) = stableWindowRect(of: view, appDefined: appDefined),
+                  let inset = Self.insetForCorners(windowRect, of: layer)
             else { return nil }
-            let rect = Self.insetForCorners(windowRect, of: layer)
+            let rect = inset
                 .insetBy(dx: PostHogReplayIntegration.occluderEdgeInset, dy: PostHogReplayIntegration.occluderEdgeInset)
                 .intersection(clip)
             guard !rect.isNull, rect.width >= PostHogReplayIntegration.minOccluderSide,
@@ -395,6 +398,7 @@
                 && CATransform3DEqualToTransform(shown.transform, layer.transform)
                 && CATransform3DEqualToTransform(shown.sublayerTransform, layer.sublayerTransform)
                 && shown.zPosition == layer.zPosition && shown.cornerRadius == layer.cornerRadius
+                && cornerRadii(of: shown) == cornerRadii(of: layer)
                 && shown.masksToBounds == layer.masksToBounds && (shown.mask == nil) == (layer.mask == nil)
         }
 
@@ -417,14 +421,44 @@
             return model == shown ? (shown, presentation) : nil
         }
 
-        /// Rounded corners leave what's behind showing: pulled in by the whole radius on every side, whatever the corner
-        /// curve or which corners are rounded, scaled as the layer is on screen.
-        private static func insetForCorners(_ rect: CGRect, of layer: CALayer) -> CGRect {
-            let radius = layer.cornerRadius
+        /// Rounded corners leave what's behind showing: pulled in by the largest radius on every side, whatever the
+        /// corner curve or which corners are rounded, scaled as the layer is on screen. Nil when a radius can't be read.
+        private static func insetForCorners(_ rect: CGRect, of layer: CALayer) -> CGRect? {
+            var radius = layer.cornerRadius
+            // UIKit's capsule radius.
+            if radius.isNaN { radius = min(layer.bounds.width, layer.bounds.height) / 2 }
+            guard let radii = cornerRadii(of: layer) else { return nil }
+            radius = max(radius, radii.max() ?? 0)
             guard radius > 0 else { return rect }
             let bounds = layer.bounds
             let scale = max(bounds.width > 0 ? rect.width / bounds.width : 1, bounds.height > 0 ? rect.height / bounds.height : 1, 1)
             return rect.insetBy(dx: radius * scale, dy: radius * scale)
+        }
+
+        /// iOS 26 rounds UIKit's own views (button backgrounds, `cornerConfiguration`, sheets) per corner through this,
+        /// leaving `cornerRadius` at 0. Nil where CALayer doesn't declare it.
+        private static let cornerRadiiKey: String? = {
+            let key = "cornerRadii"
+            return CALayer.instancesRespond(to: NSSelectorFromString(key)) ? key : nil
+        }()
+
+        private static let defaultCornerRadii: NSObject? = cornerRadiiKey.flatMap { CALayer().value(forKey: $0) as? NSObject }
+
+        /// The layer's per-corner radii (each corner's width and height), empty when unset, or nil when they're set
+        /// but can't be read.
+        private static func cornerRadii(of layer: CALayer) -> [CGFloat]? {
+            guard let key = cornerRadiiKey else { return [] }
+            let value = layer.value(forKey: key) as? NSObject
+            if value == defaultCornerRadii || value == nil { return [] }
+            // Four CGSizes, one per corner.
+            guard let value = value as? NSValue else { return nil }
+            var size = 0
+            NSGetSizeAndAlignment(value.objCType, &size, nil)
+            let count = 8
+            guard size == count * MemoryLayout<CGFloat>.size else { return nil }
+            var radii = [CGFloat](repeating: 0, count: count)
+            radii.withUnsafeMutableBytes { value.getValue($0.baseAddress!, size: size) }
+            return radii.allSatisfy(\.isFinite) ? radii : nil
         }
 
         /// Whether the layer's model draws itself and its sublayers unchanged: fully opaque, unmasked, unfiltered, not

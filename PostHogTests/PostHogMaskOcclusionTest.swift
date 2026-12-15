@@ -118,6 +118,26 @@
             #expect(isMasked(CGPoint(x: card.frame.minX + 12, y: card.frame.minY + 12), by: rects))
         }
 
+        @Test("a view rounded with cornerConfiguration is pulled in by its largest corner radius")
+        func cornerConfigurationInset() throws {
+            guard #available(iOS 26.0, *) else { return }
+            let sut = makeSut()
+            let rounded = card(CGRect(x: 20, y: 60, width: 160, height: 80))
+            rounded.cornerConfiguration = .corners(radius: .fixed(24))
+            let capsule = card(CGRect(x: 20, y: 180, width: 160, height: 80))
+            capsule.cornerConfiguration = .capsule()
+            let window = makeWindow(maskedImage(), rounded, capsule)
+            defer { teardown(sut, window) }
+            try #require(rounded.layer.cornerRadius == 0 && capsule.layer.cornerRadius == 0)
+
+            let rects = try rects(sut, window)
+            #expect(!isMasked(CGPoint(x: rounded.frame.midX, y: rounded.frame.midY), by: rects))
+            #expect(isMasked(CGPoint(x: rounded.frame.minX + 4, y: rounded.frame.minY + 4), by: rects))
+            #expect(isMasked(CGPoint(x: rounded.frame.minX + 20, y: rounded.frame.midY), by: rects))
+            // Pulled in by half its height, nothing of the capsule is left to cut.
+            #expect(isMasked(CGPoint(x: capsule.frame.midX, y: capsule.frame.midY), by: rects))
+        }
+
         @Test("a clipping ancestor limits the cut to what it shows")
         func clippedByAncestor() throws {
             let sut = makeSut()
@@ -755,6 +775,21 @@
             // Lossy WebP rings a few pixels next to the masks' black.
             #expect(Double(pixels.count(in: inner, where: Self.isGreen)) >= Double(inner.width * inner.height) * 0.99)
             #expect(pixels.count(where: Self.isBlack) > 40000)
+        }
+
+        @Test("a view rounded with cornerConfiguration shows no backdrop at its corners")
+        func uploadedFrameCornerConfiguration() throws {
+            guard #available(iOS 26.0, *) else { return }
+            let sut = makeSut()
+            let rounded = card(CGRect(x: 20, y: 60, width: 160, height: 80))
+            rounded.cornerConfiguration = .corners(radius: .fixed(24))
+            let window = makeWindow(maskedImage(), rounded)
+            defer { teardown(sut, window) }
+            try #require(rounded.layer.cornerRadius == 0)
+
+            let pixels = try uploadedFrame(sut, window)
+            #expect(pixels.count(where: Self.isMagenta) == 0, "backdrop pixels at the corners")
+            #expect(pixels.count(where: Self.isGreen) > 0, "the card is cut out")
         }
 
         @Test("an opaque view at a fractional frame shows no backdrop at its blended edges")

@@ -4648,6 +4648,9 @@ let maxRetryDelay = 30.0
             guard !installedIntegrations.contains(where: { ObjectIdentifier($0) == id }) else { return }
             guard case .installed = integration.install(self) else { return }
             installedIntegrations.append(integration)
+            // Give it the current crash context and steps, as setup() and optIn() do after installing
+            notifyContextDidChange()
+            notifyExceptionStepsDidChange()
             hedgeLog("Integration \(type(of: integration)) added")
         }
     }

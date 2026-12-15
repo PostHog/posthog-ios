@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.9
+
+### Patch Changes
+
+- 51f032d: Fix session replay blacking out content drawn in front of a large masked view, such as a masked full-screen background image or SVG, with the default capture method.
+
 ## 4.5.8
 
 ### Patch Changes

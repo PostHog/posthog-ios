@@ -530,6 +530,10 @@
             override class var layerClass: AnyClass { CopyCountingLayer.self }
         }
 
+        private final class CopyCountingLayerView: UIView {
+            override class var layerClass: AnyClass { CopyCountingLayer.self }
+        }
+
         @Test("nothing is cut in a window whose layer the app defines")
         func appDefinedWindowIsNotCut() throws {
             let sut = makeSut()
@@ -546,6 +550,19 @@
             CopyCountingLayer.copies = 0
             #expect(try isMasked(CGPoint(x: card.frame.midX, y: card.frame.midY), by: rects(sut, window)))
             #expect(CopyCountingLayer.copies == 0, "the window's presentation was copied")
+        }
+
+        @Test("an app-defined sibling layer is not copied when checking an occluder's ancestor order")
+        func appDefinedSiblingLayerIsNotCopied() throws {
+            let sut = makeSut()
+            let custom = CopyCountingLayerView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+            try #require(custom.layer.isAppDefined)
+            let window = makeWindow(maskedImage(), card(), custom)
+            defer { teardown(sut, window) }
+
+            CopyCountingLayer.copies = 0
+            _ = try rects(sut, window)
+            #expect(CopyCountingLayer.copies == 0, "the app-defined sibling layer's presentation was copied")
         }
 
         // MARK: - Settle check

@@ -509,8 +509,10 @@
         }
 
         /// Whether `shown`, `layer`'s presentation, has the model's sublayers in the model's order and `zPosition`s.
+        /// Reading `shown.sublayers` copies each one's presentation, so none may be app-defined.
         private static func committedInModelOrder(_ layer: CALayer, shown: CALayer) -> Bool {
             let model = layer.sublayers ?? []
+            guard !model.contains(where: \.isAppDefined) else { return false }
             let committed = shown.sublayers ?? []
             return model.count == committed.count && zip(model, committed).allSatisfy { model, committed in
                 committed.model() === model && committed.zPosition == model.zPosition

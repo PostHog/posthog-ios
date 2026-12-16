@@ -255,7 +255,6 @@
         static let maxBitmapBytes = maxCacheBytes / 4
         /// UTF-16 units past which text gets no signature and keeps its bars: keying it scans every character on main, every capture.
         static let maxTextLength = 4096
-        private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         private static let barHeightFraction: CGFloat = 0.55
         private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -758,8 +757,8 @@
         private static func setContents(_ image: CGImage, on copy: MirrorNode, scale: CGFloat) {
             copy.contentsGravity = .resize
             copy.contentsScale = scale
-            copy.contentsRect = unitRect
-            copy.contentsCenter = unitRect
+            copy.contentsRect = PostHogGPUMirrorCapture.unitRect
+            copy.contentsCenter = PostHogGPUMirrorCapture.unitRect
             for key in PostHogGPUMirrorCapture.contentsKeys {
                 key.reset(on: copy)
             }

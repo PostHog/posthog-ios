@@ -562,7 +562,7 @@
 
         /// Any thread, inside a transaction the caller commits. Builds the layer tree from the nodes alone and the layers
         /// prebuilt on main: no host layer, UIKit or presentation is read. `made` sees each node with its layer.
-        func materialize(captureScale: CGFloat = 1, _ made: (MirrorNode, CALayer) -> Void) -> CALayer { // swiftlint:disable:this cyclomatic_complexity
+        func materialize(captureScale: CGFloat, _ made: (MirrorNode, CALayer) -> Void) -> CALayer { // swiftlint:disable:this cyclomatic_complexity
             let layer = prebuilt ?? Self.makeLayer(kind)
             if let gradient = layer as? CAGradientLayer {
                 if let value = _colors { gradient.colors = value }
@@ -644,7 +644,6 @@
             return layer
         }
 
-        private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         private static let maxBackingStorePixels = 4_194_304
 
         /// CARenderer drawing a host's live backing store can leave the host's own static drawing blank on screen.
@@ -657,8 +656,8 @@
                     layer.contents = copied.image
                     layer.contentsGravity = .resize
                     layer.contentsScale = copied.scale
-                    layer.contentsRect = Self.unitRect
-                    layer.contentsCenter = Self.unitRect
+                    layer.contentsRect = PostHogGPUMirrorCapture.unitRect
+                    layer.contentsCenter = PostHogGPUMirrorCapture.unitRect
                 } else {
                     layer.contents = nil
                 }

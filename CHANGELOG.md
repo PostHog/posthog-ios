@@ -1,5 +1,23 @@
 ## Next
 
+## 4.5.10
+
+### Patch Changes
+
+- 8553fac: On iOS 27+, an out-of-memory termination is no longer sent as `$exception` when that process saved no crash context: it never called `setup()` (for example, an app that sets up the SDK only after consent), launched opted out, or had error tracking autocapture off. Previously it was sent with device and SDK properties only. Also, when a live remote config turns on error tracking autocapture after a cached-disabled start, crash reports from that process now carry the current user and properties right away.
+
+## 4.5.9
+
+### Patch Changes
+
+- 51f032d: Fix session replay blacking out content drawn in front of a large masked view, such as a masked full-screen background image or SVG, with the default capture method.
+
+## 4.5.8
+
+### Patch Changes
+
+- 4aba3ff: Add an internal accessor for the remote network timing setting of session replay, for first-party wrappers.
+
 ## 4.5.7
 
 ### Patch Changes

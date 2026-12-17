@@ -674,6 +674,8 @@
             return min(safeContentsScale, effectiveCaptureScale)
         }
 
+        /// Copies the backing store into an image sized to `layer.bounds`; unclipped content spilling past
+        /// `layer.bounds` under a non-resizing `contentsGravity` is clipped to the bounds.
         private func copyBackingStore(_ contents: Any, drawnAs layer: CALayer, captureScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
             let size = layer.bounds.size
             let safeContentsScale = layer.contentsScale > 0 && layer.contentsScale.isFinite ? layer.contentsScale : 1

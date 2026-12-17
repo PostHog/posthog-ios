@@ -652,7 +652,7 @@
             case let .value(value):
                 layer.contents = value
             case let .liveBackingStore(backingStore):
-                if let copied = Self.copyBackingStore(backingStore, drawnAs: layer, captureScale: captureScale) {
+                if let copied = copyBackingStore(backingStore, drawnAs: layer, captureScale: captureScale) {
                     layer.contents = copied.image
                     layer.contentsGravity = .resize
                     layer.contentsScale = copied.scale
@@ -666,20 +666,46 @@
             }
         }
 
-        private static func copyPixelScale(for layer: CALayer, captureScale: CGFloat) -> CGFloat {
-            let safeContentsScale = layer.contentsScale > 0 ? layer.contentsScale : 1
-            let safeCaptureScale = captureScale > 0 ? captureScale : safeContentsScale
-            return layer.contentsGravity == .resize ? min(safeContentsScale, safeCaptureScale) : safeContentsScale
+        private func copyPixelScale(for layer: CALayer, captureScale: CGFloat) -> CGFloat {
+            let safeContentsScale = layer.contentsScale > 0 && layer.contentsScale.isFinite ? layer.contentsScale : 1
+            guard captureScale > 0, captureScale.isFinite, let toWindow = placement?.toWindow else { return safeContentsScale }
+            let transformScale = max(hypot(toWindow.a, toWindow.b), hypot(toWindow.c, toWindow.d))
+            let effectiveCaptureScale = captureScale * (transformScale.isFinite && transformScale > 1 ? transformScale : 1)
+            return min(safeContentsScale, effectiveCaptureScale)
         }
 
-        private static func copyBackingStore(_ contents: Any, drawnAs layer: CALayer, captureScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+        private func copyBackingStore(_ contents: Any, drawnAs layer: CALayer, captureScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
             let size = layer.bounds.size
-            let safeContentsScale = layer.contentsScale > 0 ? layer.contentsScale : 1
-            let pixelScale = copyPixelScale(for: layer, captureScale: captureScale)
-            guard size.width > 0, size.height > 0, pixelScale > 0 else { return nil }
-            let pixelsWidth = Int((size.width * pixelScale - 0.001).rounded(.up))
-            let pixelsHeight = Int((size.height * pixelScale - 0.001).rounded(.up))
-            guard pixelsWidth > 0, pixelsHeight > 0, pixelsWidth <= maxBackingStorePixels / pixelsHeight,
+            let safeContentsScale = layer.contentsScale > 0 && layer.contentsScale.isFinite ? layer.contentsScale : 1
+            let requestedScale = copyPixelScale(for: layer, captureScale: captureScale)
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+                  requestedScale.isFinite, requestedScale > 0
+            else { return nil }
+            let maxPixels = CGFloat(Self.maxBackingStorePixels)
+            let upWidth = (size.width * requestedScale - 0.001).rounded(.up)
+            let upHeight = (size.height * requestedScale - 0.001).rounded(.up)
+            let pixelScale: CGFloat
+            let rawWidth: CGFloat
+            let rawHeight: CGFloat
+            if upWidth.isFinite, upHeight.isFinite, upWidth <= maxPixels, upHeight <= maxPixels, upWidth * upHeight <= maxPixels {
+                pixelScale = requestedScale
+                rawWidth = upWidth
+                rawHeight = upHeight
+            } else {
+                let boundsArea = size.width * size.height
+                guard boundsArea.isFinite, boundsArea > 0 else { return nil }
+                pixelScale = min(requestedScale, (maxPixels / boundsArea).squareRoot())
+                guard pixelScale.isFinite, pixelScale > 0 else { return nil }
+                rawWidth = (size.width * pixelScale).rounded(.down)
+                rawHeight = (size.height * pixelScale).rounded(.down)
+            }
+            guard rawWidth.isFinite, rawHeight.isFinite,
+                  rawWidth >= 1, rawHeight >= 1,
+                  rawWidth <= maxPixels, rawHeight <= maxPixels
+            else { return nil }
+            let pixelsWidth = Int(rawWidth)
+            let pixelsHeight = Int(rawHeight)
+            guard pixelsWidth <= Self.maxBackingStorePixels / pixelsHeight,
                   let context = CGContext(data: nil, width: pixelsWidth, height: pixelsHeight, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpace(name: CGColorSpace.sRGB) ?? PostHogGraphicsImageRenderer.colorSpace(for: .unspecified),
                                           bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)

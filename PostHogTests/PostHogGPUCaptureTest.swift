@@ -3873,8 +3873,8 @@
             #expect(pixels.count(in: CGRect(x: 61, y: 21, width: 38, height: 38)) { Self.isRed($0) || Self.isBlue($0) } == 0)
         }
 
-        @Test("A backing store too large to copy is left out instead of handing CARenderer the live store")
-        func oversizedBackingStoreIsDropped() async throws {
+        @Test("A backing store above the pixel cap is scaled down to fit instead of dropped or handing CARenderer the live store")
+        func oversizedBackingStoreIsScaledDown() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
             await prewarm(mirror, for: window)
@@ -3887,9 +3887,15 @@
             try #require(try Self.kind(of: backingStore) == "CABackingStore")
 
             let pixels = try await renderCopy(of: drawn.layer, in: window, with: mirror) { copy in
-                #expect(copy.contents == nil)
+                let copied = try #require(copy.contents as AnyObject?)
+                #expect(copied !== backingStore)
+                try #require(CFGetTypeID(copied) == CGImage.typeID)
+                let image = copied as! CGImage
+                #expect(image.width < 2100)
+                #expect(image.height < 2100)
+                #expect(image.width * image.height <= 4_194_304)
             }
-            #expect(pixels.count(where: Self.isRed) == 0)
+            #expect(pixels.count(in: window.bounds.insetBy(dx: 1, dy: 1), where: Self.isRed) == 198 * 298)
         }
 
         /// A SwiftUI `Image(uiImage:)` filling the window, and the layer that shows it.

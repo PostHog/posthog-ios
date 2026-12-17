@@ -5,7 +5,8 @@
     import UIKit
 
     /// Screenshots a window by rendering a shallow copy of its presentation layer tree, sharing the live layers'
-    /// `contents`, with `CARenderer` into a Metal texture: main only walks the tree and encodes the render.
+    /// `contents` (except backing stores, which are copied into images during `materialize`), with `CARenderer` into
+    /// a Metal texture: main only walks the tree and encodes the render.
     ///
     /// Not reproduced: content hosted in another render context (`CALayerHost`), portals that don't show a source from
     /// this window either in place or on themselves, image-queue contents such as video, and `CAMetalLayer` pixels,

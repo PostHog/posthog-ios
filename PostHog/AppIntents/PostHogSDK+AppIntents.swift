@@ -32,7 +32,7 @@
         ///   (widget, Control or Live Activity buttons), or another extension's point identifier.
         /// - `$app_action_mode`: on iOS 26+, whether it started in the `foreground` or `background`.
         ///   When your own code calls `perform()` rather than the system, it's sent and reads `background`.
-        /// - `$app_action_voice_only`: on iOS 27+ when built with Xcode 27 or later, whether the system ran it voice-only.
+        /// - `$app_action_is_voice_only`: on iOS 27+ when built with Xcode 27 or later, whether the system ran it voice-only.
         ///
         /// iOS doesn't tell an intent who invoked it, so the event can't either.
         ///
@@ -186,7 +186,7 @@
             // isVoiceOnly is in the iOS 27 SDK, which needs Swift 6.4.
             #if compiler(>=6.4)
                 if #available(iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0, *) {
-                    properties["$app_action_voice_only"] = intent.systemContext.isVoiceOnly
+                    properties["$app_action_is_voice_only"] = intent.systemContext.isVoiceOnly
                 }
             #endif
 

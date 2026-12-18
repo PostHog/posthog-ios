@@ -40,6 +40,7 @@
         /// Model calls that haven't returned yet. A turn isn't over while one is running,
         /// even if the session briefly reports it isn't responding.
         private var callsInFlight = 0
+        private var followId = 0
         /// Holds the session while a turn runs. An app often lets go of a session as soon as its
         /// call returns, before the session's last change reaches the tracker; without this, that
         /// turn would never be captured.
@@ -152,6 +153,12 @@
         /// Starts watching `session`. Whatever it already holds, such as a restored transcript, is
         /// not captured.
         func watch(_ session: LanguageModelSession) {
+            begin(session)
+            observe(session)
+        }
+
+        /// Takes what `session` holds now as already captured.
+        func begin(_ session: LanguageModelSession) {
             // Read synchronously, so a prompt sent right after init counts as new.
             let ids = session.transcript.map(\.id)
             let tokens = TokenCounts(session.usage)
@@ -161,10 +168,12 @@
                 self.tokenBaseline = tokens
             }
             self.session = session
-            // Called after changes, which the framework can report together. Reading the properties
-            // here keeps them observed. Each report's state is copied and applied in order on the
-            // queue: reading the session later would skip ahead when the queue is slow, mixing up
-            // one turn's tokens with the next.
+        }
+
+        private func observe(_ session: LanguageModelSession) {
+            // Called after changes, which the framework can report together and late, even after the
+            // next turn has ended: the copies taken around each model call tell turns apart then.
+            // Reading the properties here keeps them observed.
             observation = withContinuousObservation(options: .didSet) { [weak self, weak session] _ in
                 guard let self, let session else { return }
                 self.copy(session)
@@ -184,12 +193,21 @@
             }
         }
 
-        /// Applies the latest state again, when something the session doesn't report has changed,
-        /// such as a model call returning.
-        private func scheduleUpdate() {
-            queue.async { [weak self] in
-                guard let self, let state = self.state else { return }
-                self.apply(state, now: .now)
+        /// Copies the session on each change, as it's made, until the next model call or the end of
+        /// the turn. A tool that fails at once has its call removed from the transcript before
+        /// ``observe(_:)`` may see it.
+        private func followChanges(of session: LanguageModelSession) {
+            let id = lock.withLock { () -> Int in
+                followId += 1
+                return followId
+            }
+            withObservationTracking(options: .didSet) {
+                _ = (session.transcript, session.usage, session.isResponding)
+            } onChange: { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                guard self.lock.withLock({ id == self.followId && self.callsInFlight == 0 }) else { return }
+                if session.isResponding { self.followChanges(of: session) }
+                self.copy(session)
             }
         }
 
@@ -220,38 +238,53 @@
                 update(responding: state.responding, entries: state.entries, tokens: state.tokens, now: now, force: force)
                 return
             }
-            let unchanged = session.transcript.count == state.entries.count && TokenCounts(session.usage) == state.tokens
+            // Read in this order: a session that had stopped and still matches the copy is done. The
+            // other way round, a whole turn could run between the two reads.
             let responding = session.isResponding
+            let unchanged = session.transcript.count == state.entries.count && TokenCounts(session.usage) == state.tokens
             update(responding: unchanged ? responding : true, entries: state.entries, tokens: state.tokens, now: now, force: force)
             if !unchanged, !responding { copy(session) }
         }
 
         // MARK: - Called by the wrapped model
 
-        func callStarted() {
-            lock.withLock {
+        /// Spans and errors join the queue in order with the copies of the session, so an older copy
+        /// can't end a turn that started after it.
+        /// - Parameter promptId: The turn's prompt, if this is its first model call.
+        func callStarted(promptId: String?) {
+            let session = lock.withLock { () -> LanguageModelSession? in
                 callsInFlight += 1
-                if activeSession == nil { activeSession = session }
+                if activeSession == nil { activeSession = self.session }
+                return activeSession
             }
+            if let promptId {
+                let span = TurnSpan(startedAs: (distinctId: postHog.getDistinctId(), optedOut: postHog.isOptOut()))
+                queue.async {
+                    self.lock.withLock {
+                        if self.turnSpans[promptId] == nil { self.turnSpans[promptId] = span }
+                    }
+                }
+            }
+            // The session holds this turn's prompt here, and only the previous turns' tokens.
+            if let session { copy(session) }
         }
 
         func callFinished() {
-            lock.withLock { callsInFlight -= 1 }
-            // The session may report its last change before this call returns.
-            scheduleUpdate()
-        }
-
-        func turnStarted(promptId: String) {
-            let startedAs = (distinctId: postHog.getDistinctId(), optedOut: postHog.isOptOut())
-            lock.withLock {
-                guard turnSpans[promptId] == nil else { return }
-                turnSpans[promptId] = TurnSpan(startedAs: startedAs)
+            let session = lock.withLock { () -> LanguageModelSession? in
+                callsInFlight -= 1
+                return activeSession
             }
+            guard let session else { return }
+            followChanges(of: session)
+            // The session may report its last change before this call returns.
+            copy(session)
         }
 
         func recordError(_ error: Error, promptId: String?) {
-            lock.withLock {
-                if let promptId { errors[promptId] = error } else { unattributedError = error }
+            queue.async {
+                self.lock.withLock {
+                    if let promptId { self.errors[promptId] = error } else { self.unattributedError = error }
+                }
             }
         }
 

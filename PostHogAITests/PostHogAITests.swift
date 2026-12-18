@@ -646,7 +646,58 @@
             #expect(PostHogAITracker.privateErrorSummary(error) == expected)
         }
 
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Back-to-back turns keep their own tokens and messages when the session's changes are reported too late")
+        func turnsWithLateReports() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = makeSessionWithoutReports(tools: [Temperature()], sdk: sdk)
+
+            _ = try await session.respond(to: "Temperature in Lisbon?")
+            _ = try await session.respond(to: "And Porto?")
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [52, 12])
+            #expect(generations.map { $0["$ai_output_tokens"] as? Int } == [9, 3])
+            let lastInput = generations.map { ($0["$ai_input"] as? [[String: Any]])?.last?["content"] as? String }
+            #expect(lastInput == ["Temperature in Lisbon?", "And Porto?"])
+            #expect(generations.allSatisfy { $0["$ai_is_error"] == nil })
+            #expect(events.all(named: "$ai_span").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A tool that fails at once is captured when the session's changes are reported too late")
+        func toolErrorWithLateReports() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = makeSessionWithoutReports(tools: [BrokenTemperature()], sdk: sdk)
+
+            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Temperature in Lisbon?")
+            }
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+            #expect(generation["$ai_input_tokens"] as? Int == 40)
+            #expect((generation["$ai_input"] as? [[String: Any]])?.last?["content"] as? String == "Temperature in Lisbon?")
+            let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_span_name"] as? String == "getTemperature")
+            #expect(span["$ai_is_error"] as? Bool == true)
+            #expect(span["$ai_parent_id"] as? String == generation["$ai_span_id"] as? String)
+        }
+
         // MARK: - Helpers
+
+        /// A tracked session whose tracker never gets the framework's change reports, the worst case
+        /// of them coming late.
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        private func makeSessionWithoutReports(tools: [any Tool], sdk: PostHogSDK) -> LanguageModelSession {
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            let session = LanguageModelSession(model: TrackedModel(base: FakeModel(), tracker: tracker), tools: tools)
+            tracker.begin(session)
+            return session
+        }
 
         final class Recorder<Value>: @unchecked Sendable {
             private let lock = NSLock()

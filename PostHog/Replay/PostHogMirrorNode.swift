@@ -666,8 +666,8 @@
             }
         }
 
-        /// Only `.resize` contents are capped to the capture scale: downsampling a store shown at any other gravity here,
-        /// before CARenderer draws it, visibly softens drawn text.
+        /// Only `.resize` contents are capped to the capture scale. Any other gravity is copied at the store's own density so
+        /// it renders exactly like the live store, which the GPU mask goldens pin; a capped copy renders drawn text differently.
         private func copyPixelScale(for layer: CALayer, captureScale: CGFloat) -> CGFloat {
             let safeContentsScale = layer.contentsScale > 0 && layer.contentsScale.isFinite ? layer.contentsScale : 1
             guard layer.contentsGravity == .resize,

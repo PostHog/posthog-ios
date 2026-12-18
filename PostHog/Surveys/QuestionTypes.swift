@@ -10,6 +10,7 @@
 
     struct OpenTextQuestionView: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         let question: PostHogDisplayOpenQuestion
         let onNextQuestion: (String?) -> Void
@@ -69,7 +70,7 @@
         }
 
         private var inputTextColor: Color {
-            appearance.effectiveInputTextColor
+            appearance.effectiveInputTextColor(in: colorScheme)
         }
 
         @ViewBuilder

@@ -660,6 +660,7 @@
 		DABF95052E8FEB6F0029CBBB /* PostHogSurveyEventsTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DABF95042E8FEB6F0029CBBB /* PostHogSurveyEventsTest.swift */; };
 		5C8B936B0A7A4DC6A54015FA /* PostHogSurveySharedStorageTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = F85AB3DFD5C84D3EB5FF4A5B /* PostHogSurveySharedStorageTest.swift */; };
 		5F0F7A1C2E3D4B5A6C7D8E01 /* SurveyFontFamilyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0F7A1C2E3D4B5A6C7D8E02 /* SurveyFontFamilyTests.swift */; };
+		5F0F7A1C2E3D4B5A6C7D8E11 /* SurveyContrastingTextColorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0F7A1C2E3D4B5A6C7D8E12 /* SurveyContrastingTextColorTests.swift */; };
 		C1CCE065308F43BB8D3FF76C /* SurveyChoiceOrderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 704DB0E1A4F94F4B9F6772A4 /* SurveyChoiceOrderTests.swift */; };
 		DAC0A2BF2F2C419400BAA602 /* PostHogDebugImageProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA3BB4DE2ED992780097A97A /* PostHogDebugImageProvider.swift */; };
 		DAC699D62CC790D9000D1D6B /* PostHogAutocaptureIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAC699D52CC790D9000D1D6B /* PostHogAutocaptureIntegration.swift */; };
@@ -1619,6 +1620,7 @@
 		DABF95042E8FEB6F0029CBBB /* PostHogSurveyEventsTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSurveyEventsTest.swift; sourceTree = "<group>"; };
 		F85AB3DFD5C84D3EB5FF4A5B /* PostHogSurveySharedStorageTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSurveySharedStorageTest.swift; sourceTree = "<group>"; };
 		5F0F7A1C2E3D4B5A6C7D8E02 /* SurveyFontFamilyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurveyFontFamilyTests.swift; sourceTree = "<group>"; };
+		5F0F7A1C2E3D4B5A6C7D8E12 /* SurveyContrastingTextColorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurveyContrastingTextColorTests.swift; sourceTree = "<group>"; };
 		704DB0E1A4F94F4B9F6772A4 /* SurveyChoiceOrderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurveyChoiceOrderTests.swift; sourceTree = "<group>"; };
 		DAC699D52CC790D9000D1D6B /* PostHogAutocaptureIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogAutocaptureIntegration.swift; sourceTree = "<group>"; };
 		74D9E6FE53A140D2A5D8C7B7 /* SwiftUITapAutocapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftUITapAutocapture.swift; sourceTree = "<group>"; };
@@ -2051,6 +2053,7 @@
 				049D76DAE7AD4E5EBF9CE9AE /* PostHogSurveyResumeTest.swift */,
 				704DB0E1A4F94F4B9F6772A4 /* SurveyChoiceOrderTests.swift */,
 				5F0F7A1C2E3D4B5A6C7D8E02 /* SurveyFontFamilyTests.swift */,
+				5F0F7A1C2E3D4B5A6C7D8E12 /* SurveyContrastingTextColorTests.swift */,
 				DA5E52EA2E0996C400159D20 /* PostHogSurveyEnumsTest.swift */,
 				DA979D7A2CD370B700F56BAE /* PostHogAutocaptureEventTrackerSpec.swift */,
 				699C5FEE2C20242A007DB818 /* UUIDTest.swift */,
@@ -3923,6 +3926,7 @@
 				31EB43B360294C13A802C709 /* PostHogSurveyResumeTest.swift in Sources */,
 				C1CCE065308F43BB8D3FF76C /* SurveyChoiceOrderTests.swift in Sources */,
 				5F0F7A1C2E3D4B5A6C7D8E01 /* SurveyFontFamilyTests.swift in Sources */,
+				5F0F7A1C2E3D4B5A6C7D8E11 /* SurveyContrastingTextColorTests.swift in Sources */,
 				DACF6D5D2CD2F5BC00F14133 /* PostHogAutocaptureIntegrationSpec.swift in Sources */,
 				DC5D9A03AF71469FA2F91E74 /* SwiftUITapAutocaptureTests.swift in Sources */,
 				A4A01BCD917E4C46A4F11104 /* PostHogAutocaptureTextPrivacyTest.swift in Sources */,

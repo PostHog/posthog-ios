@@ -10,6 +10,7 @@
 
     struct NumberRating: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         @Binding var selectedValue: Int?
         let scale: PostHogSurveyRatingScale
@@ -65,7 +66,7 @@
 
         private func foregroundTextColor(selected: Bool) -> Color {
             // The number sits on a rectangle filled with the active color, so contrast against it.
-            selected ? ratingButtonActiveColor.getContrastingTextColor() : inputTextColor.opacity(0.5)
+            selected ? ratingButtonActiveColor.getContrastingTextColor(in: colorScheme) : inputTextColor.opacity(0.5)
         }
 
         private var ratingButtonColor: Color {
@@ -77,7 +78,7 @@
         }
 
         private var inputTextColor: Color {
-            appearance.effectiveInputTextColor
+            appearance.effectiveInputTextColor(in: colorScheme)
         }
     }
 

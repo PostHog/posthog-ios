@@ -10,6 +10,7 @@
 
     struct EmojiRating: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
         @Binding var selectedValue: Int?
 
         let scale: PostHogSurveyRatingScale
@@ -94,7 +95,7 @@
         }
 
         private var inputTextColor: Color {
-            appearance.effectiveInputTextColor
+            appearance.effectiveInputTextColor(in: colorScheme)
         }
     }
 

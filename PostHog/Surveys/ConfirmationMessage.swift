@@ -10,6 +10,7 @@
 
     struct ConfirmationMessage: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         let onClose: () -> Void
 
@@ -30,7 +31,7 @@
         }
 
         private var foregroundTextColor: Color {
-            appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor()
+            appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor(in: colorScheme)
         }
     }
 

@@ -666,9 +666,14 @@
             }
         }
 
+        /// Only `.resize` contents are capped to the capture scale: downsampling a store shown at any other gravity here,
+        /// before CARenderer draws it, visibly softens drawn text.
         private func copyPixelScale(for layer: CALayer, captureScale: CGFloat) -> CGFloat {
             let safeContentsScale = layer.contentsScale > 0 && layer.contentsScale.isFinite ? layer.contentsScale : 1
-            guard captureScale > 0, captureScale.isFinite, let toWindow = placement?.toWindow else { return safeContentsScale }
+            guard layer.contentsGravity == .resize,
+                  captureScale > 0, captureScale.isFinite,
+                  let toWindow = placement?.toWindow
+            else { return safeContentsScale }
             let transformScale = max(hypot(toWindow.a, toWindow.b), hypot(toWindow.c, toWindow.d))
             let effectiveCaptureScale = captureScale * (transformScale.isFinite && transformScale > 1 ? transformScale : 1)
             return min(safeContentsScale, effectiveCaptureScale)

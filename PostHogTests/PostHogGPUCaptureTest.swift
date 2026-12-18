@@ -3873,6 +3873,29 @@
             #expect(pixels.count(in: CGRect(x: 61, y: 21, width: 38, height: 38)) { Self.isRed($0) || Self.isBlue($0) } == 0)
         }
 
+        @Test("A backing store is copied at capture scale only with .resize gravity; other gravities keep its own pixel density",
+              arguments: [false, true])
+        func backingStoreCopyScaleFollowsGravity(stretched: Bool) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            drawn.contentMode = stretched ? .scaleToFill : .left
+            drawn.contentScaleFactor = 3
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(drawn.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let expectedScale: CGFloat = stretched ? 1 : 3
+            _ = try await renderCopy(of: drawn.layer, in: window, with: mirror) { copy in
+                let copied = try #require(copy.contents as AnyObject?)
+                try #require(CFGetTypeID(copied) == CGImage.typeID)
+                #expect(copy.contentsScale == expectedScale)
+                #expect((copied as! CGImage).width == Int(40 * expectedScale))
+            }
+        }
+
         @Test("A backing store above the pixel cap is scaled down to fit instead of dropped or handing CARenderer the live store")
         func oversizedBackingStoreIsScaledDown() async throws {
             let mirror = try makeMirror()

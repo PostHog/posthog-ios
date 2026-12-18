@@ -3626,8 +3626,7 @@
 
         // MARK: - Shared contents
 
-        /// Builds a frame with one layer showing `contents` and reports whether the copy kept it.
-        private func copyShares(_ contents: AnyObject, in mirror: PostHogGPUMirrorCapture, window: UIWindow) throws -> Bool {
+        private func copiedContents(_ contents: AnyObject, in mirror: PostHogGPUMirrorCapture, window: UIWindow) throws -> [AnyObject?] {
             let layer = CALayer()
             layer.frame = CGRect(x: 20, y: 20, width: 40, height: 40)
             layer.contents = contents
@@ -3636,7 +3635,16 @@
             let frame = try #require(mirror.build(window: window, scale: 1))
             defer { frame.release() }
             freezeAndMaterialize(frame)
-            return mirror.copiesForTesting.contains { ($0.contents as AnyObject?) === contents }
+            return mirror.copiesForTesting.filter { $0.frame == layer.frame }.map { $0.contents as AnyObject? }
+        }
+
+        private func copyShares(_ contents: AnyObject, in mirror: PostHogGPUMirrorCapture, window: UIWindow) throws -> Bool {
+            try copiedContents(contents, in: mirror, window: window).contains { $0 === contents }
+        }
+
+        private func copyHoldsImage(of contents: AnyObject, in mirror: PostHogGPUMirrorCapture, window: UIWindow) throws -> Bool {
+            let copied = try copiedContents(contents, in: mirror, window: window)
+            return !copied.contains { $0 === contents } && copied.contains { $0.map { CFGetTypeID($0) == CGImage.typeID } ?? false }
         }
 
         /// The contents Core Animation keeps for a view or a layer that draws itself.
@@ -3768,27 +3776,126 @@
             #expect(fixture.mask.extentStatsForTesting.replaced == 0)
         }
 
-        @Test("Copies share image, surface, backing-store and tinted-image contents, and drop any other kind")
+        @Test("Copies share image, surface and tinted-image contents, hold an image of backing-store contents, and drop any other kind")
         func sharedContentsKinds() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
             await prewarm(mirror, for: window)
+
+            let view = DrawnView()
+            let viewDrawn = try drawnContents(view.layer, in: window)
+            try #require(try Self.kind(of: viewDrawn) == "CABackingStore")
+            #expect(try copyHoldsImage(of: viewDrawn, in: mirror, window: window))
+            // iOS 26 keeps a layer's own drawing as a tinted image; earlier versions as a backing store.
+            let layerDrawn = try drawnContents(DrawnLayer(), in: window)
+            if try Self.kind(of: layerDrawn) == "CABackingStore" {
+                #expect(try copyHoldsImage(of: layerDrawn, in: mirror, window: window))
+            } else {
+                try #require(try Self.kind(of: layerDrawn) == "CATintedImage")
+                #expect(try copyShares(layerDrawn, in: mirror, window: window))
+            }
 
             let image = try #require(UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { _ in }.cgImage)
             #expect(try copyShares(image, in: mirror, window: window))
             let surface = try #require(IOSurface(properties: [.width: 4, .height: 4, .bytesPerElement: 4, .pixelFormat: 0x4247_5241]))
             #expect(try copyShares(surface, in: mirror, window: window))
 
-            let view = DrawnView()
-            let viewDrawn = try drawnContents(view.layer, in: window)
-            try #require(try Self.kind(of: viewDrawn) == "CABackingStore")
-            #expect(try copyShares(viewDrawn, in: mirror, window: window))
-            // iOS 26 keeps a layer's own drawing as a tinted image; earlier versions as a backing store.
-            let layerDrawn = try drawnContents(DrawnLayer(), in: window)
-            try #require(["CABackingStore", "CATintedImage"].contains(try Self.kind(of: layerDrawn)))
-            #expect(try copyShares(layerDrawn, in: mirror, window: window))
-
             #expect(try !copyShares(NSObject(), in: mirror, window: window))
+        }
+
+        private func renderCopy(of layer: CALayer, in window: UIWindow, with mirror: PostHogGPUMirrorCapture,
+                                inspect: (CALayer) throws -> Void) async throws -> Pixels
+        {
+            window.layoutIfNeeded()
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            freezeAndMaterialize(frame)
+            try inspect(try #require(mirror.copiesForTesting.first { $0.frame == layer.frame }))
+            try #require(frame.encode())
+            let image = await withCheckedContinuation { continuation in
+                frame.readbackResult(on: .global()) { continuation.resume(returning: $0.image) }
+            }
+            return try Pixels(#require(image))
+        }
+
+        private static func isRed(_ pixel: RGBA) -> Bool {
+            pixel.red > 200 && pixel.green < 60 && pixel.blue < 60
+        }
+
+        private static func isBlue(_ pixel: RGBA) -> Bool {
+            pixel.red < 60 && pixel.green < 60 && pixel.blue > 200
+        }
+
+        @Test("A view drawn in draw(_:) renders its pixels through an image copied from its backing store, never the live store")
+        func backingStoreRendersFromCopiedImage() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+
+            let pixels = try await renderCopy(of: drawn.layer, in: window, with: mirror) { copy in
+                let copied = try #require(copy.contents as AnyObject?)
+                #expect(copied !== backingStore)
+                #expect(CFGetTypeID(copied) == CGImage.typeID)
+            }
+            #expect(pixels.count(in: drawn.frame.insetBy(dx: 1, dy: 1), where: Self.isRed) == 38 * 38)
+            #expect(pixels.count(where: Self.isRed) <= 40 * 40)
+        }
+
+        @Test("A view showing its backing store at the left of wider bounds keeps its pixels where they are on screen")
+        func leftGravityBackingStoreStaysAligned() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = SplitView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            drawn.contentMode = .left
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            // Wider bounds don't redraw a view that isn't `.redraw`, so its store keeps the old size.
+            drawn.frame.size.width = 80
+            window.layoutIfNeeded()
+            try #require(!drawn.layer.needsDisplay())
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+            try #require(drawn.layer.contentsGravity == .left)
+
+            let pixels = try await renderCopy(of: drawn.layer, in: window, with: mirror) { copy in
+                #expect((copy.contents as AnyObject?) !== backingStore)
+            }
+            #expect(pixels.count(in: CGRect(x: 21, y: 21, width: 18, height: 38), where: Self.isRed) == 18 * 38)
+            #expect(pixels.count(in: CGRect(x: 41, y: 21, width: 18, height: 38), where: Self.isBlue) == 18 * 38)
+            #expect(pixels.count(in: CGRect(x: 61, y: 21, width: 38, height: 38)) { Self.isRed($0) || Self.isBlue($0) } == 0)
+        }
+
+        @Test("A backing store above the pixel cap is scaled down to fit instead of dropped or handing CARenderer the live store")
+        func oversizedBackingStoreIsScaledDown() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let drawn = DrawnView(frame: CGRect(x: 0, y: 0, width: 2100, height: 2100))
+            drawn.contentScaleFactor = 1
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+
+            let pixels = try await renderCopy(of: drawn.layer, in: window, with: mirror) { copy in
+                let copied = try #require(copy.contents as AnyObject?)
+                #expect(copied !== backingStore)
+                try #require(CFGetTypeID(copied) == CGImage.typeID)
+                let image = copied as! CGImage
+                #expect(image.width < 2100)
+                #expect(image.height < 2100)
+                #expect(image.width * image.height <= 4_194_304)
+            }
+            #expect(pixels.count(in: window.bounds.insetBy(dx: 1, dy: 1), where: Self.isRed) == 198 * 298)
         }
 
         /// A SwiftUI `Image(uiImage:)` filling the window, and the layer that shows it.
@@ -3875,6 +3982,15 @@
         override func draw(_: CGRect) {
             UIColor.red.setFill()
             UIRectFill(bounds)
+        }
+    }
+
+    private final class SplitView: UIView {
+        override func draw(_: CGRect) {
+            UIColor.red.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: bounds.width / 2, height: bounds.height))
+            UIColor.blue.setFill()
+            UIRectFill(CGRect(x: bounds.width / 2, y: 0, width: bounds.width / 2, height: bounds.height))
         }
     }
 

@@ -5,7 +5,8 @@
     import UIKit
 
     /// Screenshots a window by rendering a shallow copy of its presentation layer tree, sharing the live layers'
-    /// `contents`, with `CARenderer` into a Metal texture: main only walks the tree and encodes the render.
+    /// `contents` (except backing stores, which are copied into images during `materialize`), with `CARenderer` into
+    /// a Metal texture: main only walks the tree and encodes the render.
     ///
     /// Not reproduced: content hosted in another render context (`CALayerHost`), portals that don't show a source from
     /// this window either in place or on themselves, image-queue contents such as video, and `CAMetalLayer` pixels,
@@ -75,9 +76,9 @@
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
             /// the walk read, so host changes after this don't reach it, and queues making its layers on `encodeQueue`,
-            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then. A host redraw doesn't
-            /// reach the frame, as Core Animation draws it into a new backing store, but an `IOSurface` the host writes in place
-            /// before the render does.
+            /// ahead of the encode. A copy shares its host layer's contents, which the render reads then, except a backing store,
+            /// copied into an image as the layers are made. An `IOSurface` the host writes in place before the render reaches
+            /// the frame.
             func freeze() {
                 let sealed = stageLock.withLock {
                     guard stage == .built else { return false }
@@ -113,7 +114,7 @@
                 guard let rootNode else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                let root = rootNode.materialize { node, layer in
+                let root = rootNode.materialize(captureScale: target.scale) { node, layer in
                     #if TESTING
                         if node.isCopy { madeForTesting(layer) }
                     #endif
@@ -384,8 +385,9 @@
         /// Private contents types safe to share, besides CGImage and IOSurface. Image-queue contents (CAMetalLayer,
         /// video) are excluded: handing them to a second renderer stops the on-screen layer from updating.
         private static let shareablePrivateContentTypes: Set<String> = ["CAIOSurface", backingStoreType]
-        /// What a view or layer draws into. Core Animation can discard one shared with a mirror while the app is
-        /// suspended, without asking its layer to draw again (see `redrawSharedBackingStores`).
+        /// What a view or layer draws into. Copied into a `CGImage` during `materialize` so `CARenderer` never receives
+        /// the live store; tracked for a foreground redraw as a safety net if Core Animation discards it while suspended
+        /// (see `redrawSharedBackingStores`).
         private static let backingStoreType = "CABackingStore"
         /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
         /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
@@ -404,7 +406,7 @@
         static let maxPlaceholderPixels: CGFloat = 1024
         /// Slack around the visible rect so antialiased edges of a layer just outside it still render.
         private static let cullMargin: CGFloat = 1
-        private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         private static let defaultAnchor = CGPoint(x: 0.5, y: 0.5)
         private static let resize = CALayerContentsGravity.resize.rawValue as NSString
         private static let resizeAspect = CALayerContentsGravity.resizeAspect.rawValue as NSString
@@ -430,7 +432,7 @@
         private var classInfoCache: [ObjectIdentifier: ClassInfo] = [:]
         private var shareableTypeIDs: [CFTypeID: Bool] = [:]
         private var backingStoreTypeIDs: Set<CFTypeID> = []
-        /// Host layers whose backing store a mirror shared, held weakly.
+        /// Host layers whose backing store a mirror copied, held weakly for the foreground redraw safety net.
         private let sharedBackingStoreLayers = NSHashTable<CALayer>.weakObjects()
         private var shareableClasses: [ObjectIdentifier: Bool] = [:]
         var placeholders: [TargetKey: CGImage] = [:]
@@ -594,10 +596,10 @@
             waiting.forEach { $0() }
         }
 
-        /// Main thread. Has every host layer whose backing store a mirror shared draw again. Core Animation can discard
-        /// a shared store while the app is suspended without marking its layer for display, and a layer that doesn't
-        /// redraw on its own (static text, an SVG) then stays blank on screen. Not done by `purge`: a memory warning
-        /// in the background would forget the layers before the app comes back.
+        /// Main thread. Safety net that has every host layer whose backing store a mirror copied draw again on
+        /// foregrounding, in case Core Animation discarded it while suspended without marking its layer for display
+        /// (static text, an SVG). Not done by `purge`: a memory warning in the background would forget the layers
+        /// before the app comes back.
         func redrawSharedBackingStores() {
             sharedBackingStoreLayers.allObjects.forEach { $0.setNeedsDisplay() }
         }
@@ -835,6 +837,7 @@
                     copy.contents = nil
                 } else if backingStoreTypeIDs.contains(CFGetTypeID(contents as AnyObject)) {
                     sharedBackingStoreLayers.add(source)
+                    copy.setBackingStoreContents(contents)
                 }
             }
 

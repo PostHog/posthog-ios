@@ -233,7 +233,7 @@
             var layers: [ObjectIdentifier: CALayer] = [:]
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            let rootLayer = root.materialize { node, layer in layers[ObjectIdentifier(node)] = layer }
+            let rootLayer = root.materialize(captureScale: 1) { node, layer in layers[ObjectIdentifier(node)] = layer }
             CATransaction.commit()
             var placed = 0
             func visit(_ node: MirrorNode) {

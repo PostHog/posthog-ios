@@ -1,5 +1,11 @@
 ## Next
 
+## 4.5.12
+
+### Patch Changes
+
+- e9dd069: Fix unmasked text appearing blurry in GPU session replay recordings.
+
 ## 4.5.11
 
 ### Patch Changes

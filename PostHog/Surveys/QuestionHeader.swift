@@ -10,6 +10,7 @@
 
     struct QuestionHeader: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         let question: String
         let description: String?
@@ -33,7 +34,7 @@
         }
 
         private var foregroundTextColor: Color {
-            appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor()
+            appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor(in: colorScheme)
         }
     }
 

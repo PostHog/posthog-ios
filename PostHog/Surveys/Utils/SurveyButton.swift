@@ -36,13 +36,14 @@
 
     struct SurveySkipButtonStyle: ButtonStyle {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
                 .surveyFont(.callout)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .foregroundColor(appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor())
+                .foregroundColor(appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor(in: colorScheme))
                 .contentShape(Rectangle())
                 .opacity(configuration.isPressed ? 0.5 : 0.7)
         }

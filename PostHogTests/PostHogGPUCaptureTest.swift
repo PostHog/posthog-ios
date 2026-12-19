@@ -36,9 +36,13 @@
         }
     }
 
-    /// Draws white with a magenta block at `secretX`, redrawing its own backing store in place on each change.
+    /// Draws white with one or more magenta blocks, redrawing its own backing store in place on each change.
     private final class SlidingSecretView: UIView {
         var secretX: CGFloat = 10 {
+            didSet { setNeedsDisplay() }
+        }
+
+        var extraSecretX: CGFloat? {
             didSet { setNeedsDisplay() }
         }
 
@@ -51,6 +55,9 @@
             UIRectFill(bounds)
             UIColor.magenta.setFill()
             UIRectFill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+            if let extraSecretX {
+                UIRectFill(CGRect(x: extraSecretX, y: 10, width: 40, height: 80))
+            }
         }
     }
 
@@ -2655,6 +2662,32 @@
                     "the right part kept, so the layer was covered, not replaced")
         }
 
+        @Test("A second postHogMask extent on an already-pinned downsampled layer at a fractional origin still bleeds nothing past its cover")
+        func secondReporterOnDownsampledPinAtFractionalOriginBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 200, height: 100))
+            // Magenta flush with both reporters' edges (window x 40..100 and x 140..180), so whichever reporter runs
+            // second in registry order exercises the already-pinned downsampled path.
+            paint.secretX = 19.5
+            paint.extraSecretX = 119.5
+            fixture.window.addSubview(paint)
+            let firstReporter = PostHogMaskReporterUIView(frame: CGRect(x: 40, y: 40, width: 60, height: 100))
+            let secondReporter = PostHogMaskReporterUIView(frame: CGRect(x: 140, y: 40, width: 40, height: 100))
+            fixture.window.addSubview(firstReporter)
+            fixture.window.addSubview(secondReporter)
+            defer {
+                firstReporter.removeFromSuperview()
+                secondReporter.removeFromSuperview()
+            }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 36, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 36 * 96,
+                    "the middle part kept, so the layer was covered, not replaced")
+        }
+
         @Test("A partly covered drawn layer too large to pin is replaced whole")
         func partlyCoveredLayerTooLargeToPinIsReplacedWhole() async throws {
             let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
@@ -2676,20 +2709,76 @@
         func partlyCoveredLayersPastPinBudgetAreReplacedWhole() async throws {
             let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
             defer { fixture.close() }
-            // Five layers under the per-layer cap whose pins together run past the capture's budget.
+            // Five layers under the per-layer cap (3.6 MB each at 1x); four fit in the 16 MB capture budget, the fifth does not.
             var strips: [CGRect] = []
+            var reporters: [PostHogMaskReporterUIView] = []
+            defer { reporters.forEach { $0.removeFromSuperview() } }
             for index in 0 ..< 5 {
                 let x = CGFloat(index) * 64
                 fixture.window.addSubview(SlidingSecretView(frame: CGRect(x: x, y: 0, width: 900, height: 1000)))
                 let reporter = PostHogMaskReporterUIView(frame: CGRect(x: x, y: 0, width: 64, height: 100))
                 fixture.window.addSubview(reporter)
+                reporters.append(reporter)
                 strips.append(CGRect(x: x + 2, y: 102, width: 60, height: 536))
             }
 
             let pixels = try await Pixels(capture(fixture).image)
             #expect(pixels.count(where: Self.isMagenta) == 0)
             let replaced = strips.filter { pixels.count(in: $0, where: Self.isBlack) == 60 * 536 }
-            #expect(!replaced.isEmpty, "every layer was covered, none replaced")
+            let covered = strips.filter { pixels.count(in: $0) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 60 * 536 }
+            #expect(replaced.count == 1, "expected 1 layer past the capture budget to be replaced whole, got \(replaced.count)")
+            #expect(covered.count == 4, "expected 4 under-budget layers to be covered, got \(covered.count)")
+        }
+
+        @Test("A partly covered drawn layer with a contents transform is replaced whole instead of pinned")
+        func partlyCoveredLayerWithContentsTransformIsReplacedWhole() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let key = try #require(PostHogGPUMirrorCapture.contentsTransformKey)
+            key.set(NSValue(cgAffineTransform: CGAffineTransform(scaleX: -1, y: 1)), on: paint.layer)
+            try #require(key.changedValue(in: paint.layer) != nil)
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let uncovered = CGRect(x: 102, y: 42, width: 76, height: 96)
+            #expect(pixels.count(in: uncovered, where: Self.isBlack) == 76 * 96, "the layer was covered, not replaced")
+        }
+
+        @Test("Pinning a partly covered backing store caps scale only for .resize gravity; other gravities keep native density",
+              arguments: [false, true])
+        func partlyCoveredPinScaleFollowsGravity(stretched: Bool) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            paint.contentMode = stretched ? .scaleToFill : .left
+            paint.contentScaleFactor = 3
+            window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copy = try #require(frame.copies.index().copies(of: paint.layer).first)
+            try #require(copy.liveBackingStore != nil)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            let expectedScale: CGFloat = stretched ? 1 : 3
+            #expect(copy.liveBackingStore == nil)
+            let pinned = try #require(copy.contents as AnyObject?)
+            try #require(CFGetTypeID(pinned) == CGImage.typeID)
+            #expect(copy.contentsScale == expectedScale)
+            #expect((pinned as! CGImage).width == Int(160 * expectedScale))
         }
 
         @Test(
@@ -2703,28 +2792,38 @@
             func median(_ values: [Double]) -> Double {
                 values.sorted()[values.count / 2]
             }
+            let maxPixels = PostHogInlineMask.maxBitmapBytes / 4
+            let cases: [(label: String, size: CGSize, mode: UIView.ContentMode)] = [
+                ("402x874 resize", CGSize(width: 402, height: 874), .scaleToFill),
+                ("370x44 resize", CGSize(width: 370, height: 44), .scaleToFill),
+                ("370x44 left", CGSize(width: 370, height: 44), .left),
+            ]
             var costs: [String] = []
-            for size in [CGSize(width: 402, height: 874), CGSize(width: 370, height: 44)] {
-                let view = SlidingSecretView(frame: CGRect(origin: .zero, size: size))
+            for item in cases {
+                let view = SlidingSecretView(frame: CGRect(origin: .zero, size: item.size))
+                view.contentMode = item.mode
                 window.addSubview(view)
                 defer { view.removeFromSuperview() }
                 CATransaction.flush()
-                let node = MirrorNode(kind: .plain)
-                node.bounds = view.layer.bounds
-                node.contents = view.layer.contents
-                node.contentsScale = view.layer.contentsScale
-                #expect(node.contents.map(PostHogGPUMirrorCapture.isBackingStore) == true)
-                for scale in [1, nativeScale] {
-                    var times: [Double] = []
-                    for _ in 0 ..< 15 {
-                        let start = CACurrentMediaTime()
-                        _ = try #require(PostHogInlineMask.bitmap(of: node, scale: scale))
-                        times.append((CACurrentMediaTime() - start) * 1000)
-                    }
-                    costs.append("\(Int(size.width))x\(Int(size.height)) at \(scale)x \(median(times))")
+                let backingStore = try #require(view.layer.contents)
+                try #require(try Self.kind(of: backingStore as AnyObject) == "CABackingStore")
+                var times: [Double] = []
+                var pinnedScale: CGFloat = 0
+                for _ in 0 ..< 15 {
+                    let node = MirrorNode(kind: .plain)
+                    node.bounds = view.layer.bounds
+                    node.contentsScale = view.layer.contentsScale
+                    node.contentsGravity = view.layer.contentsGravity
+                    node.placement = PostHogInlineMask.Placement(toWindow: .identity, hasPlainSublayers: true)
+                    node.setBackingStoreContents(backingStore)
+                    let start = CACurrentMediaTime()
+                    _ = try #require(node.pinBackingStore(captureScale: 1, maxPixels: maxPixels))
+                    times.append((CACurrentMediaTime() - start) * 1000)
+                    pinnedScale = node.contentsScale
                 }
+                costs.append("\(item.label) (\(Int(pinnedScale))x) \(String(format: "%.2f", median(times)))")
             }
-            print("PIN-COST per layer median ms (native \(nativeScale)x): \(costs.joined(separator: ", "))")
+            print("PIN-COST per layer median ms (native \(nativeScale)x, capture 1x): \(costs.joined(separator: ", "))")
         }
 
         @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",

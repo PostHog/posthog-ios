@@ -941,11 +941,6 @@
             return typeID == IOSurfaceGetTypeID() || privateTypeName(typeID).map(inPlaceContentTypes.contains) ?? false
         }
 
-        /// Whether `contents` is a view's or drawn layer's backing store, which a redraw updates in place.
-        static func isBackingStore(_ contents: Any) -> Bool {
-            privateTypeName(CFGetTypeID(contents as AnyObject)) == backingStoreType
-        }
-
         private static func privateTypeName(_ typeID: CFTypeID) -> String? {
             typeID <= maxDescribableTypeID ? CFCopyTypeIDDescription(typeID) as String? : nil
         }

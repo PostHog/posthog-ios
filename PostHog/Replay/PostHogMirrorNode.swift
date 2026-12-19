@@ -520,10 +520,19 @@
             _contents = .liveBackingStore(value)
         }
 
-        var hasLiveBackingStore: Bool {
-            if case .liveBackingStore = _contents { return true }
-            return false
+        /// The live `CABackingStore` if this node still holds one that hasn't been copied into a `CGImage`.
+        var liveBackingStore: Any? {
+            if case let .liveBackingStore(backingStore) = _contents { return backingStore }
+            return nil
         }
+
+        var hasLiveBackingStore: Bool {
+            liveBackingStore != nil
+        }
+
+        /// Whether `pinBackingStore` replaced this node's backing store with a bitmap below `contentsScale`,
+        /// so any later cover on the same copy still outsets by 1 pixel to keep downsampled edge pixels hidden.
+        private(set) var pinnedDownsampled = false
 
         /// The frame setter of a layer with no transform: its bounds keep their origin.
         var frame: CGRect {
@@ -690,6 +699,95 @@
             }
         }
 
+        private struct BackingStoreSource {
+            let contents: Any
+            let size: CGSize
+            let contentsScale: CGFloat
+            let contentsGravity: CALayerContentsGravity
+            let contentsRect: CGRect
+            let contentsCenter: CGRect
+        }
+
+        private struct BackingStoreImage {
+            let image: CGImage
+            let scale: CGFloat
+            let bytes: Int
+        }
+
+        /// Main thread. Copies a live backing store into an immutable `CGImage` on this node, bounded by `maxPixels`
+        /// without downscaling past `copyPixelScale` (falling back to capture scale if a non-`.resize` store exceeds
+        /// `maxPixels` at native density). Returns the bitmap's byte size and whether it was drawn below `contentsScale`,
+        /// or nil when it can't be copied within `maxPixels`.
+        func pinBackingStore(captureScale: CGFloat, maxPixels: Int,
+                             interpolationQuality: CGInterpolationQuality? = nil) -> (bytes: Int, resampled: Bool)?
+        {
+            dispatchPrecondition(condition: .onQueue(.main))
+            guard let backingStore = liveBackingStore else { return nil }
+            let safeContentsScale = contentsScale > 0 && contentsScale.isFinite ? contentsScale : 1
+            let requestedScale = Self.copyPixelScale(
+                contentsScale: safeContentsScale,
+                contentsGravity: contentsGravity,
+                toWindow: placement?.toWindow,
+                captureScale: captureScale
+            )
+            let source = BackingStoreSource(
+                contents: backingStore,
+                size: bounds.size,
+                contentsScale: safeContentsScale,
+                contentsGravity: contentsGravity,
+                contentsRect: contentsRect,
+                contentsCenter: contentsCenter
+            )
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            let scratch = CALayer()
+            let copied: BackingStoreImage
+            if let nativeOrResize = Self.rasterizeBackingStore(
+                source,
+                requestedScale: requestedScale,
+                maxPixels: maxPixels,
+                downscaleToFit: false,
+                interpolationQuality: interpolationQuality ?? (requestedScale < safeContentsScale ? .low : .high),
+                scratch: scratch
+            ) {
+                copied = nativeOrResize
+            } else if contentsGravity != .resize,
+                      case let cappedScale = Self.copyPixelScale(
+                          contentsScale: safeContentsScale,
+                          contentsGravity: .resize,
+                          toWindow: placement?.toWindow,
+                          captureScale: captureScale
+                      ),
+                      cappedScale < requestedScale,
+                      let downsampled = Self.rasterizeBackingStore(
+                          source,
+                          requestedScale: cappedScale,
+                          maxPixels: maxPixels,
+                          downscaleToFit: false,
+                          interpolationQuality: interpolationQuality ?? .low,
+                          scratch: scratch
+                      )
+            {
+                copied = downsampled
+            } else {
+                return nil
+            }
+            let resampled = copied.scale < safeContentsScale
+            applyPinnedBackingStore(copied.image, scale: copied.scale, resampled: resampled)
+            return (copied.bytes, resampled)
+        }
+
+        /// Replaces this node's backing store with an already-pinned bitmap from another copy of the same source.
+        func applyPinnedBackingStore(_ image: CGImage, scale: CGFloat, resampled: Bool) {
+            pinnedDownsampled = resampled
+            contents = image
+            contentsScale = scale
+            contentsGravity = .resize
+            contentsRect = PostHogGPUMirrorCapture.unitRect
+            contentsCenter = PostHogGPUMirrorCapture.unitRect
+        }
+
         /// CARenderer drawing a host's live backing store can leave the host's own static drawing blank on screen.
         private func applyContents(to layer: CALayer) {
             switch _contents {
@@ -705,12 +803,16 @@
 
         /// Only `.resize` contents are capped to the capture scale. Any other gravity is copied at the store's own density so
         /// it renders exactly like the live store, which the GPU mask goldens pin; a capped copy renders drawn text differently.
-        private func copyPixelScale(captureScale: CGFloat) -> CGFloat {
-            let rawScale = contentsScale
-            let safeContentsScale = rawScale > 0 && rawScale.isFinite ? rawScale : 1
+        static func copyPixelScale(
+            contentsScale: CGFloat,
+            contentsGravity: CALayerContentsGravity,
+            toWindow: CGAffineTransform?,
+            captureScale: CGFloat
+        ) -> CGFloat {
+            let safeContentsScale = contentsScale > 0 && contentsScale.isFinite ? contentsScale : 1
             guard contentsGravity == .resize,
                   captureScale > 0, captureScale.isFinite,
-                  let toWindow = placement?.toWindow
+                  let toWindow
             else { return safeContentsScale }
             let transformScale = max(hypot(toWindow.a, toWindow.b), hypot(toWindow.c, toWindow.d))
             let effectiveCaptureScale = captureScale * (transformScale.isFinite && transformScale > 1 ? transformScale : 1)
@@ -719,56 +821,93 @@
 
         /// Copies the backing store into an image sized to this node's bounds; unclipped content spilling past
         /// bounds under a non-resizing `contentsGravity` is clipped to the bounds.
-        private func copyBackingStore(_ contents: Any, captureScale: CGFloat, scratch: CALayer) -> (image: CGImage, scale: CGFloat)? {
-            let size = bounds.size
+        private func copyBackingStore(_ contents: Any, captureScale: CGFloat, scratch: CALayer) -> BackingStoreImage? {
             let rawScale = contentsScale
             let safeContentsScale = rawScale > 0 && rawScale.isFinite ? rawScale : 1
-            let requestedScale = copyPixelScale(captureScale: captureScale)
-            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+            let requestedScale = Self.copyPixelScale(
+                contentsScale: safeContentsScale,
+                contentsGravity: contentsGravity,
+                toWindow: placement?.toWindow,
+                captureScale: captureScale
+            )
+            let source = BackingStoreSource(
+                contents: contents,
+                size: bounds.size,
+                contentsScale: safeContentsScale,
+                contentsGravity: contentsGravity,
+                contentsRect: contentsRect,
+                contentsCenter: contentsCenter
+            )
+            return Self.rasterizeBackingStore(
+                source,
+                requestedScale: requestedScale,
+                maxPixels: Self.maxBackingStorePixels,
+                downscaleToFit: true,
+                interpolationQuality: .high,
+                scratch: scratch
+            )
+        }
+
+        /// Renders a backing store into an immutable BGRA `CGImage` sized to `source.size` using the caller-owned
+        /// `scratch` layer so off-main callers never allocate a `CALayer` or commit a `CATransaction`. When
+        /// `downscaleToFit` is false, stores above `maxPixels` return nil rather than shrinking below `requestedScale`.
+        private static func rasterizeBackingStore(
+            _ source: BackingStoreSource,
+            requestedScale: CGFloat,
+            maxPixels: Int,
+            downscaleToFit: Bool,
+            interpolationQuality: CGInterpolationQuality,
+            scratch: CALayer
+        ) -> BackingStoreImage? {
+            let size = source.size
+            guard maxPixels > 0, maxPixels <= Int.max / 4,
+                  size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
                   requestedScale.isFinite, requestedScale > 0
             else { return nil }
-            let maxPixels = CGFloat(Self.maxBackingStorePixels)
+            let maxPixelsFloat = CGFloat(maxPixels)
             let upWidth = (size.width * requestedScale - 0.001).rounded(.up)
             let upHeight = (size.height * requestedScale - 0.001).rounded(.up)
             let pixelScale: CGFloat
             let rawWidth: CGFloat
             let rawHeight: CGFloat
-            if upWidth.isFinite, upHeight.isFinite, upWidth <= maxPixels, upHeight <= maxPixels, upWidth * upHeight <= maxPixels {
+            if upWidth.isFinite, upHeight.isFinite, upWidth <= maxPixelsFloat, upHeight <= maxPixelsFloat, upWidth * upHeight <= maxPixelsFloat {
                 pixelScale = requestedScale
                 rawWidth = upWidth
                 rawHeight = upHeight
-            } else {
+            } else if downscaleToFit {
                 let boundsArea = size.width * size.height
                 guard boundsArea.isFinite, boundsArea > 0 else { return nil }
-                pixelScale = min(requestedScale, (maxPixels / boundsArea).squareRoot())
+                pixelScale = min(requestedScale, (maxPixelsFloat / boundsArea).squareRoot())
                 guard pixelScale.isFinite, pixelScale > 0 else { return nil }
                 rawWidth = (size.width * pixelScale).rounded(.down)
                 rawHeight = (size.height * pixelScale).rounded(.down)
+            } else {
+                return nil
             }
             guard rawWidth.isFinite, rawHeight.isFinite,
                   rawWidth >= 1, rawHeight >= 1,
-                  rawWidth <= maxPixels, rawHeight <= maxPixels
+                  rawWidth <= maxPixelsFloat, rawHeight <= maxPixelsFloat
             else { return nil }
             let pixelsWidth = Int(rawWidth)
             let pixelsHeight = Int(rawHeight)
-            guard pixelsWidth <= Self.maxBackingStorePixels / pixelsHeight,
+            guard pixelsWidth <= maxPixels / pixelsHeight,
                   let context = CGContext(data: nil, width: pixelsWidth, height: pixelsHeight, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpace(name: CGColorSpace.sRGB) ?? PostHogGraphicsImageRenderer.colorSpace(for: .unspecified),
                                           bitmapInfo: PostHogGPUMirrorCapture.Target.bgraBitmapInfo)
             else { return nil }
-            context.interpolationQuality = .high
+            context.interpolationQuality = interpolationQuality
             context.translateBy(x: 0, y: CGFloat(pixelsHeight))
             context.scaleBy(x: CGFloat(pixelsWidth) / size.width, y: -CGFloat(pixelsHeight) / size.height)
             scratch.bounds = CGRect(origin: .zero, size: size)
-            scratch.contents = contents
-            scratch.contentsGravity = contentsGravity
-            scratch.contentsScale = safeContentsScale
-            scratch.contentsRect = contentsRect
-            scratch.contentsCenter = contentsCenter
+            scratch.contents = source.contents
+            scratch.contentsGravity = source.contentsGravity
+            scratch.contentsScale = source.contentsScale
+            scratch.contentsRect = source.contentsRect
+            scratch.contentsCenter = source.contentsCenter
             scratch.render(in: context)
             scratch.contents = nil
             guard let image = context.makeImage() else { return nil }
-            return (image, pixelScale)
+            return BackingStoreImage(image: image, scale: pixelScale, bytes: pixelsWidth * pixelsHeight * 4)
         }
 
         // MARK: - Conversion

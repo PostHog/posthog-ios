@@ -89,9 +89,7 @@ testOniOSSimulator:
 # Override SURVEY_UI_DESTINATION to select an installed simulator explicitly.
 SURVEY_UI_DESTINATION ?= platform=iOS Simulator,name=$$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/^[[:space:]]*//; s/ \(.*//')
 testSurveyUI:
-	set -o pipefail && xcrun xcodebuild test -project PostHog.xcodeproj -scheme PostHogSurveyUI \
-	  -destination "$(SURVEY_UI_DESTINATION)" -parallel-testing-enabled NO \
-	  $(SURVEY_UI_XCODEBUILD_ARGS) | tee survey-ui-tests.log | xcpretty
+	scripts/test-survey-ui.sh "$(SURVEY_UI_DESTINATION)" survey-ui-tests.log $(SURVEY_UI_XCODEBUILD_ARGS)
 	@grep -qE "Test Case .*SurveyAutoSubmitUITests.* passed" survey-ui-tests.log || { \
 	  echo "error: no survey UI tests executed."; exit 1; }
 

@@ -10,6 +10,7 @@
 
     struct MultipleChoiceOptions: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
 
         let allowsMultipleSelection: Bool
         let hasOpenChoiceQuestion: Bool
@@ -41,7 +42,7 @@
         }
 
         private var inputTextColor: Color {
-            appearance.effectiveInputTextColor
+            appearance.effectiveInputTextColor(in: colorScheme)
         }
 
         var body: some View {

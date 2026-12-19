@@ -225,11 +225,15 @@ testUploadSymbols:
 testIOSResultParser:
 	bash scripts/check-ios-test-result.test.sh
 
+.PHONY: testSurveyUIScript
+testSurveyUIScript:
+	bash scripts/test-survey-ui.test.sh
+
 .PHONY: testLibwebpSymbolPrefixCheck
 testLibwebpSymbolPrefixCheck:
 	bash scripts/check-libwebp-symbol-prefix.test.sh
 
-test: testUploadSymbols testIOSResultParser testLibwebpSymbolPrefixCheck
+test: testUploadSymbols testIOSResultParser testSurveyUIScript testLibwebpSymbolPrefixCheck
 	set -o pipefail && swift test --no-parallel -Xswiftc -DTESTING $(if $(filter),--filter $(filter))
 
 # PostHogAI needs Swift 6.4 (Xcode 27). With an older toolchain it builds empty and no test runs,

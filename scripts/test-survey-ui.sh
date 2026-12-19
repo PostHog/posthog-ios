@@ -44,12 +44,37 @@ if [[ "$destination" == *"platform=iOS Simulator"* ]]; then
     fi
 fi
 
+# xcodebuild fails when -resultBundlePath already exists, so reserve it for the real run.
 # The warm-up picks its own test, so a caller's selectors must not widen it.
+build_args=()
 warm_up_args=()
+skip_next=""
 for arg in "$@"; do
+    if [[ "$skip_next" == "both" ]]; then
+        skip_next=""
+        continue
+    elif [[ "$skip_next" == "warm_up" ]]; then
+        build_args+=("$arg")
+        skip_next=""
+        continue
+    fi
     case "$arg" in
-        -only-testing:* | -skip-testing:*) ;;
-        *) warm_up_args+=("$arg") ;;
+        -resultBundlePath)
+            skip_next="both"
+            ;;
+        -resultBundlePath=*)
+            ;;
+        -only-testing | -skip-testing)
+            build_args+=("$arg")
+            skip_next="warm_up"
+            ;;
+        -only-testing:* | -skip-testing:*)
+            build_args+=("$arg")
+            ;;
+        *)
+            build_args+=("$arg")
+            warm_up_args+=("$arg")
+            ;;
     esac
 done
 
@@ -58,7 +83,7 @@ run_xcodebuild() {
         -destination "$destination" -parallel-testing-enabled NO "${@:2}" 2>&1
 }
 
-run_xcodebuild build-for-testing "$@" | tee "$log" | xcpretty
+run_xcodebuild build-for-testing ${build_args[@]+"${build_args[@]}"} | tee "$log" | xcpretty
 
 echo "Warming up the survey test host"
 run_xcodebuild test-without-building ${warm_up_args[@]+"${warm_up_args[@]}"} \

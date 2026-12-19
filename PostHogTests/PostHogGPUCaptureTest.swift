@@ -3615,6 +3615,7 @@
             CATransaction.flush()
             #expect(!mirror.hasAttachedFrameForTesting)
             #expect(mirror.copiesMadeForTesting > 0)
+            await drainMain()
             #expect(mirror.copiesForTesting.isEmpty)
         }
 

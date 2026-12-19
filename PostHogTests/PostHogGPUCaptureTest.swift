@@ -1,6 +1,7 @@
 #if os(iOS) && canImport(Metal) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
     import IOSurface
+    import Metal
     @testable import PostHog
     import QuartzCore
     import SwiftUI
@@ -3428,9 +3429,9 @@
             #expect(mirror.needsPrewarm(for: window.bounds.size, scale: scale))
         }
 
-        // MARK: - Layers made off main
+        // MARK: - Deferred materialization and main-thread CATransaction safety
 
-        @Test("A host change after turn 1, before the frame's layers are made off main, doesn't reach the frame")
+        @Test("A host change after turn 1, before the frame's layers are made on turn 2, doesn't reach the frame")
         func hostChangeBeforeMaterializeIsNotCopied() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
@@ -3448,6 +3449,7 @@
             CATransaction.flush()
             unblock()
             PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            try #require(frame.materializeIfNeeded() == .ready)
             #expect(frame.encode())
             let image = await readback(frame)
             frame.release()
@@ -3456,11 +3458,16 @@
             #expect(pixels[130, 230] == .white)
         }
 
-        @Test("A background drain skips a frame's queued layer make and render, and the frame's release still detaches and frees its layers",
+        @Test("A background drain skips a frame's queued backing-store prep or render, and the frame's release still detaches and frees its layers",
               arguments: [false, true])
         func drainedFrameStillDetaches(madeBeforeDrain: Bool) async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            // Include a drawn view so `freeze()` queues off-main backing-store prep when `!madeBeforeDrain`.
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3469,7 +3476,7 @@
             if !madeBeforeDrain { frame.freeze() }
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
-                // As on `didEnterBackground`, with the make (or only the render) still queued.
+                // As on `didEnterBackground`, with backing-store prep (or only the render) still queued.
                 PostHogReplayIntegration.drainGPUEncodes()
             }
             #expect(readback == nil)
@@ -3480,10 +3487,14 @@
             #expect(mirror.copiesForTesting.isEmpty)
         }
 
-        @Test("A frame released before its layers are made off main makes none and leaves nothing attached")
+        @Test("A frame released before its layers are made makes none and leaves nothing attached")
         func releaseBeforeMaterializeLeavesNothingAttached() async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3491,9 +3502,150 @@
             frame.freeze()
             frame.release()
             unblock()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
             #expect(!mirror.hasAttachedFrameForTesting)
             #expect(mirror.copiesMadeForTesting == 0)
             #expect(!frame.encode())
+        }
+
+        @Test("Off-main GPU capture stages never increment the live UIWindow CAContext.commitId or leak backing stores or mirror layers")
+        func offMainWorkNeverCommitsLiveWindowContext() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            CATransaction.flush()
+
+            let context = try #require(window.layer.value(forKey: "context") as? NSObject)
+            let readCommitId: () -> UInt32 = {
+                (context.value(forKey: "commitId") as? NSNumber)?.uint32Value ?? 0
+            }
+            // Positive check that `commitId` tracks live commits on this window.
+            let baseline = readCommitId()
+            CATransaction.begin()
+            window.layer.opacity = 0.99
+            CATransaction.commit()
+            CATransaction.flush()
+            let afterMainCommit = readCommitId()
+            #expect(afterMainCommit > baseline)
+            CATransaction.begin()
+            window.layer.opacity = 1
+            CATransaction.commit()
+            CATransaction.flush()
+
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+
+            func runOffMainBlockingMain(on queue: DispatchQueue, _ work: @escaping () -> Void) {
+                let done = DispatchSemaphore(value: 0)
+                queue.async {
+                    precondition(!Thread.isMainThread)
+                    work()
+                }
+                // Separate block so the previous closure's captures release before main checks counts.
+                queue.async { done.signal() }
+                done.wait()
+            }
+
+            // 1. Target Metal/CARenderer creation off-main does not commit the live window context.
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let key = PostHogGPUMirrorCapture.TargetKey(size: window.bounds.size, scale: 1)
+            let serialUtility = DispatchQueue(label: "test.gpuCapture.offMainUtility", qos: .utility)
+            let beforeTargetMake = readCommitId()
+            var createdTarget: PostHogGPUMirrorCapture.Target?
+            runOffMainBlockingMain(on: serialUtility) {
+                createdTarget = PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue)
+            }
+            #expect(readCommitId() == beforeTargetMake, "Target.make committed a CATransaction off-main")
+            let warmTarget = try #require(createdTarget)
+
+            // 2. Warm-up render off-main (between main-thread attach and detach) does not commit the live window context.
+            warmTarget.attachWarmUpTreeOnMain()
+            let beforeWarmRender = readCommitId()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                warmTarget.renderWarmUpAndWait()
+            }
+            #expect(readCommitId() == beforeWarmRender, "renderWarmUpAndWait committed a CATransaction off-main")
+            warmTarget.detachWarmUpTreeOnMain()
+
+            // 3. Full prewarm + build + off-main backing-store prep + materialize + off-main encode + off-main readback.
+            await prewarm(mirror, for: window)
+            CATransaction.flush()
+
+            let backingStoreRetainBefore = CFGetRetainCount(backingStore)
+            let frame = try autoreleasepool {
+                try #require(mirror.build(window: window, scale: 1))
+            }
+            // Freeze queues `prepareBackingStores` onto `encodeQueue`; block main while it completes so any
+            // `commitId` bump can only come from off-main.
+            let beforePrepare = readCommitId()
+            frame.freeze()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {}
+            #expect(readCommitId() == beforePrepare, "off-main backing-store copy committed a CATransaction")
+            #expect(CFGetRetainCount(backingStore) == backingStoreRetainBefore, "scratch layer retained backingStore")
+
+            try #require(frame.materializeIfNeeded() == .ready)
+            CATransaction.flush()
+
+            let beforeEncode = readCommitId()
+            var encoded = false
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                encoded = frame.encode()
+            }
+            #expect(encoded)
+            #expect(readCommitId() == beforeEncode, "frame.encode() committed a CATransaction off-main")
+
+            let beforeReadback = readCommitId()
+            var readbackImage: CGImage?
+            let readbackDone = DispatchSemaphore(value: 0)
+            frame.readbackResult(on: DispatchQueue.global(qos: .userInitiated)) { result in
+                precondition(!Thread.isMainThread)
+                readbackImage = result.image
+                readbackDone.signal()
+            }
+            readbackDone.wait()
+            #expect(readCommitId() == beforeReadback, "readback committed a CATransaction off-main")
+            let image = try #require(readbackImage)
+            #expect(try Pixels(image)[40, 40] == .red)
+
+            frame.release()
+            CATransaction.flush()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting > 0)
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("Releasing a frame while its render is in flight defers detachment back to main and frees every mirror layer")
+        func releaseDuringInFlightRenderDefersDetachToMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            await prewarm(mirror, for: window)
+
+            for _ in 0 ..< 5 {
+                let frame = try #require(mirror.build(window: window, scale: 1))
+                freezeAndMaterialize(frame)
+                let started = DispatchSemaphore(value: 0)
+                let finished = DispatchSemaphore(value: 0)
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    started.signal()
+                    _ = frame.encode()
+                    finished.signal()
+                }
+                started.wait()
+                frame.release()
+                finished.wait()
+                await drainMain()
+                CATransaction.flush()
+                #expect(!mirror.hasAttachedFrameForTesting)
+                #expect(mirror.copiesForTesting.isEmpty)
+            }
         }
 
         @Test("A frame released after a later frame at its size made its layers leaves the later frame's layers to render")

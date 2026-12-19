@@ -3484,42 +3484,58 @@
                 let capture = MirroredCapture(frame: frame, wireframe: wireframe, windowSize: window.bounds.size,
                                               screenName: screenName, timestampDate: timestampDate,
                                               sessionId: postHog.sessionManager.getSessionId(readOnly: true))
-                // Kept a turn after the build, as when the render ran on main; turn 2 re-checks replay, the window and the
-                // foreground before handing the frame to the encode queue.
+                // Split materialize onto a later turn so walk + masking and layer commits don't share one frame budget.
                 PostHogGPUMirrorCapture.onNextRunLoopTurn { [weak self, weak window] in
-                    guard let self else {
-                        frame.release()
-                        return
+                    frame.whenPreparedOnMain {
+                        guard let self else {
+                            frame.release()
+                            return
+                        }
+                        self.encodeMirrored(capture, window: window, postHog: postHog)
                     }
-                    self.encodeMirrored(capture, window: window, postHog: postHog)
                 }
             }
 
-            /// Instruments intervals for each GPU capture's two main-thread turns and the off-main render between them.
+            /// Instruments intervals for each GPU capture's main-thread turns and the off-main render between them.
             private static let signposter = OSSignposter(subsystem: "com.posthog", category: "SessionReplay")
 
-            /// Main thread, after `freeze` and the foreground check, with the render slot claimed. Renders on the encode queue,
-            /// then calls `completion` on the replay queue; nil when the app went to the background before the render started.
-            /// Keep the frame unreleased until `completion`.
+            /// Main thread, after `freeze` and the foreground check, with the render slot claimed. Calls `completion` on
+            /// `dispatchQueue` with `nil` if a background drain skipped the frame; keep the frame unreleased until then.
             static func encodeAndReadBack(_ frame: PostHogGPUMirrorCapture.Frame, completion: @escaping (PostHogGPUMirrorCapture.Readback?) -> Void) {
                 let generation = PostHogGPUMirrorCapture.encodeGeneration
-                PostHogGPUMirrorCapture.encodeQueue.async {
-                    let signpost = signposter.beginInterval("GPU capture encode")
-                    defer { signposter.endInterval("GPU capture encode", signpost) }
+                frame.whenPreparedOnMain {
                     guard PostHogGPUMirrorCapture.encodeGeneration == generation else {
                         dispatchQueue.async { completion(nil) }
                         return
                     }
-                    #if TESTING
-                        let encodeAllowed = beforeEncodeForTesting?() ?? true
-                    #else
-                        let encodeAllowed = true
-                    #endif
-                    guard encodeAllowed, frame.encode() else {
+                    switch frame.materializeIfNeeded() {
+                    case .ready:
+                        break
+                    case .drained:
+                        dispatchQueue.async { completion(nil) }
+                        return
+                    case .failed:
                         dispatchQueue.async { completion(.failed) }
                         return
                     }
-                    frame.readbackResult(on: dispatchQueue, completion: completion)
+                    PostHogGPUMirrorCapture.encodeQueue.async {
+                        let signpost = signposter.beginInterval("GPU capture encode")
+                        defer { signposter.endInterval("GPU capture encode", signpost) }
+                        guard PostHogGPUMirrorCapture.encodeGeneration == generation else {
+                            dispatchQueue.async { completion(nil) }
+                            return
+                        }
+                        #if TESTING
+                            let encodeAllowed = beforeEncodeForTesting?() ?? true
+                        #else
+                            let encodeAllowed = true
+                        #endif
+                        guard encodeAllowed, frame.encode() else {
+                            dispatchQueue.async { completion(.failed) }
+                            return
+                        }
+                        frame.readbackResult(on: dispatchQueue, completion: completion)
+                    }
                 }
             }
 
@@ -3716,11 +3732,13 @@
                         return
                     }
                     PostHogGPUMirrorCapture.onNextRunLoopTurn { [weak self] in
-                        guard let self else {
-                            frame.release()
-                            return
+                        frame.whenPreparedOnMain {
+                            guard let self else {
+                                frame.release()
+                                return
+                            }
+                            self.encodeLayer(index, frame: frame, wireframe: wireframe, of: capture, mirror: mirror)
                         }
-                        self.encodeLayer(index, frame: frame, wireframe: wireframe, of: capture, mirror: mirror)
                     }
                 }
             }
@@ -3850,18 +3868,21 @@
                 /// Deferred region rects the mask walk's turn read, each a measurement of the view on main.
                 let deferredMeasurements: Int
                 let turn1Milliseconds: Double
+                let turn2Milliseconds: Double
+                var turn3Milliseconds: Double
                 let webpBytes: Int
             }
 
             private static func result(encoding wireframe: RRScreenshotFrame, inlineRegionCount: Int, deferredMeasurements: Int = 0,
-                                       turn1Milliseconds: Double) -> MaskCaptureForTesting?
+                                       turn1Milliseconds: Double, turn2Milliseconds: Double = 0) -> MaskCaptureForTesting?
             {
                 let rects = wireframe.maskableWidgets ?? []
                 guard let (image, base64) = wireframe.encodeImage(), let base64,
                       let data = Data(base64Encoded: base64.components(separatedBy: ",").last ?? "")
                 else { return nil }
                 return MaskCaptureForTesting(image: image, rectRegions: rects, inlineRegionCount: inlineRegionCount,
-                                             deferredMeasurements: deferredMeasurements, turn1Milliseconds: turn1Milliseconds, webpBytes: data.count)
+                                             deferredMeasurements: deferredMeasurements, turn1Milliseconds: turn1Milliseconds,
+                                             turn2Milliseconds: turn2Milliseconds, turn3Milliseconds: 0, webpBytes: data.count)
             }
 
             /// The settled path as production runs it (rect collection, toImage, maskImage), then the upload's WebP encode.
@@ -3892,16 +3913,29 @@
                 }
                 let inlineCount = mirror.inlineMask.lastInlineRegionCountForTesting
                 PostHogGPUMirrorCapture.onNextRunLoopTurn {
-                    Self.encodeAndReadBack(frame) { readback in
-                        var result: MaskCaptureForTesting?
-                        if let image = readback?.image {
-                            wireframe.image = Self.screenshot(image, of: frame)
-                            result = Self.result(encoding: wireframe, inlineRegionCount: inlineCount, deferredMeasurements: deferredMeasurements,
-                                                 turn1Milliseconds: milliseconds)
-                        }
-                        DispatchQueue.main.async {
+                    frame.whenPreparedOnMain {
+                        let turn2Start = CACurrentMediaTime()
+                        let materialized = frame.materializeIfNeeded() == .ready
+                        let turn2Milliseconds = (CACurrentMediaTime() - turn2Start) * 1000
+                        guard materialized else {
                             frame.release()
-                            completion(result)
+                            completion(nil)
+                            return
+                        }
+                        Self.encodeAndReadBack(frame) { readback in
+                            var encoded: MaskCaptureForTesting?
+                            if let image = readback?.image {
+                                wireframe.image = Self.screenshot(image, of: frame)
+                                encoded = Self.result(encoding: wireframe, inlineRegionCount: inlineCount,
+                                                      deferredMeasurements: deferredMeasurements, turn1Milliseconds: milliseconds,
+                                                      turn2Milliseconds: turn2Milliseconds)
+                            }
+                            DispatchQueue.main.async {
+                                let turn3Start = CACurrentMediaTime()
+                                frame.release()
+                                encoded?.turn3Milliseconds = (CACurrentMediaTime() - turn3Start) * 1000
+                                completion(encoded)
+                            }
                         }
                     }
                 }

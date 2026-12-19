@@ -5,6 +5,264 @@
     import UIKit
 
     extension PostHogGPUMirrorCapture {
+        enum MaterializeResult {
+            case ready
+            /// A background drain ran since `freeze`, so the frame is skipped without making layers or falling back.
+            case drained
+            case failed
+        }
+
+        private enum FrameStage {
+            case built, preparing, prepared, drained, materialized, encoding, encoded, released
+        }
+
+        /// One mirrored tree: `CALayer` commits and teardowns stay on main while backing-store copying and
+        /// `CARenderer.render()` run on `encodeQueue`. Out-of-order steps are no-ops and `release` is idempotent.
+        final class Frame {
+            private let target: Target
+            var scale: CGFloat { target.scale }
+            /// The mirror's nodes until they're made into layers on main, or `release`.
+            private var rootNode: MirrorNode?
+            private var backingStoreNodes: [MirrorNode]
+            /// Identity of the root layer attached to `target.wrapper` once materialized, until `release`.
+            private var rootId: ObjectIdentifier?
+            /// `encodeGeneration` when `freeze` ran; if a background drain moves it before `materializeIfNeeded`, the
+            /// frame is skipped without making layers.
+            private var freezeGeneration = 0
+            /// Main-thread callbacks waiting for off-main backing-store copying to finish.
+            private var onPrepared: [() -> Void] = []
+            /// Source layers whose whole subtree the mirror left out (hidden, transparent, clipped away, far off
+            /// screen, or an app class an animation moves). Nothing under them reaches this frame's pixels, so the
+            /// mask walk can skip them.
+            /// Emptied by `freeze`, since the walk runs before it.
+            private(set) var culledLayers: Set<ObjectIdentifier>
+            /// Views whose layers this frame also draws through a portal. The mask walk visits each again, ignoring
+            /// `culledLayers`: culling describes where the source sits, not where the portal shows it.
+            /// Emptied by `freeze`.
+            private(set) var portalSources: [PostHogPortalSource]
+            /// Every copy in the mirror, by source, for masking them in place. Emptied by `freeze`.
+            private(set) var copies: PostHogInlineMask.CopyMap
+            /// The window layer's `containsAppDefinedLayer` when the walk ran.
+            let containsAppDefinedLayer: Bool
+            /// nil when `build` had no `maskableLayerClass`. It and `viewRecords`, the views the walk met, hold live layers
+            /// and views, so they're let go on main, by `releaseMaskWalkRecords`, `freeze` or `release`.
+            private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
+            private(set) var viewRecords: [PostHogReplayIntegration.ViewRecord]?
+            /// The window's copy, whose bounds are window coordinates; nil after `freeze`.
+            var rootCopy: MirrorNode? { stageLock.withLock { stage == .built ? rootNode : nil } }
+            /// Guards `stage` and handoff fields; never held across `target.renderLock` or callbacks.
+            private let stageLock = NSLock()
+            private var stage = FrameStage.built
+
+            #if TESTING
+                private let madeForTesting: (CALayer) -> Void
+            #endif
+
+            init(target: Target, root: MirrorNode, walk: Walk, madeForTesting: @escaping (CALayer) -> Void) {
+                self.target = target
+                rootNode = root
+                backingStoreNodes = walk.backingStoreNodes
+                #if TESTING
+                    self.madeForTesting = madeForTesting
+                #endif
+                culledLayers = walk.culled
+                portalSources = walk.portalSources.map { drawn in
+                    var source = drawn.source
+                    source.hasInPlaceCopies = walk.copies.sources(in: drawn.copies).allSatisfy(walk.copies.hasInPlaceCopy)
+                    return source
+                }
+                copies = walk.copies
+                containsAppDefinedLayer = walk.containsAppDefinedLayer
+                layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
+                viewRecords = walk.candidates.views
+            }
+
+            /// Main thread.
+            func releaseMaskWalkRecords() {
+                (layerCandidates, viewRecords) = (nil, nil)
+            }
+
+            /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
+            /// the walk read, so host changes after this don't reach it. Any live `CABackingStore`s still on the tree are
+            /// copied into immutable `CGImage`s off-main on `encodeQueue` before turn 2 materializes the layers on main.
+            func freeze() {
+                dispatchPrecondition(condition: .onQueue(.main))
+                let freezeResult: (nodes: [MirrorNode], generation: Int)? = stageLock.withLock {
+                    guard stage == .built else { return nil }
+                    let root = rootNode
+                    let nodes = backingStoreNodes.filter { $0.hasLiveBackingStore && ($0.superlayer != nil || $0 === root) }
+                    backingStoreNodes = []
+                    let generation = PostHogGPUMirrorCapture.encodeGeneration
+                    freezeGeneration = generation
+                    stage = nodes.isEmpty ? .prepared : .preparing
+                    return (nodes, generation)
+                }
+                guard let (nodesToPrepare, generation) = freezeResult else { return }
+                releaseMaskWalkRecords()
+                copies.dropSources()
+                portalSources = []
+                // They hold no layers now, so they're freed off main.
+                let retired = (copies, culledLayers)
+                copies = .init()
+                culledLayers = []
+                PostHogGPUMirrorCapture.encodeQueue.async { [self] in
+                    if !nodesToPrepare.isEmpty {
+                        prepareBackingStores(nodesToPrepare, ifStillAt: generation)
+                    }
+                    withExtendedLifetime(retired) {}
+                }
+            }
+
+            /// `encodeQueue`. Copies live `CABackingStore`s into `CGImage`s off-main without committing any `CATransaction`.
+            private func prepareBackingStores(_ nodes: [MirrorNode], ifStillAt generation: Int) {
+                dispatchPrecondition(condition: .onQueue(PostHogGPUMirrorCapture.encodeQueue))
+                guard stageLock.withLock({ stage == .preparing }) else { return }
+                for node in nodes {
+                    guard PostHogGPUMirrorCapture.encodeGeneration == generation,
+                          stageLock.withLock({ stage == .preparing })
+                    else { break }
+                    node.prepareBackingStore(captureScale: target.scale)
+                }
+                let waiters: [() -> Void] = stageLock.withLock {
+                    if stage == .preparing {
+                        if PostHogGPUMirrorCapture.encodeGeneration == generation {
+                            stage = .prepared
+                        } else {
+                            stage = .drained
+                            rootNode = nil
+                        }
+                    }
+                    let pending = onPrepared
+                    onPrepared = []
+                    return pending
+                }
+                if !waiters.isEmpty {
+                    DispatchQueue.main.async {
+                        waiters.forEach { $0() }
+                    }
+                }
+            }
+
+            /// Main thread. Runs `block` on main once off-main backing-store copying (if any) has finished, without
+            /// blocking main. Runs synchronously when nothing is pending.
+            func whenPreparedOnMain(_ block: @escaping () -> Void) {
+                dispatchPrecondition(condition: .onQueue(.main))
+                let deferred: Bool = stageLock.withLock {
+                    guard stage == .preparing else { return false }
+                    onPrepared.append(block)
+                    return true
+                }
+                if !deferred {
+                    block()
+                }
+            }
+
+            /// Main thread, after `freeze` and `whenPreparedOnMain`. Builds the `CALayer` tree from the nodes and commits
+            /// it on main so `CARenderer` sees it off-main. Skipped when a background drain ran since `freeze`.
+            @discardableResult
+            func materializeIfNeeded() -> MaterializeResult {
+                dispatchPrecondition(condition: .onQueue(.main))
+                let pending: (result: MaterializeResult, node: MirrorNode?) = stageLock.withLock {
+                    if stage == .materialized { return (.ready, nil) }
+                    if stage == .drained { return (.drained, nil) }
+                    guard stage == .prepared, let rootNode else { return (.failed, nil) }
+                    guard PostHogGPUMirrorCapture.encodeGeneration == freezeGeneration else {
+                        self.rootNode = nil
+                        stage = .drained
+                        return (.drained, nil)
+                    }
+                    self.rootNode = nil
+                    stage = .materialized
+                    return (.ready, rootNode)
+                }
+                guard let rootNode = pending.node else { return pending.result }
+                guard let root = target.attachOnMain({
+                    rootNode.materialize { node, layer in
+                        #if TESTING
+                            if node.isCopy { madeForTesting(layer) }
+                        #endif
+                    }
+                }) else {
+                    stageLock.withLock {
+                        if stage == .materialized { stage = .released }
+                    }
+                    return .failed
+                }
+                stageLock.withLock { rootId = ObjectIdentifier(root) }
+                return .ready
+            }
+
+            /// `encodeQueue`, after `materializeIfNeeded`. Encodes the GPU render without waiting for it and without
+            /// committing any `CATransaction`; false when the layers weren't made, were replaced, or couldn't encode.
+            func encode() -> Bool {
+                let id: ObjectIdentifier? = stageLock.withLock {
+                    guard stage == .materialized, let rootId else { return nil }
+                    stage = .encoding
+                    return rootId
+                }
+                guard let id else { return false }
+                let rendered = target.renderIfAttached(id)
+                stageLock.withLock {
+                    if stage == .encoding {
+                        stage = rendered ? .encoded : .materialized
+                    }
+                }
+                return rendered
+            }
+
+            /// The thread that called `encode`, after it. Calls `completion` on `queue` once the GPU has finished, telling a
+            /// blank frame apart from a failed one. Keep the frame unreleased until then.
+            func readbackResult(on queue: DispatchQueue, completion: @escaping (Readback) -> Void) {
+                guard stageLock.withLock({ stage == .encoded }) else {
+                    queue.async { completion(.failed) }
+                    return
+                }
+                target.readback(on: queue, completion: completion)
+            }
+
+            static func tearDown(_ layer: CALayer) {
+                if let sublayers = layer.sublayers {
+                    sublayers.forEach(tearDown)
+                    layer.sublayers = nil
+                }
+                if let mask = layer.mask {
+                    tearDown(mask)
+                    layer.mask = nil
+                }
+            }
+
+            /// Any thread (hops to main if needed). Safe to call more than once.
+            func release() {
+                guard Thread.isMainThread else {
+                    DispatchQueue.main.async { [self] in release() }
+                    return
+                }
+                let cleanup: (detachId: ObjectIdentifier?, waiters: [() -> Void])? = stageLock.withLock {
+                    guard stage != .released else { return nil }
+                    stage = .released
+                    rootNode = nil
+                    backingStoreNodes = []
+                    let detachId = rootId
+                    rootId = nil
+                    let waiters = onPrepared
+                    onPrepared = []
+                    return (detachId, waiters)
+                }
+                guard let (detachId, waiters) = cleanup else { return }
+                releaseMaskWalkRecords()
+                copies = .init()
+                portalSources = []
+                if let detachId {
+                    target.detachOnMain(rootId: detachId)
+                }
+                if !waiters.isEmpty {
+                    DispatchQueue.main.async {
+                        waiters.forEach { $0() }
+                    }
+                }
+            }
+        }
+
         /// `[cls alloc]` + `initWithLayer:` through the runtime: Swift can't call a non-required initializer on a
         /// metatype. alloc's +1 is consumed by init; init's result is returned retained.
         func initLayerCopy(_ source: CALayer) -> CALayer? {

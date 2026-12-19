@@ -288,6 +288,11 @@
             }
         }
 
+        /// Returns once everything queued so far has run. Internal so tests can wait for `recordError` and `callStarted`.
+        func waitForQueuedWork() {
+            queue.sync {}
+        }
+
         // MARK: - Watching the session
 
         /// Applies the session's state. Internal so tests can replay a framework's exact sequence.

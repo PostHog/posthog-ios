@@ -570,6 +570,7 @@
             tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
             // The next turn fails before the tracker has caught up with this one.
             tracker.recordError(ProviderRefused(), promptId: "later-prompt")
+            tracker.waitForQueuedWork()
             tokens.input = 5
             tracker.update(responding: false, entries: [first, answer], tokens: tokens, now: .now)
 

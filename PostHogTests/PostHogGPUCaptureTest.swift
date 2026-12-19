@@ -2749,6 +2749,61 @@
             #expect(pixels.count(in: uncovered, where: Self.isBlack) == 76 * 96, "the layer was covered, not replaced")
         }
 
+        @Test("A drawn layer partly under a postHogMask reporter with no copy in the mirror leaks nothing when redrawn before the encode")
+        func partlyCoveredLayerUnderUncopiedReporterRedrawnBeforeEncodeLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            fixture.window.addSubview(paint)
+            // Non-clipping container far off screen so the mirror far-culls its subtree (leaving the reporter with no
+            // copy in the mirror), while the reporter itself sits back on screen over the left half of `paint`.
+            let offscreen = UIView(frame: CGRect(x: 1200, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -1180, y: 40, width: 80, height: 100))
+            offscreen.addSubview(reporter)
+            fixture.window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                paint.secretX = 90
+                paint.background = .yellow
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "uncopied reporter held=false")
+            #expect(pixels.count(in: CGRect(x: 20, y: 40, width: 80, height: 100), where: Self.isBlack) == 80 * 100)
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept Turn 1 pixels, so the layer was pinned and covered, not redrawn or replaced")
+            #expect(fixture.mask.extentStatsForTesting.count == 0, "reporter had a mirror copy instead of exercising the uncopied path")
+        }
+
+        @Test("A drawn layer spanning the window edge, masked on its off-screen half by an uncopied reporter, leaks nothing if redrawn onto screen before the encode")
+        func edgeSpanningLayerUnderOffscreenUncopiedReporterLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            // Window is 200x300; `paint` spans x 120..280 with secret initially off screen (x 210..270).
+            let paint = SlidingSecretView(frame: CGRect(x: 120, y: 40, width: 160, height: 100))
+            paint.secretX = 90
+            fixture.window.addSubview(paint)
+            // Reporter sits over the off-screen part (x 205..280), so `place()` culls it and it has no mirror copy.
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 205, y: 40, width: 75, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                // Redraw moves the secret onto the visible left half (window x 130..190).
+                paint.secretX = 10
+                paint.background = .yellow
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "offscreen uncopied reporter held=false")
+            #expect(fixture.mask.extentStatsForTesting.count == 0, "reporter had a mirror copy instead of exercising the uncopied path")
+        }
+
         @Test("Pinning a partly covered backing store caps scale only for .resize gravity; other gravities keep native density",
               arguments: [false, true])
         func partlyCoveredPinScaleFollowsGravity(stretched: Bool) async throws {

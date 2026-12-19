@@ -297,24 +297,41 @@
             let copies: Set<ObjectIdentifier>
         }
 
+        private struct TrackedRegions {
+            var reporters: [Tracked] = []
+            var uncopiedReporters: [Int] = []
+            var rectOnly: [Tracked] = []
+        }
+
         /// Masks what's painted under each drawn reporter copy before it, and places each rect-only region where the
         /// mirror draws its copies (shadow included): the live rect can span the window while an ancestor the
-        /// presentation tree can't be read through moves. Returns the regions masked inline and, by index, the drawn
-        /// rects of rect-only regions. A region with no drawn copy keeps its rect.
+        /// presentation tree can't be read through moves. Extent reporters with no copy in the mirror keep their rect
+        /// and also run through `redactExtent` unless their rect already covers the full output frame, so drawn layers
+        /// partly under them (including layers spanning past the window edge) are pinned on main before `materialize`.
+        /// Returns the regions masked inline and, by index, the drawn rects of rect-only regions. A region with no drawn
+        /// copy keeps its rect.
         mutating func redactExtents(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> (masked: Set<Int>, drawnRects: [Int: [CGRect]]) {
             guard let root else { return ([], [:]) }
-            let (reporters, rectOnly) = tracked(regions)
+            let trackedRegions = tracked(regions)
+            let outputFrame = CGRect(origin: .zero, size: root.bounds.size)
+            // A full-frame rect already blacks out the whole output image in the rect pass. Keep off-screen rects so a
+            // mirrored layer spanning past the window edge is still pinned before it can redraw on screen.
+            let uncopiedRects = trackedRegions.uncopiedReporters.compactMap { regionIndex -> CGRect? in
+                let rect = regions[regionIndex].rect
+                guard !rect.isNull, !rect.isEmpty, !rect.contains(outputFrame) else { return nil }
+                return rect
+            }
             // Flattened once, and only when a region needs it.
-            let tracked = (reporters + rectOnly).reduce(into: Set<ObjectIdentifier>()) { $0.formUnion($1.copies) }
-            guard !tracked.isEmpty,
+            let tracked = (trackedRegions.reporters + trackedRegions.rectOnly).reduce(into: Set<ObjectIdentifier>()) { $0.formUnion($1.copies) }
+            guard !tracked.isEmpty || !uncopiedRects.isEmpty,
                   let tree = PostHogInlineMask.ExtentTree(root: root, copies: index, tracked: tracked)
             else { return ([], [:]) }
             var drawnRects: [Int: [CGRect]] = [:]
-            for region in rectOnly {
+            for region in trackedRegions.rectOnly {
                 let reach = tree.drawnEntries(of: region.copies).map { $0.frame.union($0.shadow ?? .null) }
                 if !reach.isEmpty { drawnRects[region.region] = reach }
             }
-            for reporter in reporters {
+            for reporter in trackedRegions.reporters {
                 let drawn = tree.drawnEntries(of: reporter.copies)
                 guard !drawn.isEmpty else {
                     hedgeLog("[Session Replay] Mask reporter not drawn in the mirror; masking its measured rect.")
@@ -326,28 +343,37 @@
                     redactExtent(entry.frame, in: tree, reporter: [ObjectIdentifier(entry.copy)])
                 }
             }
+            for rect in uncopiedRects {
+                hedgeLog("[Session Replay] Mask reporter has no copy in the mirror; redacting its measured rect inline.")
+                redactExtent(rect, in: tree, reporter: [])
+            }
             #if TESTING
-                mask.extentStatsForTesting.count = reporters.count
+                mask.extentStatsForTesting.count = trackedRegions.reporters.count
             #endif
-            return (Set(reporters.map(\.region)), drawnRects)
+            return (Set(trackedRegions.reporters.map(\.region)), drawnRects)
         }
 
-        /// The reporter and rect-only regions with a copy in the mirror, and their copies.
-        private func tracked(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> (reporters: [Tracked], rectOnly: [Tracked]) {
-            var reporters: [Tracked] = []
-            var rectOnly: [Tracked] = []
+        /// The reporter and rect-only regions with a copy in the mirror (and their copies), plus extent reporters with
+        /// no copy in the mirror.
+        private func tracked(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> TrackedRegions {
+            var result = TrackedRegions()
             for (regionIndex, region) in regions.enumerated() where region.inline != .owned {
                 guard let layer = (region.object as? UIView)?.layer ?? (region.object as? CALayer) else { continue }
                 let copies = Set(index.copies(of: layer).map(ObjectIdentifier.init))
-                guard !copies.isEmpty else { continue }
+                if copies.isEmpty {
+                    if case .extent = region.inline, isExtentEnabled {
+                        result.uncopiedReporters.append(regionIndex)
+                    }
+                    continue
+                }
                 let tracked = Tracked(region: regionIndex, copies: copies)
                 switch region.inline {
                 case .owned: break
-                case .extent: if isExtentEnabled { reporters.append(tracked) }
-                case .rectOnly, .portal: rectOnly.append(tracked)
+                case .extent: if isExtentEnabled { result.reporters.append(tracked) }
+                case .rectOnly, .portal: result.rectOnly.append(tracked)
                 }
             }
-            return (reporters, rectOnly)
+            return result
         }
 
         private var isExtentEnabled: Bool {

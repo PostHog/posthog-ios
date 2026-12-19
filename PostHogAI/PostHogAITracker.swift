@@ -311,7 +311,7 @@
                     // in between.
                     if let previous = turn {
                         let tokens = tokensAtRejection.removeValue(forKey: entry.id) ?? tokens
-                        finish(previous, entries: Array(entries[..<index]), tokens: tokens, now: now)
+                        finish(previous, entries: previous.failed ? previous.entries : Array(entries[..<index]), tokens: tokens, now: now)
                     }
                     turn = Turn(promptIndex: index, promptId: entry.id, observedStart: now, entries: entries)
                 } else {

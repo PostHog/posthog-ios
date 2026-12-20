@@ -15,16 +15,10 @@ log="${1:-xcodebuild-ios.log}"
 max_retries=2
 max_retried_cases=10
 
-device="$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/^[[:space:]]*//; s/ \(.*//')"
-if [[ -z "$device" ]]; then
-    echo "No available iPhone simulator found; install one via Xcode or 'xcrun simctl create'." >&2
-    exit 1
-fi
-echo "Testing on simulator: $device"
-destination="platform=iOS Simulator,name=$device"
-
-xcrun simctl boot "$device" 2>/dev/null || true
-xcrun simctl bootstatus "$device" -b
+udid="$(scripts/boot-ios-simulator.sh "${IOS_SIMULATOR_DESTINATION:-}")" || exit 1
+destination="${udid:+platform=iOS Simulator,id=$udid}"
+destination="${destination:-${IOS_SIMULATOR_DESTINATION:-}}"
+echo "Testing on destination: $destination"
 
 xcrun xcodebuild build-for-testing -scheme PostHog -destination "$destination" 2>&1 | tee "$log" | xcpretty
 status=$?

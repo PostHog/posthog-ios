@@ -24,8 +24,8 @@
             /// The mirror's nodes until they're made into layers on main, or `release`.
             private var rootNode: MirrorNode?
             private var backingStoreNodes: [MirrorNode]
-            /// Identity of the root layer attached to `target.wrapper` once materialized, until `release`.
-            private var rootId: ObjectIdentifier?
+            /// Token of the attachment on `target.wrapper` once materialized, until `release`.
+            private var attachmentToken: UInt64?
             /// `encodeGeneration` when `freeze` ran; if a background drain moves it before `materializeIfNeeded`, the
             /// frame is skipped without making layers.
             private var freezeGeneration = 0
@@ -176,7 +176,7 @@
                     return (.ready, rootNode)
                 }
                 guard let rootNode = pending.node else { return pending.result }
-                guard let root = target.attachOnMain({
+                guard let token = target.attachOnMain({
                     rootNode.materialize { node, layer in
                         #if TESTING
                             if node.isCopy { madeForTesting(layer) }
@@ -188,20 +188,20 @@
                     }
                     return .failed
                 }
-                stageLock.withLock { rootId = ObjectIdentifier(root) }
+                stageLock.withLock { attachmentToken = token }
                 return .ready
             }
 
             /// `encodeQueue`, after `materializeIfNeeded`. Encodes the GPU render without waiting for it and without
             /// committing any `CATransaction`; false when the layers weren't made, were replaced, or couldn't encode.
             func encode() -> Bool {
-                let id: ObjectIdentifier? = stageLock.withLock {
-                    guard stage == .materialized, let rootId else { return nil }
+                let token: UInt64? = stageLock.withLock {
+                    guard stage == .materialized, let attachmentToken else { return nil }
                     stage = .encoding
-                    return rootId
+                    return attachmentToken
                 }
-                guard let id else { return false }
-                let rendered = target.renderIfAttached(id)
+                guard let token else { return false }
+                let rendered = target.renderIfAttached(token)
                 stageLock.withLock {
                     if stage == .encoding {
                         stage = rendered ? .encoded : .materialized
@@ -237,23 +237,23 @@
                     DispatchQueue.main.async { [self] in release() }
                     return
                 }
-                let cleanup: (detachId: ObjectIdentifier?, waiters: [() -> Void])? = stageLock.withLock {
+                let cleanup: (detachToken: UInt64?, waiters: [() -> Void])? = stageLock.withLock {
                     guard stage != .released else { return nil }
                     stage = .released
                     rootNode = nil
                     backingStoreNodes = []
-                    let detachId = rootId
-                    rootId = nil
+                    let detachToken = attachmentToken
+                    attachmentToken = nil
                     let waiters = onPrepared
                     onPrepared = []
-                    return (detachId, waiters)
+                    return (detachToken, waiters)
                 }
-                guard let (detachId, waiters) = cleanup else { return }
+                guard let (detachToken, waiters) = cleanup else { return }
                 releaseMaskWalkRecords()
                 copies = .init()
                 portalSources = []
-                if let detachId {
-                    target.detachOnMain(rootId: detachId)
+                if let detachToken {
+                    target.detachOnMain(token: detachToken)
                 }
                 if !waiters.isEmpty {
                     DispatchQueue.main.async {

@@ -3685,6 +3685,63 @@
             second.release()
         }
 
+        @Test("Stale frame never renders or detaches a newer frame that reuses the same root layer")
+        func staleFrameNeverMatchesReusedRootAddress() async throws {
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let size = CGSize(width: 40, height: 40)
+            let key = PostHogGPUMirrorCapture.TargetKey(size: size, scale: 1)
+            let target = try #require(PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue))
+
+            let reusedRoot = CALayer()
+            reusedRoot.frame = CGRect(origin: .zero, size: size)
+            reusedRoot.backgroundColor = UIColor.red.cgColor
+            let middleRoot = CALayer()
+            middleRoot.frame = CGRect(origin: .zero, size: size)
+            middleRoot.backgroundColor = UIColor.blue.cgColor
+
+            func makeFrame(_ root: CALayer) -> PostHogGPUMirrorCapture.Frame {
+                let node = MirrorNode(prebuilt: root, kind: .plain, isBackdrop: false)
+                let walk = PostHogGPUMirrorCapture.Walk(scale: 1, root: root, maskableLayerClass: nil)
+                return PostHogGPUMirrorCapture.Frame(target: target, root: node, walk: walk, madeForTesting: { _ in })
+            }
+
+            let first = makeFrame(reusedRoot)
+            let second = makeFrame(middleRoot)
+            let third = makeFrame(reusedRoot)
+            defer {
+                first.release()
+                second.release()
+                third.release()
+            }
+
+            // A -> B -> A: `third` attaches the exact same `ObjectIdentifier` as `first`.
+            freezeAndMaterialize(first)
+            freezeAndMaterialize(second)
+            second.release()
+            freezeAndMaterialize(third)
+
+            let firstEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: first.encode())
+                }
+            }
+            #expect(!firstEncoded)
+
+            first.release()
+            #expect(target.hasAttachedFrameForTesting)
+
+            let thirdEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: third.encode())
+                }
+            }
+            #expect(thirdEncoded)
+
+            third.release()
+            #expect(!target.hasAttachedFrameForTesting)
+        }
+
         @Test("A shape layer's dash phase and miter limit are mirrored")
         func shapeDashPhaseAndMiterLimitAreMirrored() async throws {
             let mirror = try makeMirror()

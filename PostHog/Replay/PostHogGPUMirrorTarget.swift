@@ -33,9 +33,12 @@
             /// `CARenderer` never reads `wrapper` while main mutates its sublayers.
             private let renderLock = NSLock()
             private let stateLock = NSLock()
-            /// Identity of the root layer currently attached to `wrapper`; read off-main by `renderIfAttached` instead
-            /// of touching `wrapper.sublayers`.
-            private var attachedRootId: ObjectIdentifier?
+            /// Token of the root layer currently attached to `wrapper`; read off-main by `renderIfAttached` instead
+            /// of touching `wrapper.sublayers`. Monotonic so a replaced frame can never match a later root that
+            /// reuses a deallocated layer's address.
+            private var attachedToken: UInt64?
+            /// Strictly increasing counter for `attachedToken`, guarded by `stateLock`.
+            private var nextAttachmentToken: UInt64 = 0
             /// True when `detachOnMain` landed while `render()` held `renderLock` and needs a follow-up hop to main.
             private var detachPending = false
             /// The texture's layout, BGRA premultiplied.
@@ -72,68 +75,69 @@
                 self.wrapper = wrapper
             }
 
-            func attachOnMain(_ makeRoot: () -> CALayer) -> CALayer? {
+            func attachOnMain(_ makeRoot: () -> CALayer) -> UInt64? {
                 dispatchPrecondition(condition: .onQueue(.main))
                 prepareWrapperOnMain()
                 guard let wrapper else { return nil }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 let root = makeRoot()
-                renderLock.withLock {
+                return renderLock.withLock {
                     let previous = wrapper.sublayers
                     wrapper.sublayers = [root]
                     previous?.forEach(Frame.tearDown)
                     CATransaction.commit()
                     CATransaction.flush()
-                    stateLock.withLock {
-                        attachedRootId = ObjectIdentifier(root)
+                    return stateLock.withLock {
+                        nextAttachmentToken &+= 1
+                        attachedToken = nextAttachmentToken
                         detachPending = false
+                        return nextAttachmentToken
                     }
                 }
-                return root
             }
 
-            /// Encodes a render of the wrapper's committed tree on `queue` if `rootId` is still attached, without
+            /// Encodes a render of the wrapper's committed tree on `queue` if `token` is still attached, without
             /// waiting for the GPU. Never mutates `CALayer`s or commits a `CATransaction`.
-            func renderIfAttached(_ rootId: ObjectIdentifier) -> Bool {
+            func renderIfAttached(_ token: UInt64) -> Bool {
                 let rendered: Bool = renderLock.withLock {
-                    guard stateLock.withLock({ attachedRootId == rootId }) else { return false }
+                    guard stateLock.withLock({ attachedToken == token }) else { return false }
                     return render()
                 }
-                if stateLock.withLock({ detachPending && attachedRootId == rootId }) {
+                if stateLock.withLock({ detachPending && attachedToken == token }) {
                     DispatchQueue.main.async { [self] in
-                        detachOnMain(rootId: rootId)
+                        detachOnMain(token: token)
                     }
                 }
                 return rendered
             }
 
-            /// Main thread. Detaches and tears down `wrapper.sublayers` if `rootId` is still attached without blocking
+            /// Main thread. Detaches and tears down `wrapper.sublayers` if `token` is still attached without blocking
             /// main on an in-flight `render()`; defers back to main once `render()` finishes if `renderLock` is held.
-            func detachOnMain(rootId: ObjectIdentifier) {
+            func detachOnMain(token: UInt64) {
                 dispatchPrecondition(condition: .onQueue(.main))
-                guard stateLock.withLock({ attachedRootId == rootId }) else { return }
+                guard stateLock.withLock({ attachedToken == token }) else { return }
                 if renderLock.try() {
-                    detachUnderRenderLockOnMain(rootId: rootId)
+                    detachUnderRenderLockOnMain(token: token)
                     renderLock.unlock()
                     return
                 }
                 stateLock.withLock {
-                    if attachedRootId == rootId { detachPending = true }
+                    if attachedToken == token { detachPending = true }
                 }
                 // Close the window where `renderIfAttached` unlocked `renderLock` and checked `detachPending` right
                 // before we set it above.
                 if renderLock.try() {
-                    detachUnderRenderLockOnMain(rootId: rootId)
+                    detachUnderRenderLockOnMain(token: token)
                     renderLock.unlock()
                 }
             }
 
-            private func detachUnderRenderLockOnMain(rootId: ObjectIdentifier) {
-                guard stateLock.withLock({ attachedRootId == rootId }) else { return }
+            private func detachUnderRenderLockOnMain(token: UInt64) {
+                guard stateLock.withLock({ attachedToken == token }) else { return }
                 replaceSublayersOnMain(nil, flush: false)
                 stateLock.withLock {
-                    attachedRootId = nil
+                    attachedToken = nil
                     detachPending = false
                 }
             }
@@ -150,7 +154,7 @@
 
             #if TESTING
                 var hasAttachedFrameForTesting: Bool {
-                    stateLock.withLock { attachedRootId != nil } || !(wrapper?.sublayers ?? []).isEmpty
+                    stateLock.withLock { attachedToken != nil } || !(wrapper?.sublayers ?? []).isEmpty
                 }
             #endif
 

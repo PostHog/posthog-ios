@@ -26,7 +26,8 @@ if [[ -z "$udid" ]]; then
     else
         udid="$(xcrun simctl list devices available | awk '
             /^-- / { m = $2 == "iOS"; next }
-            m && /^[[:space:]]*iPhone/ { if (match($0, /[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/)) { print substr($0, RSTART, RLENGTH); exit } }
+            m && !u && /^[[:space:]]*iPhone/ { if (match($0, /[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/)) u = substr($0, RSTART, RLENGTH) }
+            END { print u }
         ')"
     fi
 fi

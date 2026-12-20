@@ -24,9 +24,15 @@ if [[ -z "$udid" ]]; then
             END { print u }
         ')"
     else
+        # simctl lists runtimes oldest first; pick the first iPhone in the newest non-empty iOS runtime.
         udid="$(xcrun simctl list devices available | awk '
-            /^-- / { m = $2 == "iOS"; next }
-            m && !u && /^[[:space:]]*iPhone/ { if (match($0, /[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/)) u = substr($0, RSTART, RLENGTH) }
+            /^-- / { m = $2 == "iOS"; picked = 0; next }
+            m && !picked && /^[[:space:]]*iPhone/ {
+                if (match($0, /[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/)) {
+                    u = substr($0, RSTART, RLENGTH)
+                    picked = 1
+                }
+            }
             END { print u }
         ')"
     fi

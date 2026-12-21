@@ -29,6 +29,8 @@ import Foundation
         private var pendingReplayTouchesChangedToken: RegistrationToken?
         private var remoteConfigLoadedToken: RegistrationToken?
         private var processContextStore: PostHogProcessContextStore?
+        private var runStateTracker: PostHogRunStateTracker?
+        private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
         #endif
@@ -56,6 +58,9 @@ import Foundation
                 // a crash that happened while the project was opted out.
                 purgePendingCrashReportIfNeeded()
                 purgeProcessContexts(postHog)
+                if let appFolderUrl = postHog.storage?.appFolderUrl {
+                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                }
 
                 // The disable verdict may have come purely from a disk-cached config. If the live
                 // /config has not landed yet, watch for it: a fresh response that re-enables
@@ -73,6 +78,8 @@ import Foundation
                 if let crashReporter = setupCrashReporter() {
                     self.crashReporter = crashReporter
                     self.postHog = postHog
+                    // Read before the crash report below is purged: a crash explains the previous run's end.
+                    let hasPendingCrashReport = crashReporter.hasPendingCrashReport()
                     // Note: Order here matters, we need to process any pending crash report before enabling the crash reporter
                     processPendingCrashReportIfNeeded(reporter: crashReporter)
                     enableCrashReporter(reporter: crashReporter)
@@ -80,6 +87,10 @@ import Foundation
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
                     // `crashReporter` is effectively immortal once enabled, so a strong capture is safe.
                     let processContextStore = startMemoryExceptionReporting(postHog)
+                    // Before this process's context is saved: the previous run's is needed to attribute its kill.
+                    if let processContextStore {
+                        startLowMemoryKillDetection(postHog, contextStore: processContextStore, hasPendingCrashReport: hasPendingCrashReport)
+                    }
                     let crashCustomData = PostHogCrashCustomDataWriter(
                         write: { crashReporter.customData = $0 },
                         persist: processContextStore.map { store in { store.write($0) } }
@@ -90,6 +101,13 @@ import Foundation
                     }
                     exceptionStepsChangedToken = postHog.onExceptionStepsChanged.subscribe { [weak crashCustomData] steps in
                         crashCustomData?.setSteps(steps)
+                    }
+                    if processContextStore != nil {
+                        let monitor = PostHogMemoryPressureMonitor { [weak crashCustomData] memory in
+                            crashCustomData?.setMemory(memory)
+                        }
+                        monitor.start()
+                        memoryPressureMonitor = monitor
                     }
                     #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                         pendingReplayTouchesChangedToken = postHog.onPendingReplayTouchesChanged.subscribe { [weak crashCustomData] touches in
@@ -119,6 +137,11 @@ import Foundation
                     memoryExceptionReporter?.stop()
                     memoryExceptionReporter = nil
                 #endif
+                memoryPressureMonitor?.stop()
+                memoryPressureMonitor = nil
+                // The saved state goes, so a later kill of this process isn't reported.
+                runStateTracker?.stop()
+                runStateTracker = nil
                 remoteConfigLoadedToken = nil
                 contextChangedToken = nil
                 exceptionStepsChangedToken = nil
@@ -175,12 +198,19 @@ import Foundation
             return reporter
         }
 
-        /// Starts out-of-memory reporting (iOS 27+). Returns the store the crash context must also
-        /// be written to, or nil where there is no such reporting.
+        /// Starts out-of-memory reporting: MetricKit on iOS 27+, otherwise low memory kill detection if
+        /// enabled. Returns the store the crash context must also be written to, or nil where there is no
+        /// such reporting.
         private func startMemoryExceptionReporting(_ postHog: PostHogSDK) -> PostHogProcessContextStore? {
+            guard let appFolderUrl = postHog.storage?.appFolderUrl else { return nil }
+            let makeStore = {
+                PostHogProcessContextStore(directory: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+            }
             #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
-                if #available(iOS 27.0, *), let appFolderUrl = postHog.storage?.appFolderUrl {
-                    let store = PostHogProcessContextStore(directory: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+                if #available(iOS 27.0, *) {
+                    // MetricKit reports these kills with a stack trace, so nothing is inferred.
+                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                    let store = makeStore()
                     let reporter = PostHogMemoryExceptionReporter(postHog: postHog, contextStore: store)
                     reporter.start()
                     memoryExceptionReporter = reporter
@@ -188,7 +218,53 @@ import Foundation
                     return store
                 }
             #endif
-            return nil
+            guard Self.supportsLowMemoryKillDetection, postHog.config.errorTrackingConfig.captureLowMemoryKills else {
+                PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                return nil
+            }
+            let store = makeStore()
+            processContextStore = store
+            return store
+        }
+
+        private static var supportsLowMemoryKillDetection: Bool {
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                // An extension's process is killed whenever the system no longer needs it.
+                !isExtension()
+            #else
+                false
+            #endif
+        }
+
+        /// Reports the previous run's end if it looks like a low memory kill, then starts recording this run.
+        private func startLowMemoryKillDetection(_ postHog: PostHogSDK, contextStore: PostHogProcessContextStore, hasPendingCrashReport: Bool) {
+            guard memoryExceptionReporterIsActive == false, let appFolderUrl = postHog.storage?.appFolderUrl else { return }
+            let current = PostHogRunStateTracker.currentState(isActive: ApplicationLifecyclePublisher.shared.hasBecomeActive
+                && !ApplicationLifecyclePublisher.shared.isInBackground)
+            let tracker = PostHogRunStateTracker(directory: appFolderUrl, current: current)
+            runStateTracker = tracker
+            guard let previous = tracker.start(),
+                  PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
+            else { return }
+
+            let saved = contextStore.takeContextWithDate(pid: previous.pid, notAfter: Date())
+            // Whichever was written last is closest to when the process was killed.
+            // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
+            let lastWritten = saved?.lastWritten.timeIntervalSinceReferenceDate ?? 0
+            let timestamp = Date(timeIntervalSinceReferenceDate: max(previous.updatedAt.timeIntervalSinceReferenceDate, lastWritten))
+            if PostHogTerminationReport.capture(PostHogLowMemoryKillDetector.exceptionProperties(), saved: saved?.context,
+                                                timestamp: timestamp, postHog: postHog)
+            {
+                hedgeLog("Low memory kill of the previous run reported")
+            }
+        }
+
+        private var memoryExceptionReporterIsActive: Bool {
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                memoryExceptionReporter != nil
+            #else
+                false
+            #endif
         }
 
         /// Saved contexts hold identity and event properties, so they go when autocapture is disabled.

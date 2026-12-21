@@ -83,6 +83,11 @@ final class PostHogProcessContextStore {
     /// Process IDs get reused, so a context written after `latest` belongs to a later process
     /// and is ignored.
     func takeContext(pid: Int32, notAfter latest: Date) -> [String: Any]? {
+        takeContextWithDate(pid: pid, notAfter: latest)?.context
+    }
+
+    /// Like `takeContext(pid:notAfter:)`, also returning when the context was last written.
+    func takeContextWithDate(pid: Int32, notAfter latest: Date) -> (context: [String: Any], lastWritten: Date)? {
         queue.sync {
             let url = fileURL(for: pid)
             guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
@@ -96,7 +101,7 @@ final class PostHogProcessContextStore {
                 return nil
             }
             try? FileManager.default.removeItem(at: url)
-            return context
+            return (context, lastWritten)
         }
     }
 

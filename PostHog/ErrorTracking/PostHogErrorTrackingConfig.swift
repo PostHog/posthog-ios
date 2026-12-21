@@ -42,6 +42,32 @@ import Foundation
             get { _autoCapture }
             set { _autoCapture = newValue }
         }
+
+        /// Whether to report when the system likely killed the app for using too much memory.
+        ///
+        /// The system ends such an app with a signal no crash handler can catch, so the SDK infers it
+        /// on the next launch: the previous run was in the foreground and didn't crash, exit, get
+        /// updated, or end with a reboot. It's reported as a fatal `OutOfMemory` `$exception` with no
+        /// stack trace and `$exception_source` `ios.low_memory_kill`, with the app's memory state at
+        /// the last memory warning, if there was one.
+        ///
+        /// This is a heuristic: a kill by the system watchdog, for example because the main thread
+        /// was blocked for too long, is reported the same way. Kills while a debugger was attached
+        /// aren't reported.
+        ///
+        /// From iOS 27, when the app is built with Xcode 27 or later, MetricKit reports out-of-memory
+        /// terminations with a stack trace whether or not this is enabled, and the SDK doesn't infer them.
+        ///
+        /// Requires `autoCapture`. Only iOS and tvOS apps; not app extensions or Mac Catalyst.
+        /// Default: `false`.
+        @available(watchOS, unavailable, message: "Low memory kill detection is not available on watchOS")
+        @available(visionOS, unavailable, message: "Low memory kill detection is not available on visionOS")
+        @objc public var captureLowMemoryKills: Bool {
+            get { _captureLowMemoryKills }
+            set { _captureLowMemoryKills = newValue }
+        }
+
+        private var _captureLowMemoryKills: Bool = false
     #endif
 
     // MARK: - In-App Detection Configuration

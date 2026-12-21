@@ -165,6 +165,7 @@ PostHog | PostHogDisplaySurveyTextContentType.init(rawValue:) | init | init?(raw
 PostHog | PostHogDisplaySurveyTextContentType.text | enum.case | case text | c:@M@PostHog@E@PostHogDisplaySurveyTextContentType@PostHogDisplaySurveyTextContentTypeText
 PostHog | PostHogErrorTrackingConfig | class | @objc class PostHogErrorTrackingConfig | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig
 PostHog | PostHogErrorTrackingConfig.autoCapture | property | @objc var autoCapture: Bool { get set } | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig(py)autoCapture
+PostHog | PostHogErrorTrackingConfig.captureLowMemoryKills | property | @objc var captureLowMemoryKills: Bool { get set } | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig(py)captureLowMemoryKills
 PostHog | PostHogErrorTrackingConfig.exceptionSteps | property | @objc var exceptionSteps: PostHogExceptionStepsConfig | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig(py)exceptionSteps
 PostHog | PostHogErrorTrackingConfig.ignoredExceptionTypes | property | @objc var ignoredExceptionTypes: [String] | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig(py)ignoredExceptionTypes
 PostHog | PostHogErrorTrackingConfig.inAppByDefault | property | @objc var inAppByDefault: Bool | c:@M@PostHog@objc(cs)PostHogErrorTrackingConfig(py)inAppByDefault

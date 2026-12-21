@@ -1095,6 +1095,10 @@ let maxRetryDelay = 30.0
             pushResetContext = nil
         }
 
+        #if (os(iOS) || TESTING) && (!SWIFT_PACKAGE || Surveys)
+            let surveyIntegrations = setupLock.withLock { installedIntegrations.compactMap { $0 as? PostHogSurveyIntegration } }
+            surveyIntegrations.forEach { $0.beginSurveyReset() }
+        #endif
         // storage also removes all feature flags
         if let storage {
             storage.withSurveyState { _ in
@@ -1104,7 +1108,6 @@ let maxRetryDelay = 30.0
         }
         #if (os(iOS) || TESTING) && (!SWIFT_PACKAGE || Surveys)
             // A survey still waiting out its popup delay belongs to the previous user.
-            let surveyIntegrations = setupLock.withLock { installedIntegrations.compactMap { $0 as? PostHogSurveyIntegration } }
             surveyIntegrations.forEach { $0.cancelPendingSurvey() }
         #endif
         flagCallReportedLock.withLock {
@@ -1115,6 +1118,9 @@ let maxRetryDelay = 30.0
 
         // Clear all in-memory caches (feature flags, session replay state, etc.)
         remoteConfig?.clear()
+        #if (os(iOS) || TESTING) && (!SWIFT_PACKAGE || Surveys)
+            surveyIntegrations.forEach { $0.endSurveyReset() }
+        #endif
         #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
             // The new session was checked against the screen before clear() dropped the trigger group activation.
             replayIntegration?.recheckTriggerGroupsScreen()

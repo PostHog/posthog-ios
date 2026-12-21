@@ -55,33 +55,61 @@ import Foundation
     }
 
     final class SurveyProgressStore {
-        private let storage: PostHogStorage
+        let storage: PostHogStorage
 
         init(storage: PostHogStorage) {
             self.storage = storage
         }
 
-        private func key(_ survey: PostHogSurvey) -> String {
+        static func key(_ survey: PostHogSurvey) -> String {
             "\(survey.id)/\(survey.currentIteration ?? 0)"
+        }
+
+        private static func validProgress(_ json: Any, for survey: PostHogSurvey, generation: String) -> SurveyProgress? {
+            guard let data = try? JSONSerialization.data(withJSONObject: json),
+                  let progress = try? JSONDecoder().decode(SurveyProgress.self, from: data),
+                  progress.version == 2, progress.resetEpoch == generation, !progress.submissionId.isEmpty,
+                  survey.questions.indices.contains(progress.questionIndex),
+                  progress.questionOrder == SurveyProgress.questionOrder(for: survey),
+                  progress.responses.values.allSatisfy({ $0.response != nil })
+            else { return nil }
+            return progress
         }
 
         func load(_ survey: PostHogSurvey) -> SurveyProgress? {
             storage.withSurveyState { generation in
                 let records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
                 guard storage.isSurveyGenerationCurrent(generation) else { return nil }
-                guard let json = records[key(survey)] else { return nil }
-                guard let data = try? JSONSerialization.data(withJSONObject: json),
-                      let progress = try? JSONDecoder().decode(SurveyProgress.self, from: data),
-                      progress.version == 2, progress.resetEpoch == generation, !progress.submissionId.isEmpty,
-                      survey.questions.indices.contains(progress.questionIndex),
-                      progress.questionOrder == SurveyProgress.questionOrder(for: survey),
-                      progress.responses.values.allSatisfy({ $0.response != nil })
-                else {
+                guard let json = records[Self.key(survey)] else { return nil }
+                guard let progress = Self.validProgress(json, for: survey, generation: generation) else {
                     removeLocked(survey)
                     return nil
                 }
                 return progress
             }
+        }
+
+        /// Keys of the surveys whose saved progress `load` would return, from one records read. Removes the
+        /// invalid records like `load` does. Call inside `withSurveyState` with its generation.
+        func validProgressKeysLocked(for surveys: [PostHogSurvey], generation: String) -> Set<String> {
+            var records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
+            guard !records.isEmpty, storage.isSurveyGenerationCurrent(generation) else { return [] }
+            var validKeys = Set<String>()
+            var removedInvalid = false
+            for survey in surveys {
+                let recordKey = Self.key(survey)
+                guard let json = records[recordKey] else { continue }
+                if Self.validProgress(json, for: survey, generation: generation) != nil {
+                    validKeys.insert(recordKey)
+                } else {
+                    records.removeValue(forKey: recordKey)
+                    removedInvalid = true
+                }
+            }
+            if removedInvalid, storage.isSurveyGenerationCurrent(generation) {
+                storage.setDictionary(forKey: .surveyProgress, contents: records)
+            }
+            return validKeys
         }
 
         func save(_ progress: SurveyProgress, for survey: PostHogSurvey) {
@@ -91,14 +119,14 @@ import Foundation
                       let json = try? JSONSerialization.jsonObject(with: data) else { return }
                 var records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
                 guard storage.isSurveyGenerationCurrent(generation) else { return }
-                records[key(survey)] = json
+                records[Self.key(survey)] = json
                 storage.setDictionary(forKey: .surveyProgress, contents: records)
             }
         }
 
         func reconcile(_ surveys: [PostHogSurvey]) {
             storage.withSurveyState { generation in
-                let keys = Set(surveys.filter(\.isActive).map(key))
+                let keys = Set(surveys.filter(\.isActive).map(Self.key))
                 let records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
                 guard storage.isSurveyGenerationCurrent(generation) else { return }
                 storage.setDictionary(forKey: .surveyProgress, contents: records.filter { entry in
@@ -115,7 +143,7 @@ import Foundation
             let generation = storage.withSurveyState { $0 }
             var records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
             guard storage.isSurveyGenerationCurrent(generation) else { return }
-            records.removeValue(forKey: key(survey))
+            records.removeValue(forKey: Self.key(survey))
             storage.setDictionary(forKey: .surveyProgress, contents: records)
         }
     }

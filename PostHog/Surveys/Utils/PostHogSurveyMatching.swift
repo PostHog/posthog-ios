@@ -205,7 +205,7 @@
             return hasSelector || hasUrl
         }
 
-        private func hasWaitPeriodPassed(survey: PostHogSurvey, lastSeenDate: Date?) -> Bool {
+        func hasWaitPeriodPassed(survey: PostHogSurvey, lastSeenDate: Date?) -> Bool {
             guard let waitPeriodInDays = survey.conditions?.seenSurveyWaitPeriodInDays else {
                 return true
             }
@@ -241,7 +241,8 @@
                     }
                     return surveyMatchingRerun
                 }
-                // Non-forced getSurveys calls back synchronously, so any rerun lands after the pass's main completion.
+                // Schedules any rerun on main; when a match queued main completion,
+                // this runs from its defer so the rerun follows it.
                 guard rerun else { return }
                 DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
             }

@@ -509,6 +509,113 @@
             }
 
             @MainActor
+            @Test(
+                "a wait period started after the pass read survey state blocks activation",
+                arguments: ["plain", "repeatable", "resumable"]
+            )
+            func waitPeriodStartedAfterPassStateBlocksActivation(variant: String) async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer {
+                    postHog.reset()
+                    postHog.close()
+                }
+                let storage = try #require(postHog.storage)
+                postHog.config.setBeforeSend { _ in nil }
+                var properties: [String: Any] = ["conditions": ["seen_survey_wait_period_in_days": 30]]
+                if variant == "repeatable" {
+                    properties["schedule"] = "always"
+                }
+                let survey = try matchingSurvey("wait-\(variant)", properties)
+                if variant == "resumable" {
+                    let store = SurveyProgressStore(storage: storage)
+                    let generation = storage.withSurveyState { $0 }
+                    store.save(SurveyProgress(
+                        resetEpoch: generation, submissionId: UUID().uuidString, questionOrder: SurveyProgress.questionOrder(for: survey)
+                    ), for: survey)
+                }
+                integration.setSurveys([survey])
+                var pending: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pending.append($0) }
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+                pending.removeFirst()()
+                storage.setString(forKey: .lastSeenSurveyDate, contents: toISO8601String(Date()))
+                await drainMainQueue()
+                #expect(integration.canShowNextSurvey())
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test(
+                "a trigger after the background pass queues main completion coalesces until completion finishes",
+                arguments: [false, true]
+            )
+            func triggerBeforeMainCompletionCoalesces(blocksActivation: Bool) async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer {
+                    postHog.reset()
+                    postHog.close()
+                }
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("pending-main")])
+                var pendingPasses: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pendingPasses.append($0) }
+
+                integration.showNextSurvey()
+                try #require(pendingPasses.count == 1)
+                pendingPasses.removeFirst()()
+                if blocksActivation {
+                    _ = integration.beginSurveyRefresh()
+                }
+
+                // Main completion is queued but has not run yet.
+                integration.showNextSurvey()
+                #expect(pendingPasses.isEmpty)
+
+                await drainMainQueue()
+                if blocksActivation {
+                    #expect(pendingPasses.count == 1)
+                    #expect(integration.canShowNextSurvey())
+                    pendingPasses.removeFirst()()
+                    await drainMainQueue()
+                }
+                #expect(pendingPasses.isEmpty)
+                #expect(!integration.canShowNextSurvey())
+                #expect(integration.surveyMatchingLock.withLock { !integration.surveyMatchingInFlight && !integration.surveyMatchingRerun })
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("an empty matching pass clears in-flight without hopping back to main")
+            func emptyMatchSkipsMainCompletion() async throws {
+                let (postHog, integration, _) = displayingSDK()
+                defer {
+                    postHog.reset()
+                    postHog.close()
+                }
+                var windowChecks = 0
+                integration.hasActiveSurveyWindow = {
+                    windowChecks += 1
+                    return true
+                }
+                integration.setSurveys([])
+                var pendingPasses: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pendingPasses.append($0) }
+
+                integration.showNextSurvey()
+                try #require(pendingPasses.count == 1)
+                #expect(windowChecks == 1)
+                pendingPasses.removeFirst()()
+                await drainMainQueue()
+
+                #expect(windowChecks == 1)
+                #expect(integration.canShowNextSurvey())
+                integration.showNextSurvey()
+                #expect(pendingPasses.count == 1)
+                integration.uninstall(postHog)
+            }
+
+            @MainActor
             @Test("a pass does not activate a survey after a survey refresh or once the window is gone", arguments: [true, false])
             func completionGuardsBlockActivation(refreshAdvanced: Bool) async throws {
                 try await assertInvalidatedPassDoesNotActivate(surveyId: "guarded") { _, integration, _ in

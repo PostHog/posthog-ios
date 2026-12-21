@@ -259,23 +259,29 @@
                 let inputs = surveyMatchingInputs
                 runSurveyMatchingPass { [weak self] in
                     guard let self else { return }
-                    // Non-forced getSurveys calls back synchronously, so defer clears in-flight on early
-                    // return (e.g. after uninstall) and otherwise queues any rerun after the main completion.
-                    defer { self.endSurveyMatchingPass() }
+                    // Non-forced getSurveys calls back synchronously; hand endSurveyMatchingPass to the
+                    // main completion when one is queued so triggers stay coalesced until it finishes.
+                    var scheduledMainCompletion = false
+                    defer {
+                        if !scheduledMainCompletion { self.endSurveyMatchingPass() }
+                    }
                     self.matchActiveSurveys(inputs: inputs) { activeSurveys, stateGeneration in
+                        guard !activeSurveys.isEmpty else { return }
+                        scheduledMainCompletion = true
                         DispatchQueue.main.async { [weak self] in
-                            guard let self,
-                                  self.freshFeatureFlagsLock.withLock({
-                                      self.surveyRefreshGeneration == refreshGeneration &&
-                                          self.surveyResetGeneration == resetGeneration &&
-                                          self.activeSurveyResets == 0
-                                  }),
-                                  self.hasActiveSurveyWindow(),
-                                  self.canShowNextSurvey(),
-                                  let survey = activeSurveys.first(where: { candidate in
-                                      self.canRenderSurvey(survey: candidate) &&
-                                          (!candidate.hasEvents || self.isSurveyEventActivated(survey: candidate))
-                                  })
+                            guard let self else { return }
+                            defer { self.endSurveyMatchingPass() }
+                            guard self.freshFeatureFlagsLock.withLock({
+                                self.surveyRefreshGeneration == refreshGeneration &&
+                                    self.surveyResetGeneration == resetGeneration &&
+                                    self.activeSurveyResets == 0
+                            }),
+                                self.hasActiveSurveyWindow(),
+                                self.canShowNextSurvey(),
+                                let survey = activeSurveys.first(where: { candidate in
+                                    self.canRenderSurvey(survey: candidate) &&
+                                        (!candidate.hasEvents || self.isSurveyEventActivated(survey: candidate))
+                                })
                             else { return }
 
                             let language = self.resolveDisplayLanguage()
@@ -739,6 +745,12 @@
                            getSurveySeen(survey: survey, in: storage.getDictionary(forKey: .surveySeen) ?? [:])
                         {
                             return false
+                        }
+                        if matchedGeneration != nil, survey.conditions?.seenSurveyWaitPeriodInDays != nil {
+                            let lastSeenDate = storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date)
+                            guard hasWaitPeriodPassed(survey: survey, lastSeenDate: lastSeenDate) else {
+                                return false
+                            }
                         }
                         let progress = saved ?? SurveyProgress(
                             resetEpoch: generation, submissionId: UUID().uuidString,

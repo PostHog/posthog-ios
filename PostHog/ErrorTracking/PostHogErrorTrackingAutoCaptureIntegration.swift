@@ -86,6 +86,12 @@ import Foundation
                         hedgeLog("Autocapture disabled by remote config, purging pending crash report")
                         crashReporter.purgePendingCrashReport()
                     }
+                    if disabledByRemoteConfig, let marker = try? JSONSerialization.data(withJSONObject: [
+                        PostHogCrashCustomDataWriter.crashReportsDisabledKey: true,
+                    ]) {
+                        // Before the handler is enabled, so a crash during the rest of startup is dropped too.
+                        crashReporter.customData = marker
+                    }
                     enableCrashReporter(reporter: crashReporter)
 
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
@@ -102,7 +108,7 @@ import Foundation
                     self.crashCustomData = crashCustomData
                     // Only here for `captureLowMemoryKills`: a crash from this run must not be sent on a later launch.
                     if disabledByRemoteConfig {
-                        crashCustomData.disableCrashReports()
+                        crashCustomData.setCrashReportsDisabled(true)
                     }
                     contextChangedToken = postHog.onEventContextChanged.subscribe { [weak crashCustomData] context in
                         crashCustomData?.setContext(context)
@@ -129,10 +135,10 @@ import Foundation
                         remoteConfigLoadedToken = postHog.remoteConfig?.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in
                             guard let self, let postHog else { return }
                             self.remoteConfigLoadedToken = nil
-                            guard postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false else { return }
-                            if Self.capturesLowMemoryKills(postHog) {
-                                // Keep running for low memory kills, but drop this run's crash reports on a later launch.
-                                self.crashCustomData?.disableCrashReports()
+                            let enabled = postHog.remoteConfig?.isAutocaptureExceptionsEnabled() != false
+                            if enabled || Self.capturesLowMemoryKills(postHog) {
+                                // Kept for low memory kills while disabled: this run's crash reports are then dropped.
+                                self.crashCustomData?.setCrashReportsDisabled(!enabled)
                             } else {
                                 postHog.removeIntegration(self)
                             }

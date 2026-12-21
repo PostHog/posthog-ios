@@ -289,6 +289,45 @@ class PostHogIntegrationInstallationTest {
             }
         #endif
 
+        #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+            @Test("low memory kills: crash reports are sent again once live config re-enables autocapture after a cached disable")
+            func lowMemoryKillsReenableCrashReports() async throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+
+                server.remoteConfigErrorTracking = ["autocaptureExceptions": true]
+                server.configResponseDelay = 0.5
+
+                let token = "test_error_tracking_\(UUID().uuidString)"
+                let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = false
+                config.preloadFeatureFlags = false
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableReachabilityForTesting = true
+                config.errorTrackingConfig.autoCapture = true
+                config.errorTrackingConfig.captureLowMemoryKills = true
+
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
+                #expect(try crashCustomData(reporter)[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
+
+                await waitUntil(timeout: 10) {
+                    reporter.customData.flatMap { fromJSONData($0) }?[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil
+                }
+                #expect(try crashCustomData(reporter)[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil)
+                #expect(sut.getErrorTrackingIntegration() != nil)
+            }
+        #endif
+
         @Test("error tracking integration uninstalls when remote config loads with autocapture disabled")
         func errorTrackingUninstallsWhenRemoteConfigDisables() async {
             // Start with no cached config (hasFetchedRemoteConfig=false) → integration installs.

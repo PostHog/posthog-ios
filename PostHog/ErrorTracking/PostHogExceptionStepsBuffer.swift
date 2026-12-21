@@ -168,11 +168,12 @@ final class PostHogCrashCustomDataWriter {
         }
     }
 
-    /// Marks crash reports recorded from now on as not to be sent, because remote config turned exception autocapture off.
-    func disableCrashReports() {
+    /// Sets whether crash reports recorded from now on are dropped instead of sent, because remote config
+    /// turned exception autocapture off.
+    func setCrashReportsDisabled(_ disabled: Bool) {
         lock.withLock {
-            guard !optedOut, !crashReportsDisabled else { return }
-            crashReportsDisabled = true
+            guard !optedOut, crashReportsDisabled != disabled else { return }
+            crashReportsDisabled = disabled
             writeLocked(contextChanged: true)
         }
     }

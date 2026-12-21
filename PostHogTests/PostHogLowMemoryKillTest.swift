@@ -222,13 +222,16 @@ struct PostHogMemoryPressureMonitorTest {
         writer.setContext(["distinct_id": "user"])
         #expect(blobs.last.flatMap { fromJSONData($0) }?[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil)
 
-        writer.disableCrashReports()
+        writer.setCrashReportsDisabled(true)
         writer.setContext(["distinct_id": "user"])
         let saved = try #require(blobs.last.flatMap { fromJSONData($0) })
         #expect(saved[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
         #expect(saved["distinct_id"] as? String == "user")
         let savedOnDisk = try #require(persisted.last.flatMap { fromJSONData($0) })
         #expect(savedOnDisk[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
+
+        writer.setCrashReportsDisabled(false)
+        #expect(blobs.last.flatMap { fromJSONData($0) }?[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil)
     }
 }
 
@@ -289,12 +292,16 @@ final class PostHogTerminationReportTest {
         sut.close()
     }
 
-    @Test("drops the kill when the process saved no context or was opted out")
+    @Test("drops the kill when the process saved no event context or was opted out")
     func dropsWithoutConsent() {
         let sut = getSut()
         let properties = PostHogLowMemoryKillDetector.exceptionProperties()
 
         #expect(!PostHogTerminationReport.capture(properties, saved: nil, timestamp: Date(), postHog: sut))
+        #expect(!PostHogTerminationReport.capture(properties, saved: [
+            PostHogCrashCustomDataWriter.crashReportsDisabledKey: true,
+            PostHogExceptionStepFields.stepsKey: [],
+        ], timestamp: Date(), postHog: sut))
         #expect(!PostHogTerminationReport.capture(properties, saved: [PostHogCrashCustomDataWriter.optedOutKey: true],
                                                   timestamp: Date(), postHog: sut))
 

@@ -144,6 +144,11 @@ enum PostHogTerminationReport {
             hedgeLog("Termination report dropped: it was recorded while opted out")
             return false
         }
+        // Saved before the event context was, e.g. only steps or markers: there's no user to attribute it to.
+        guard saved["event_properties"] != nil else {
+            hedgeLog("Termination report dropped: the process saved no event context")
+            return false
+        }
 
         let eventProperties = saved["event_properties"] as? [String: Any] ?? [:]
         var properties = eventProperties.merging(reportProperties) { _, new in new }

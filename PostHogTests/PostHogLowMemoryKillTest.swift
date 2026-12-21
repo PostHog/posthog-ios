@@ -57,6 +57,7 @@ struct PostHogLowMemoryKillTest {
         #expect(exception?["type"] as? String == "OutOfMemory")
         #expect(exception?["stacktrace"] == nil)
         let mechanism = exception?["mechanism"] as? [String: Any]
+        #expect(mechanism?["type"] as? String == "memory_exception")
         #expect(mechanism?["synthetic"] as? Bool == true)
         #expect(mechanism?["handled"] as? Bool == false)
     }

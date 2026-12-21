@@ -116,7 +116,7 @@ enum PostHogLowMemoryKillDetector {
                 "type": exceptionType,
                 "value": exceptionValue,
                 "mechanism": [
-                    "type": "low_memory_kill",
+                    "type": "memory_exception",
                     "handled": false,
                     "synthetic": true,
                     "exception_id": 0,

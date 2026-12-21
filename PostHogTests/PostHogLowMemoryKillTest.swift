@@ -11,8 +11,8 @@ struct PostHogLowMemoryKillTest {
                        osVersion: String = "26.0", bootTime: TimeInterval? = 1000, foreground: Bool = true,
                        exitedCleanly: Bool = false, debuggerAttached: Bool = false) -> PostHogRunState
     {
-        PostHogRunState(pid: 42, launchId: launchId, startedAt: Date(timeIntervalSince1970: 50), appVersion: appVersion, appBuild: appBuild, osVersion: osVersion,
-                        bootTime: bootTime, isInForeground: foreground, exitedCleanly: exitedCleanly,
+        PostHogRunState(pid: 42, launchId: launchId, startedAt: Date(timeIntervalSince1970: 50), appVersion: appVersion,
+                        appBuild: appBuild, osVersion: osVersion, bootTime: bootTime, isInForeground: foreground, exitedCleanly: exitedCleanly,
                         debuggerAttached: debuggerAttached, updatedAt: Date(timeIntervalSince1970: 100))
     }
 

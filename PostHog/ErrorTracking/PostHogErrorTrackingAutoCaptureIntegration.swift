@@ -80,17 +80,10 @@ import Foundation
                     // Read before the crash report below is purged: a crash explains the previous run's end.
                     let hasPendingCrashReport = crashReporter.hasPendingCrashReport()
                     // Note: Order here matters, we need to process any pending crash report before enabling the crash reporter
-                    if !disabledByRemoteConfig {
+                    if disabledByRemoteConfig {
+                        dropCrashReports(reporter: crashReporter)
+                    } else {
                         processPendingCrashReportIfNeeded(reporter: crashReporter)
-                    } else if hasPendingCrashReport {
-                        hedgeLog("Autocapture disabled by remote config, purging pending crash report")
-                        crashReporter.purgePendingCrashReport()
-                    }
-                    if disabledByRemoteConfig, let marker = try? JSONSerialization.data(withJSONObject: [
-                        PostHogCrashCustomDataWriter.crashReportsDisabledKey: true,
-                    ]) {
-                        // Before the handler is enabled, so a crash during the rest of startup is dropped too.
-                        crashReporter.customData = marker
                     }
                     enableCrashReporter(reporter: crashReporter)
 
@@ -135,13 +128,7 @@ import Foundation
                         remoteConfigLoadedToken = postHog.remoteConfig?.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in
                             guard let self, let postHog else { return }
                             self.remoteConfigLoadedToken = nil
-                            let enabled = postHog.remoteConfig?.isAutocaptureExceptionsEnabled() != false
-                            if enabled || Self.capturesLowMemoryKills(postHog) {
-                                // Kept for low memory kills while disabled: this run's crash reports are then dropped.
-                                self.crashCustomData?.setCrashReportsDisabled(!enabled)
-                            } else {
-                                postHog.removeIntegration(self)
-                            }
+                            self.applyLiveRemoteConfig(postHog)
                         }
                     }
                 }
@@ -299,6 +286,28 @@ import Foundation
         private func purgeProcessContexts(_ postHog: PostHogSDK) {
             guard let appFolderUrl = postHog.storage?.appFolderUrl else { return }
             try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+        }
+
+        /// Removes the integration if the live config disables exception autocapture, unless it's kept for
+        /// `captureLowMemoryKills`. This run's crash reports are then dropped.
+        private func applyLiveRemoteConfig(_ postHog: PostHogSDK) {
+            let enabled = postHog.remoteConfig?.isAutocaptureExceptionsEnabled() != false
+            if enabled || Self.capturesLowMemoryKills(postHog) {
+                crashCustomData?.setCrashReportsDisabled(!enabled)
+            } else {
+                postHog.removeIntegration(self)
+            }
+        }
+
+        /// For a run kept only for `captureLowMemoryKills` while remote config has exception autocapture off:
+        /// discards the pending crash report, and marks this run's crash reports to be dropped. Called before the
+        /// handler is enabled, so a crash during the rest of startup is dropped too.
+        private func dropCrashReports(reporter: PHPLCrashReporter) {
+            if reporter.hasPendingCrashReport() {
+                hedgeLog("Autocapture disabled by remote config, purging pending crash report")
+                reporter.purgePendingCrashReport()
+            }
+            reporter.customData = try? JSONSerialization.data(withJSONObject: [PostHogCrashCustomDataWriter.crashReportsDisabledKey: true])
         }
 
         private func processPendingCrashReportIfNeeded(reporter: PHPLCrashReporter) {

@@ -249,6 +249,34 @@
     #endif
 
     extension PostHogSurveyIntegration {
+        /// Fills the in-memory survey cache from cached remote config without holding
+        /// `surveyRefreshProcessingLock` during JSON decoding, and rejects the cache write if a live
+        /// `onRemoteConfigLoaded` refresh (or `stop()`) populated the cache or advanced the generation.
+        func fillSurveyCacheFromRemoteConfig(
+            _ remoteConfig: PostHogRemoteConfig,
+            callback: @escaping SurveyCallback
+        ) {
+            let generation = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
+            guard let cachedConfig = remoteConfig.getRemoteConfig() else {
+                return callback([])
+            }
+            let loadedSurveys = decodeSurveys(from: cachedConfig)
+            let eventMap = eventConditionsByName(in: loadedSurveys) { $0.conditions?.events?.values }
+            let cancelMap = eventConditionsByName(in: loadedSurveys) { $0.conditions?.cancelEvents?.values }
+
+            let surveys: [PostHogSurvey]? = surveyRefreshProcessingLock.withLock {
+                if let cached = allSurveysLock.withLock({ self.allSurveys }) {
+                    return cached
+                }
+                guard isCurrentSurveyRefresh(generation) else { return nil }
+                updateSurveyCache(loadedSurveys, events: eventMap, cancelEvents: cancelMap)
+                return loadedSurveys
+            }
+            if let surveys {
+                callback(surveys)
+            }
+        }
+
         func decodeAndSetSurveys(
             remoteConfig: [String: Any]?,
             beforeCacheUpdate: (([PostHogSurvey]) -> Bool)? = nil,
@@ -279,6 +307,9 @@
         }
 
         func decodeSurveys(from remoteConfig: [String: Any]) -> [PostHogSurvey] {
+            #if TESTING
+                testOnDecodeSurveys?()
+            #endif
             guard let surveysJSON = remoteConfig["surveys"] as? [[String: Any]] else {
                 // surveys not json, disabled
                 return []

@@ -30,8 +30,8 @@
         private var storage: PostHogStorage? { progressStore?.storage }
         private var remoteConfig: PostHogRemoteConfig? { postHog?.remoteConfig }
 
-        private var allSurveysLock = NSLock()
-        private var allSurveys: [PostHogSurvey]?
+        var allSurveysLock = NSLock()
+        var allSurveys: [PostHogSurvey]?
 
         var eventsToSurveysLock = NSLock()
         var eventsToSurveys: [String: [(surveyId: String, condition: PostHogEventCondition)]] = [:]
@@ -44,6 +44,9 @@
         var surveyRefreshGeneration = 0
         var surveyAwaitingFeatureFlagsGeneration: Int?
         var surveyFeatureFlagsUnavailable = false
+        #if TESTING
+            var testOnDecodeSurveys: (() -> Void)?
+        #endif
         #if os(iOS)
             var hasActiveSurveyWindow: () -> Bool = { UIApplication.getCurrentWindow() != nil }
             let surveyMatchingLock = NSLock()
@@ -206,7 +209,7 @@
             } else {
                 // Read only the cache: with no network, a request from here would repeat on every trigger. The SDK
                 // loads /config (retrying after a failed first load) and flags, and the subscribers here refresh.
-                decodeAndSetSurveys(remoteConfig: remoteConfig.getRemoteConfig(), callback: callback)
+                fillSurveyCacheFromRemoteConfig(remoteConfig, callback: callback)
             }
         }
 

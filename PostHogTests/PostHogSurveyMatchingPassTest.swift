@@ -143,6 +143,134 @@
             }
         }
 
+        @Test("a cold-cache decode does not overwrite a newer remote config refresh")
+        func coldCacheFillDoesNotOverwriteNewerRefresh() throws {
+            let staleConfig: [String: Any] = [
+                "surveys": [
+                    [
+                        "id": "stale-survey",
+                        "name": "Stale Survey",
+                        "type": "popover",
+                        "start_date": "2025-01-01T00:00:00.000Z",
+                        "questions": [[
+                            "type": "open",
+                            "id": "q1",
+                            "question": "Old?",
+                        ]],
+                    ],
+                    [
+                        "id": "stale-event-survey",
+                        "name": "Stale Event Survey",
+                        "type": "popover",
+                        "start_date": "2025-01-01T00:00:00.000Z",
+                        "questions": [[
+                            "type": "open",
+                            "id": "q1",
+                            "question": "Old event?",
+                        ]],
+                        "conditions": [
+                            "events": ["values": [["name": "old_event"]]],
+                            "cancel_events": ["values": [["name": "old_cancel"]]],
+                        ],
+                    ],
+                ],
+            ]
+            let freshConfig: [String: Any] = [
+                "surveys": [
+                    [
+                        "id": "fresh-survey",
+                        "name": "Fresh Survey",
+                        "type": "popover",
+                        "start_date": "2025-01-01T00:00:00.000Z",
+                        "questions": [[
+                            "type": "open",
+                            "id": "q1",
+                            "question": "New?",
+                        ]],
+                    ],
+                    [
+                        "id": "fresh-event-survey",
+                        "name": "Fresh Event Survey",
+                        "type": "popover",
+                        "start_date": "2025-01-01T00:00:00.000Z",
+                        "questions": [[
+                            "type": "open",
+                            "id": "q1",
+                            "question": "New event?",
+                        ]],
+                        "conditions": [
+                            "events": ["values": [["name": "new_event"]]],
+                            "cancel_events": ["values": [["name": "new_cancel"]]],
+                        ],
+                    ],
+                ],
+            ]
+            let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9090")
+            config._surveys = false
+            config.disableRemoteConfigForTesting = true
+            config.disableReachabilityForTesting = true
+            config.disableQueueTimerForTesting = true
+            config.disableFlushOnBackgroundForTesting = true
+            config.captureApplicationLifecycleEvents = false
+            config.captureScreenViews = false
+            let seedStorage = PostHogStorage(config)
+            seedStorage.reset()
+            seedStorage.setDictionary(forKey: .remoteConfig, contents: staleConfig)
+
+            let postHog = PostHogSDK.with(config)
+            defer {
+                postHog.storage?.remove(key: .remoteConfig)
+                postHog.reset()
+                postHog.close()
+            }
+            postHog.config._surveys = true
+            let remoteConfig = try #require(postHog.remoteConfig)
+
+            PostHogSurveyIntegration.clearInstalls()
+            let integration = PostHogSurveyIntegration()
+            postHog.addIntegration(integration)
+
+            let decodeStarted = DispatchSemaphore(value: 0)
+            let resumeDecode = DispatchSemaphore(value: 0)
+            let passDone = DispatchSemaphore(value: 0)
+            defer { resumeDecode.signal() }
+
+            integration.testOnDecodeSurveys = {
+                integration.testOnDecodeSurveys = nil
+                decodeStarted.signal()
+                _ = resumeDecode.wait(timeout: .now() + 5)
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                integration.getActiveMatchingSurveys { _ in }
+                passDone.signal()
+            }
+
+            try #require(decodeStarted.wait(timeout: .now() + 5) == .success)
+            // Apply newer config B while config A is paused mid-decode.
+            remoteConfig.onRemoteConfigLoaded.invoke(freshConfig)
+            resumeDecode.signal()
+            try #require(passDone.wait(timeout: .now() + 5) == .success)
+
+            var later: [PostHogSurvey] = []
+            integration.getActiveMatchingSurveys { later = $0 }
+            #expect(later.map(\.id) == ["fresh-survey"])
+
+            let (oldEvents, newEvents, oldCancels, newCancels) = integration.eventsToSurveysLock.withLock {
+                (
+                    integration.eventsToSurveys["old_event"]?.map(\.surveyId),
+                    integration.eventsToSurveys["new_event"]?.map(\.surveyId),
+                    integration.cancelEventsToSurveys["old_cancel"]?.map(\.surveyId),
+                    integration.cancelEventsToSurveys["new_cancel"]?.map(\.surveyId)
+                )
+            }
+            #expect(oldEvents == nil)
+            #expect(newEvents == ["fresh-event-survey"])
+            #expect(oldCancels == nil)
+            #expect(newCancels == ["fresh-event-survey"])
+            integration.uninstall(postHog)
+        }
+
         #if os(iOS)
             @MainActor
             private func displayingSDK() -> (PostHogSDK, PostHogSurveyIntegration, SurveyDisplayController) {

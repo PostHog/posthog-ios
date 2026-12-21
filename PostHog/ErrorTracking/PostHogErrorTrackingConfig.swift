@@ -59,6 +59,9 @@ import Foundation
         /// terminations with a stack trace whether or not this is enabled, and the SDK doesn't infer them.
         ///
         /// Requires `autoCapture`. Only iOS and tvOS apps; not app extensions or Mac Catalyst.
+        ///
+        /// This is a local setting only. It works even when exception autocapture is turned off in your
+        /// PostHog project settings; crashes are still not sent then.
         /// Default: `false`.
         @available(watchOS, unavailable, message: "Low memory kill detection is not available on watchOS")
         @available(visionOS, unavailable, message: "Low memory kill detection is not available on visionOS")

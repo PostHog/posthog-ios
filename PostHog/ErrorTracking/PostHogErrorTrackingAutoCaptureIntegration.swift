@@ -31,6 +31,9 @@ import Foundation
         private var processContextStore: PostHogProcessContextStore?
         private var runStateTracker: PostHogRunStateTracker?
         private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
+        /// False when remote config turned exception autocapture off and the integration runs only for
+        /// `captureLowMemoryKills`, a local setting. Crash reports are then dropped, never sent.
+        private var sendsCrashReports = true
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
         #endif
@@ -49,9 +52,8 @@ import Foundation
             let hasRemoteConfig = postHog.remoteConfig?.hasCachedRemoteConfig == true
                 || (postHog.remoteConfig?.hasFetchedRemoteConfig == true
                     && postHog.remoteConfig?.getRemoteConfig() != nil)
-            if hasRemoteConfig,
-               postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
-            {
+            let disabledByRemoteConfig = hasRemoteConfig && postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
+            if disabledByRemoteConfig, !Self.capturesLowMemoryKills(postHog) {
                 // The native handler can't be torn down once enabled, so a crash during a prior
                 // default-on first-launch window may have left a report on disk. Config now says
                 // autocapture is disabled, so purge it rather than let a later re-enable transmit
@@ -78,10 +80,16 @@ import Foundation
                 if let crashReporter = setupCrashReporter() {
                     self.crashReporter = crashReporter
                     self.postHog = postHog
+                    sendsCrashReports = !disabledByRemoteConfig
                     // Read before the crash report below is purged: a crash explains the previous run's end.
                     let hasPendingCrashReport = crashReporter.hasPendingCrashReport()
                     // Note: Order here matters, we need to process any pending crash report before enabling the crash reporter
-                    processPendingCrashReportIfNeeded(reporter: crashReporter)
+                    if sendsCrashReports {
+                        processPendingCrashReportIfNeeded(reporter: crashReporter)
+                    } else if hasPendingCrashReport {
+                        hedgeLog("Autocapture disabled by remote config, purging pending crash report")
+                        crashReporter.purgePendingCrashReport()
+                    }
                     enableCrashReporter(reporter: crashReporter)
 
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
@@ -121,7 +129,11 @@ import Foundation
                         remoteConfigLoadedToken = postHog.remoteConfig?.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in
                             guard let self, let postHog else { return }
                             self.remoteConfigLoadedToken = nil
-                            if postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false {
+                            guard postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false else { return }
+                            if Self.capturesLowMemoryKills(postHog) {
+                                // Keep running for low memory kills. Crash reports from this run are dropped on the next launch.
+                                self.sendsCrashReports = false
+                            } else {
                                 postHog.removeIntegration(self)
                             }
                         }
@@ -225,6 +237,16 @@ import Foundation
             let store = makeStore()
             processContextStore = store
             return store
+        }
+
+        /// Whether low memory kills are inferred in this process. `captureLowMemoryKills` is a local
+        /// setting, so it keeps the integration running when remote config turns exception autocapture off.
+        private static func capturesLowMemoryKills(_ postHog: PostHogSDK) -> Bool {
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                // MetricKit reports these kills instead, and it follows the remote setting.
+                if #available(iOS 27.0, *) { return false }
+            #endif
+            return supportsLowMemoryKillDetection && postHog.config.errorTrackingConfig.captureLowMemoryKills
         }
 
         private static var supportsLowMemoryKillDetection: Bool {

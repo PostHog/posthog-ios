@@ -257,6 +257,33 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
+        #if os(iOS) || os(tvOS)
+            @Test("low memory kills are a local setting: the integration installs when cached remote config disables autocapture")
+            func lowMemoryKillsIgnoreRemoteConfig() async {
+                let token = "test_error_tracking_\(UUID().uuidString)"
+                let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableReachabilityForTesting = true
+                config.errorTrackingConfig.autoCapture = true
+                config.errorTrackingConfig.captureLowMemoryKills = true
+
+                let storage = PostHogStorage(config)
+                defer { storage.reset() }
+                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    // MetricKit reports these kills on iOS 27 and follows the remote setting.
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                #expect((sut.getErrorTrackingIntegration() != nil) == !usesMetricKit)
+            }
+        #endif
+
         @Test("error tracking integration uninstalls when remote config loads with autocapture disabled")
         func errorTrackingUninstallsWhenRemoteConfigDisables() async {
             // Start with no cached config (hasFetchedRemoteConfig=false) → integration installs.

@@ -291,7 +291,8 @@ class PostHogQueue<Record> {
             pauseForBackoff(retryAfter: result.retryAfter)
         }
         payload.completeKeeping(retryIds.union(rewritten.keys), rewritten)
-        if retryIds.isEmpty {
+        // A stopped queue keeps the stripped records for the next setup instead of sending them.
+        if retryIds.isEmpty, !timerLock.withLock({ stopped }) {
             flush()
         }
     }
@@ -738,22 +739,24 @@ class PostHogQueue<Record> {
             // Keep only the first entry per kept id: later entries with that uuid were
             // reported as duplicates (`duplicates_dropped`), which are terminal.
             var keptRecordIds = Set<String>()
-            let delivered = selectedIds.filter { id in
+            var delivered = selectedIds.filter { id in
                 guard let recordId = recordIds[id], keepRecordIds.contains(recordId) else { return true }
                 return !keptRecordIds.insert(recordId).inserted
+            }
+            var deliveredIds = Set(delivered)
+            for id in selectedIds where !deliveredIds.contains(id) {
+                // Sent again unchanged, a record whose stripped copy can't be stored would be refused for
+                // its size again, so its refusal stands.
+                if let recordId = recordIds[id], let data = rewritten[recordId], !self.fileQueue.replace(id: id, with: data) {
+                    delivered.append(id)
+                    deliveredIds.insert(id)
+                }
             }
             if !delivered.isEmpty {
                 self.fileQueue.remove(ids: delivered)
             }
             hedgeLog("Completed \(delivered.count) of \(selectedIds.count) records, keeping the rest for retry.")
-            let deliveredIds = Set(delivered)
-            let keptEntryIds = selectedIds.filter { !deliveredIds.contains($0) }
-            for id in keptEntryIds {
-                if let recordId = recordIds[id], let data = rewritten[recordId] {
-                    self.fileQueue.replace(id: id, with: data)
-                }
-            }
-            finishFlush(keptEntryIds, false)
+            finishFlush(selectedIds.filter { !deliveredIds.contains($0) }, false)
         }, completeRetrying: {
             finishFlush(selectedIds, false)
         }))

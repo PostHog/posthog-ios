@@ -317,6 +317,26 @@ final class PostHogAiEventCapTest {
         #expect(requests(lane).count == 1)
     }
 
+    @Test("keeps the stripped copy of a refused event queued, unsent, when the queue stopped during the upload")
+    func refusedAfterStopIsKeptUnsent() async {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        let server = server
+        server.aiResponseHandler = { request, _ in
+            lane.queue.stop()
+            let uuid = server.parsePostHogEvents(request).first?.uuid.postHogUuidString ?? ""
+            return HTTPStubsResponse(jsonObject: ["results": [uuid: Self.tooBig()]], statusCode: 200, headers: nil)
+        }
+        lane.queue.add(generation(inputBytes: 2000))
+        lane.queue.flush()
+        await waitUntil { !lane.queue.isFlushingForTesting && self.requests(lane).count == 1 }
+        await waitUntil(timeout: 0.3) { false }
+
+        #expect(requests(lane).count == 1)
+        #expect(lane.queue.depth == 1)
+        #expect(storedEvents(lane).allSatisfy { $0.properties["$ai_input"] == nil })
+    }
+
     @Test("doesn't send again an event refused for its size that is still over the limit without its content")
     func refusedStillOverLimitIsDropped() async {
         let lane = makeLane()

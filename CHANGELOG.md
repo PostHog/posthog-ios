@@ -1,5 +1,11 @@
 ## Next
 
+## 4.6.2
+
+### Patch Changes
+
+- e39e63e: Fix a crash in GPU session replay caused by committing `CATransaction`s off the main thread during mirror setup, teardown, and warm-up.
+
 ## 4.6.1
 
 ### Patch Changes

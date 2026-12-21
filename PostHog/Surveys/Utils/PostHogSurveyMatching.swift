@@ -342,10 +342,24 @@
         var canEvaluateSurveyFeatureFlags: Bool {
             guard let remoteConfig = postHog?.remoteConfig else { return false }
             return freshFeatureFlagsLock.withLock {
-                surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable
+                surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable && activeSurveyResets == 0
             } && !remoteConfig.isLoadingFeatureFlags
                 // Checking a flag before any have loaded would read no value and filter out flag-gated surveys.
                 && remoteConfig.getFeatureFlags() != nil
+        }
+
+        func beginSurveyReset() {
+            freshFeatureFlagsLock.withLock {
+                surveyResetGeneration += 1
+                activeSurveyResets += 1
+            }
+        }
+
+        func endSurveyReset() {
+            freshFeatureFlagsLock.withLock {
+                surveyResetGeneration += 1
+                activeSurveyResets = max(0, activeSurveyResets - 1)
+            }
         }
 
         func subscribeToRemoteConfigUpdates() {

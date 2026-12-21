@@ -271,6 +271,59 @@
             integration.uninstall(postHog)
         }
 
+        @Test("a matching pass running between epoch rotation and flag clear cannot match stale flags")
+        func resetGapBlocksStaleFlagEvaluation() async throws {
+            let postHog = getSut(installSurveys: false)
+            defer {
+                server.featureFlags = nil
+                postHog.reset()
+                postHog.close()
+            }
+            postHog.config._surveys = true
+            let storage = try #require(postHog.storage)
+            let remoteConfig = try #require(postHog.remoteConfig)
+            storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["old-user-flag": true])
+            // Warm in-memory flag cache so reset()'s storage.reset() leaves cached flags until remoteConfig.clear().
+            try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
+
+            PostHogSurveyIntegration.clearInstalls()
+            let integration = PostHogSurveyIntegration()
+            postHog.addIntegration(integration)
+            integration.stop()
+            integration.setSurveys([try matchingSurvey("flag-gated", ["linked_flag_key": "old-user-flag"])])
+
+            var matchedDuringResetGap: [PostHogSurvey] = []
+            var hookRan = false
+            integration.testOnCancelPendingSurvey = {
+                integration.testOnCancelPendingSurvey = nil
+                hookRan = true
+                integration.getActiveMatchingSurveys { matchedDuringResetGap = $0 }
+            }
+
+            postHog.reset()
+            #expect(hookRan)
+            #expect(matchedDuringResetGap.isEmpty, "matched previous user's flag-gated survey between epoch rotation and remoteConfig.clear()")
+
+            // After reset() finishes and new flags load, flag-gated matching recovers cleanly.
+            server.featureFlags = ["old-user-flag": true]
+            await withCheckedContinuation { continuation in
+                postHog.reloadFeatureFlags { _ in continuation.resume() }
+            }
+            try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
+            var matchedAfterReset: [PostHogSurvey] = []
+            integration.getActiveMatchingSurveys { matchedAfterReset = $0 }
+            #expect(matchedAfterReset.map(\.id) == ["flag-gated"])
+
+            // Overlapping resets keep flag evaluation blocked until every reset finishes.
+            integration.beginSurveyReset()
+            integration.beginSurveyReset()
+            integration.endSurveyReset()
+            #expect(!integration.canEvaluateSurveyFeatureFlags)
+            integration.endSurveyReset()
+            #expect(integration.canEvaluateSurveyFeatureFlags)
+            integration.uninstall(postHog)
+        }
+
         #if os(iOS)
             @MainActor
             private func displayingSDK() -> (PostHogSDK, PostHogSurveyIntegration, SurveyDisplayController) {
@@ -522,6 +575,57 @@
                 #expect(dispatchLock.withLock { dispatchCount } == 1)
                 integration.showNextSurvey()
                 #expect(dispatchLock.withLock { dispatchCount } == 1)
+            }
+
+            @MainActor
+            @Test("a pass running after epoch rotation and before flag clear does not activate after reset()")
+            func resetGapBeforeFlagClearBlocksActivation() async throws {
+                let (postHog, integration, controller) = displayingSDK()
+                defer {
+                    server.featureFlags = nil
+                    postHog.reset()
+                    postHog.close()
+                }
+                let storage = try #require(postHog.storage)
+                let remoteConfig = try #require(postHog.remoteConfig)
+                storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["old-user-flag": true])
+                try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
+
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("flag-gated", ["linked_flag_key": "old-user-flag"])])
+
+                var pending: [() -> Void] = []
+                integration.runSurveyMatchingPass = { pending.append($0) }
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+
+                var hookRan = false
+                integration.testOnCancelPendingSurvey = {
+                    integration.testOnCancelPendingSurvey = nil
+                    hookRan = true
+                    // Worker runs after storage.reset() rotated the epoch, before remoteConfig.clear() runs.
+                    pending.removeFirst()()
+                }
+
+                postHog.reset()
+                #expect(hookRan)
+                await drainMainQueue()
+                #expect(integration.canShowNextSurvey(), "flag-gated survey matched in reset() gap was activated after reset()")
+                #expect(controller.displayedSurvey == nil)
+
+                // A fresh pass after reset() completes can activate once new flags load.
+                server.featureFlags = ["old-user-flag": true]
+                await withCheckedContinuation { continuation in
+                    postHog.reloadFeatureFlags { _ in continuation.resume() }
+                }
+                try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
+                integration.showNextSurvey()
+                try #require(pending.count == 1)
+                pending.removeFirst()()
+                await drainMainQueue()
+                #expect(!integration.canShowNextSurvey())
+                #expect(controller.displayedSurvey?.id == "flag-gated")
+                integration.uninstall(postHog)
             }
         #endif
     }

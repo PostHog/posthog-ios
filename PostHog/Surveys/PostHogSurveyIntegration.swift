@@ -42,10 +42,13 @@
         let freshFeatureFlagsLock = NSLock()
         let surveyRefreshProcessingLock = NSLock()
         var surveyRefreshGeneration = 0
+        var surveyResetGeneration = 0
+        var activeSurveyResets = 0
         var surveyAwaitingFeatureFlagsGeneration: Int?
         var surveyFeatureFlagsUnavailable = false
         #if TESTING
             var testOnDecodeSurveys: (() -> Void)?
+            var testOnCancelPendingSurvey: (() -> Void)?
         #endif
         #if os(iOS)
             var hasActiveSurveyWindow: () -> Bool = { UIApplication.getCurrentWindow() != nil }
@@ -250,7 +253,9 @@
                 }
                 guard postHog != nil, hasActiveSurveyWindow(), canShowNextSurvey(), beginSurveyMatchingPass() else { return }
 
-                let refreshGeneration = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
+                let (refreshGeneration, resetGeneration) = freshFeatureFlagsLock.withLock {
+                    (surveyRefreshGeneration, surveyResetGeneration)
+                }
                 let inputs = surveyMatchingInputs
                 runSurveyMatchingPass { [weak self] in
                     guard let self else { return }
@@ -260,7 +265,11 @@
                     self.matchActiveSurveys(inputs: inputs) { activeSurveys, stateGeneration in
                         DispatchQueue.main.async { [weak self] in
                             guard let self,
-                                  self.freshFeatureFlagsLock.withLock({ self.surveyRefreshGeneration == refreshGeneration }),
+                                  self.freshFeatureFlagsLock.withLock({
+                                      self.surveyRefreshGeneration == refreshGeneration &&
+                                          self.surveyResetGeneration == resetGeneration &&
+                                          self.activeSurveyResets == 0
+                                  }),
                                   self.hasActiveSurveyWindow(),
                                   self.canShowNextSurvey(),
                                   let survey = activeSurveys.first(where: { candidate in
@@ -780,6 +789,9 @@
         /// Drops a survey that is still waiting out its popup delay, so `reset()` never displays it to the
         /// next user. A survey already on screen is left to its own callbacks, which `reset()` invalidates.
         func cancelPendingSurvey() {
+            #if TESTING
+                testOnCancelPendingSurvey?()
+            #endif
             let cancelled = activeSurveyLock.withLock { () -> Bool in
                 guard activeSurvey != nil, !activeSurveyShown,
                       let generation = activeSurveyGeneration, storage?.isSurveyGenerationCurrent(generation) != true

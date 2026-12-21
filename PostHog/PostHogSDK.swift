@@ -394,6 +394,10 @@ let maxRetryDelay = 30.0
                 startSessionRecordingOnOptIn = config.sessionReplay
             #endif
 
+            #if (os(iOS) || os(macOS) || os(tvOS)) && (!SWIFT_PACKAGE || CrashReporting)
+                PostHogErrorTrackingAutoCaptureIntegration.removeKillDataIfAutoCaptureIsOff(self)
+            #endif
+
             if !config.optOut {
                 // don't install integrations if in opt-out state. They subscribe to lifecycle events after
                 // sessionManager.setup above on purpose: subscribers fire in subscription order, and the

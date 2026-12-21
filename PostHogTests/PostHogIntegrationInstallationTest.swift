@@ -281,12 +281,12 @@ class PostHogIntegrationInstallationTest {
             let contexts: URL
         }
 
-        private func lowMemoryKillsSutWithContext(captureLowMemoryKills: Bool) -> LowMemoryKillsSut {
+        private func lowMemoryKillsSutWithContext(captureLowMemoryKills: Bool, autoCapture: Bool = true) -> LowMemoryKillsSut {
             let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
             config.disableRemoteConfigForTesting = true
             config.disableFlushOnBackgroundForTesting = true
             config.disableReachabilityForTesting = true
-            config.errorTrackingConfig.autoCapture = true
+            config.errorTrackingConfig.autoCapture = autoCapture
             #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
                 config.errorTrackingConfig.captureLowMemoryKills = captureLowMemoryKills
             #endif
@@ -339,6 +339,16 @@ class PostHogIntegrationInstallationTest {
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+            @Test("turning crash autocapture off deletes the saved run state and process contexts")
+            func disablingAutoCaptureDeletesKillData() {
+                let setup = lowMemoryKillsSutWithContext(captureLowMemoryKills: true, autoCapture: false)
+                defer { setup.sut.close() }
+
+                #expect(setup.sut.getErrorTrackingIntegration() == nil)
+                #expect(!FileManager.default.fileExists(atPath: setup.runState.path))
+                #expect(!FileManager.default.fileExists(atPath: setup.contexts.path))
+            }
+
             @Test("turning low memory kills off deletes the saved run state and process contexts")
             func disablingLowMemoryKillsDeletesKillData() throws {
                 var usesMetricKit = false

@@ -316,6 +316,16 @@ import Foundation
             return true
         }
 
+        /// Deletes saved kill data when `autoCapture` is off, since the integration that would clean it up
+        /// doesn't install. Leaves it alone where another process sharing the storage may own it.
+        static func removeKillDataIfAutoCaptureIsOff(_ postHog: PostHogSDK) {
+            guard !postHog.config.errorTrackingConfig.autoCapture, ownsKillData,
+                  let appFolderUrl = postHog.storage?.appFolderUrl
+            else { return }
+            PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+            try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+        }
+
         /// Saved contexts hold identity and event properties, so they go when autocapture is disabled.
         private func purgeProcessContexts(_ postHog: PostHogSDK) {
             guard let appFolderUrl = postHog.storage?.appFolderUrl else { return }

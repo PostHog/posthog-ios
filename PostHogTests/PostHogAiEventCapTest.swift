@@ -317,6 +317,22 @@ final class PostHogAiEventCapTest {
         #expect(requests(lane).count == 1)
     }
 
+    @Test("doesn't send again an event refused for its size that is still over the limit without its content")
+    func refusedStillOverLimitIsDropped() async {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        respond { _, _ in Self.tooBig(limit: 1_000_000) }
+        lane.queue.add(PostHogEvent(
+            event: "$ai_generation", distinctId: "user",
+            properties: ["$ai_input": "prompt", "blob": String(repeating: "b", count: 1_100_000)]
+        ))
+        lane.queue.flush()
+        await waitUntil { lane.queue.depth == 0 }
+        await waitUntil(timeout: 0.3) { false }
+
+        #expect(requests(lane).count == 1)
+    }
+
     @Test("sends the stripped event of a refused one together with an event asked to retry, after the backoff")
     func resendWaitsWithRetryEvent() async throws {
         try await withMockedClock { clock in

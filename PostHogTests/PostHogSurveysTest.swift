@@ -1703,9 +1703,9 @@
 
             @Test("survey targeting flag reads do not emit usage events", arguments: [
                 "linked_flag_key", "targeting_flag_key", "internal_targeting_flag_key", "feature_flag_keys",
-            ], [true, false])
-            func surveyTargetingFlagsDoNotEmitUsageEvents(field: String, enabled: Bool) async throws {
-                let key = "survey-targeting-test"
+            ], [("survey-targeting-test", true), ("survey-targeting-test", false), ("ordinary-flag", true), ("ordinary-flag", false)])
+            func surveyTargetingFlagsDoNotEmitUsageEvents(field: String, flag: (key: String, enabled: Bool)) async throws {
+                let (key, enabled) = flag
                 server.featureFlags?[key] = enabled
                 var survey = try #require(try parseSurveys(activeSurvey).first)
                 if field == "feature_flag_keys" {
@@ -1731,12 +1731,38 @@
                 #expect(!events.contains { $0.event == "$feature_flag_called" })
             }
 
-            @Test("ordinary linked flags retain usage tracking and variant matching", arguments: [
+            @Test("user read after a survey eligibility read still sends one usage event")
+            func userReadAfterSurveyEligibilityReadStillSends() async throws {
+                let key = "linked-flag"
+                postHog.config.sendFeatureFlagEvent = true
+                server.featureFlags?[key] = true
+                var survey = try #require(try parseSurveys(activeSurvey).first)
+                survey["linked_flag_key"] = key
+                let sut = getSut(surveys: [])
+                sut.updateSurveyCache(sut.decodeSurveys(from: ["surveys": [survey]]), events: [:])
+                await withCheckedContinuation { continuation in
+                    postHog.remoteConfig?.reloadFeatureFlags { _ in continuation.resume() }
+                }
+                server.reset(batchCount: 1)
+
+                let matched: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                    sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                }
+                #expect(matched.map(\.id) == ["active_id"])
+                #expect(postHog.isFeatureEnabled(key))
+                postHog.flush()
+                let events = try await getServerEvents(server)
+                let flagEvents = events.filter { $0.event == "$feature_flag_called" }
+                #expect(flagEvents.count == 1)
+                #expect(flagEvents.first?.properties["$feature_flag"] as? String == key)
+            }
+
+            @Test("linked flags emit no usage events but keep variant matching", arguments: [
                 ("linked-flag", "blue", "blue", true),
                 ("linked-flag", "blue", "red", false),
                 ("my-survey-targeting-flag", "blue", "blue", true),
             ], [true, false])
-            func linkedFlagsRetainUsageTracking(
+            func linkedFlagsEmitNoUsageEventsButKeepVariantMatching(
                 flag: (key: String, value: String, variant: String, matches: Bool),
                 sendEvents: Bool
             ) async throws {
@@ -1759,12 +1785,8 @@
                 postHog.capture("survey-check-complete")
                 postHog.flush()
                 let events = try await getServerEvents(server)
-                let flagEvents = events.filter { $0.event == "$feature_flag_called" }
-                #expect(flagEvents.count == (sendEvents ? 1 : 0))
-                if sendEvents {
-                    #expect(flagEvents.first?.properties["$feature_flag"] as? String == flag.key)
-                    #expect(flagEvents.first?.properties["$feature_flag_response"] as? String == flag.value)
-                }
+                #expect(events.contains { $0.event == "survey-check-complete" })
+                #expect(!events.contains { $0.event == "$feature_flag_called" })
             }
 
             @Test("returns only surveys with enabled feature flags")

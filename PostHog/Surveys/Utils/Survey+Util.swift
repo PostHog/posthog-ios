@@ -290,10 +290,15 @@
     }
 
     extension Color {
-        func getContrastingTextColor() -> Color {
+        /// Black or white, whichever reads best on this color when drawn in `colorScheme`.
+        /// Dynamic colors resolve against `colorScheme`, not `UITraitCollection.current`,
+        /// which is the device style rather than the (forced light) style the survey is drawn in.
+        func getContrastingTextColor(in colorScheme: ColorScheme) -> Color {
             var r, g, b, a: CGFloat
             (r, g, b, a) = (0, 0, 0, 0)
-            UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a)
+            UIColor(self)
+                .resolvedColor(with: UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light))
+                .getRed(&r, green: &g, blue: &b, alpha: &a)
             let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
             return luminance < 0.6 ? .white : .black
         }

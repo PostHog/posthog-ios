@@ -24,10 +24,12 @@ struct PostHogReplayBatchBoundaryTest {
         }
     }
 
-    private func event(_ name: String, session: String = "a", identity: String = "anonymous") -> PostHogEvent {
+    private func event(_ name: String, session: String = "a", identity: String = "anonymous",
+                       bytes: Int = 0) -> PostHogEvent
+    {
         PostHogEvent(event: "$snapshot", distinctId: identity, properties: [
             "$session_id": session,
-            "$snapshot_data": [["type": 2, "data": ["marker": name]]],
+            "$snapshot_data": [["type": 2, "data": ["marker": name, "blob": String(repeating: "x", count: bytes)]]],
             "marker": name,
         ])
     }
@@ -51,6 +53,7 @@ struct PostHogReplayBatchBoundaryTest {
             decode: endpoint.decode,
             describe: endpoint.describe,
             canBatchTogether: endpoint.canBatchTogether,
+            maxBatchBytes: endpoint.maxBatchBytes,
             send: sender.send,
             isRetriableStatusCode: endpoint.isRetriableStatusCode
         )
@@ -280,6 +283,42 @@ struct PostHogReplayBatchBoundaryTest {
         for (index, size) in [2, 2, 1].enumerated() {
             try await flush(queue, sender, count: index + 1)
             #expect(sender.batches[index].count == size)
+            sender.complete(index, status: 200)
+        }
+        #expect(queue.depth == 0)
+    }
+
+    @Test("Snapshots split at session boundaries and at the byte limit in the same window")
+    func respectsByteLimit() async throws {
+        let sender = Sender()
+        let queue = queue(config(), sender)
+        defer { queue.clear() }
+        // Two of these fit under the limit, three do not.
+        let third = snapshotMaxBatchBytes / 3
+        let events = [event("1", bytes: third), event("2", session: "b", bytes: third),
+                      event("3", session: "b", bytes: third), event("4", session: "b", bytes: third)]
+        events.forEach { queue.add($0) }
+        let expected = [[events[0]], [events[1], events[2]], [events[3]]]
+        for (index, batch) in expected.enumerated() {
+            // A no-op while a request is in flight; otherwise starts the next window.
+            try await flush(queue, sender, count: index + 1)
+            #expect(sender.batches[index].map(\.uuid) == batch.map(\.uuid))
+            sender.complete(index, status: 200)
+        }
+        #expect(queue.depth == 0)
+    }
+
+    @Test("A snapshot over the byte limit is sent alone, not dropped or stuck")
+    func oversizedSnapshotGoesAlone() async throws {
+        let sender = Sender()
+        let queue = queue(config(), sender)
+        defer { queue.clear() }
+        let events = [event("before"), event("oversized", bytes: snapshotMaxBatchBytes + 1), event("after")]
+        events.forEach { queue.add($0) }
+        for (index, expected) in events.enumerated() {
+            // A no-op while a request is in flight; otherwise starts the next window.
+            try await flush(queue, sender, count: index + 1)
+            #expect(sender.batches[index].map(\.uuid) == [expected.uuid])
             sender.complete(index, status: 200)
         }
         #expect(queue.depth == 0)

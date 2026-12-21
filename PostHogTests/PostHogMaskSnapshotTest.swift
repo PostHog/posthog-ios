@@ -120,6 +120,36 @@
             try await verify(.gpu, gpuScenarios) { try await capture.gpuComposite(for: $0) }
         }
 
+        @Test("the mask walk's cached class kinds equal the uncached ones for every view in the scenarios")
+        func cachedClassKindsMatchUncached() {
+            let capture = Self.capture
+            var viewCount = 0
+            var mismatches: [String] = []
+            for scenario in gpuScenarios {
+                let result = capture.classKindMismatches(for: scenario)
+                viewCount += result.views
+                mismatches += result.mismatches.map { "case \(scenario.id): \($0)" }
+            }
+            #expect(viewCount > 0)
+            #expect(mismatches.isEmpty, "\(mismatches.joined(separator: "\n"))")
+        }
+
+        @Test("the mask walk's replay of the GPU mirror's views masks what the live walk masks, in order, in every scenario")
+        func replayedMasksMatchLive() async throws {
+            let capture = Self.capture
+            var replays = 0
+            var mismatches: [String] = []
+            for scenario in gpuScenarios {
+                let result = try await capture.replayedAndLiveOwners(for: scenario)
+                replays += result.replays
+                if result.replay != result.live {
+                    mismatches.append("case \(scenario.id): replay \(result.replay.count) regions, live \(result.live.count)")
+                }
+            }
+            #expect(replays > 0)
+            #expect(mismatches.isEmpty, "\(mismatches.joined(separator: "\n"))")
+        }
+
         private func record(_ set: GoldenSet, _ scenarios: [Scenario],
                             render: (Scenario) async throws -> UIImage) async throws
         {
@@ -642,6 +672,44 @@
                 let rects = integration.collectMaskableRects(in: window) ?? []
                 let masked = RRScreenshotFrame.maskImage(original, maskableWidgets: rects) ?? original
                 return compose(scenario, original: original, masked: masked)
+            }
+
+            /// Hosts `scenario`, walks it once to fill the class kind cache, then compares each view's cached kinds with
+            /// the uncached ones.
+            func classKindMismatches(for scenario: Scenario) -> (views: Int, mismatches: [String]) {
+                let (window, _) = host(scenario)
+                defer {
+                    window.rootViewController = nil
+                    window.isHidden = true
+                }
+                _ = integration.collectMaskableRects(in: window)
+                return (phAllViews(in: window).count, phMaskWalkKindMismatches(in: window, integration: integration))
+            }
+
+            /// Hosts `scenario`, builds a GPU frame of it, and collects its masks from the frame's view records, then live.
+            func replayedAndLiveOwners(for scenario: Scenario) async throws -> (replays: Int, replay: [ObjectIdentifier], live: [ObjectIdentifier]) {
+                let (window, controller) = host(scenario)
+                defer {
+                    window.rootViewController = nil
+                    window.isHidden = true
+                }
+                if scenario.presents {
+                    await waitUntil { controller.presentedViewController.map { $0.transitionCoordinator == nil } ?? false }
+                }
+                let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+                window.layoutIfNeeded()
+                CATransaction.flush()
+                let frame = try #require(mirror.build(window: window, scale: 1))
+                defer { frame.release() }
+                let replays = PostHogReplayIntegration.ViewReplay.replaysForTesting
+                let replay = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                              containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                              layerCandidates: frame.layerCandidates, viewRecords: frame.viewRecords) ?? []
+                let replayed = PostHogReplayIntegration.ViewReplay.replaysForTesting - replays
+                let live = integration.collectMaskedRegions(in: window, culledLayers: frame.culledLayers, portalSources: frame.portalSources,
+                                                            containsAppDefinedLayer: frame.containsAppDefinedLayer,
+                                                            layerCandidates: frame.layerCandidates) ?? []
+                return (replayed, replay.map(\.owner), live.map(\.owner))
             }
 
             /// The frame the GPU path uploads (inline masks baked in, then the rect backstop) beside the original.

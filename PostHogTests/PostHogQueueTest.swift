@@ -465,6 +465,62 @@ final class PostHogQueueTest {
         sut.clear()
     }
 
+    /// Five encoded records, each about 0.4 of the returned batch byte limit: two fit in a request, three don't.
+    private func largeRecords() throws -> (records: [Data], maxBatchBytes: Int) {
+        let records = try (0 ..< 5).map { i in
+            let event = PostHogEvent(event: "large\(i)", distinctId: "distinctId", properties: ["blob": String(repeating: "x", count: 400)])
+            return try #require(toJSONData(event.toJSON(droppingNullProperties: true)))
+        }
+        return (records, records.map(\.count).max()! * 5 / 2)
+    }
+
+    @Test("one flush sends its whole window as several byte-limited requests")
+    func oneFlushDrainsItsWindowInByteLimitedRequests() async throws {
+        let sender = ControlledBatchSender()
+        let (records, maxBatchBytes) = try largeRecords()
+        let sut = getSut(flushAt: 100, sender: sender, maxBatchBytes: maxBatchBytes)
+        // Added straight to the file queue, so the byte threshold doesn't start a flush.
+        records.forEach { sut.fileQueue.add($0) }
+
+        sut.flush()
+        await expectEventually({ sender.requestCount }, 1)
+        // Added after the flush started, so it belongs to a later flush.
+        sut.fileQueue.add(records[0])
+
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sender.requestCount }, 2)
+        sender.completeRequest(at: 1, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sender.requestCount }, 3)
+        sender.completeRequest(at: 2, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sut.isFlushingForTesting }, false)
+
+        #expect(sender.batches.map { $0.map(\.event) } == [["large0", "large1"], ["large2", "large3"], ["large4"]])
+        #expect(sender.requestCount == 3)
+        #expect(sut.depth == 1)
+
+        sut.clear()
+    }
+
+    @Test("a failed request stops draining the window and keeps the rest")
+    func failedRequestStopsDrainingTheWindow() async throws {
+        let sender = ControlledBatchSender()
+        let (records, maxBatchBytes) = try largeRecords()
+        let sut = getSut(flushAt: 100, sender: sender, maxBatchBytes: maxBatchBytes)
+        records.forEach { sut.fileQueue.add($0) }
+
+        sut.flush()
+        await expectEventually({ sender.requestCount }, 1)
+        sender.completeRequest(at: 0, with: PostHogUploadInfo(statusCode: 200, error: nil))
+        await expectEventually({ sender.requestCount }, 2)
+        sender.completeRequest(at: 1, with: PostHogUploadInfo(statusCode: 500, error: nil))
+        await expectEventually({ sut.isFlushingForTesting }, false)
+
+        #expect(sender.requestCount == 2)
+        #expect(sut.depth == 3)
+
+        sut.clear()
+    }
+
     @Test("add item to queue and rotate queue")
     func addItemToQueueAndRotateQueue() throws {
         let sut = getSut(flushAt: 3, maxQueueSize: 2)

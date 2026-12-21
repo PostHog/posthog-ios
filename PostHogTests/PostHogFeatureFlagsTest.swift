@@ -1360,8 +1360,8 @@ enum PostHogFeatureFlagsTest {
                 }
             }
 
-            @Test("reports the replay linked flag on the first flags load after opt in")
-            func reportsLinkedFlagOnFlagsLoadAfterOptIn() async throws {
+            @Test("sends no event for the replay linked flag on the first flags load after opt in")
+            func sendsNoLinkedFlagEventOnFlagsLoadAfterOptIn() async throws {
                 // reset() keeps .remoteConfig and this suite shares one storage, so don't leak the linked flag.
                 defer { PostHogStorage(config).remove(key: .remoteConfig) }
                 let sut = launchOptedOutWithLinkedFlag()
@@ -1378,7 +1378,7 @@ enum PostHogFeatureFlagsTest {
                 let calls = events.filter {
                     $0.event == "$feature_flag_called" && $0.properties["$feature_flag"] as? String == "bool-value"
                 }
-                #expect(calls.count == 1)
+                #expect(calls.isEmpty)
                 sut.close()
             }
         #endif

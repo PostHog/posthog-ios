@@ -127,13 +127,14 @@
 
     private struct SurveyDismissButton: View {
         @Environment(\.surveyAppearance) private var appearance
+        @Environment(\.colorScheme) private var colorScheme
         let action: () -> Void
 
         var body: some View {
             Button(action: action) {
                 Image(systemName: "xmark")
                     .font(.body)
-                    .foregroundColor(appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor())
+                    .foregroundColor(appearance.textColor ?? appearance.backgroundColor.getContrastingTextColor(in: colorScheme))
             }
             .buttonStyle(.borderless)
             .accessibilityIdentifier("posthog.survey.dismiss")
@@ -297,8 +298,8 @@
         /// Computed input text color matching JS SDK behavior:
         /// - Use user-provided inputTextColor if set
         /// - Otherwise auto-contrast from effectiveInputBackground
-        var effectiveInputTextColor: Color {
-            inputTextColor ?? effectiveInputBackground.getContrastingTextColor()
+        func effectiveInputTextColor(in colorScheme: ColorScheme) -> Color {
+            inputTextColor ?? effectiveInputBackground.getContrastingTextColor(in: colorScheme)
         }
     }
 

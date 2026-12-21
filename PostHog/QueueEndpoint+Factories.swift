@@ -25,6 +25,10 @@ func isCaptureV1RetriableStatusCode(_ code: Int) -> Bool {
 /// Soft request size for the capture V1 analytics and AI endpoints, matching
 /// the other PostHog SDKs and well under capture V1's 10 MiB request limit.
 let captureV1MaxBatchBytes = 5 * 1024 * 1024
+/// Soft request size for the `/s` replay endpoint, matching posthog-js's 0.9 MiB
+/// replay buffer. Measured on the uncompressed JSON, since capture checks the
+/// request size after decompression.
+let snapshotMaxBatchBytes = Int(0.9 * 1024 * 1024)
 /// Disk budget for queued AI events; the oldest are dropped first.
 let aiMaxQueueBytes = 50 * 1024 * 1024
 
@@ -85,6 +89,7 @@ extension QueueEndpoint where Record == PostHogEvent {
     }
 
     /// `/snapshot` endpoint for session-replay snapshots.
+    /// Batches by bytes as well as count, since screenshots are large.
     static func snapshot(api: PostHogApi) -> QueueEndpoint<PostHogEvent> {
         QueueEndpoint<PostHogEvent>(
             storageKey: .replayQeueue,
@@ -104,6 +109,8 @@ extension QueueEndpoint where Record == PostHogEvent {
                 first.distinctId == next.distinctId
                     && (first.properties["$session_id"] as? String) == (next.properties["$session_id"] as? String)
             },
+            // No `maxRecordBytes`: a snapshot over the limit is still sent, alone.
+            maxBatchBytes: snapshotMaxBatchBytes,
             send: { events, completion in
                 api.snapshot(events: events, completion: completion)
             },

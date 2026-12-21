@@ -154,10 +154,15 @@ let maxRetryDelay = 30.0
             set { setupLock.withLock { _replayIntegration = newValue } }
         }
 
-        /// Adds replay plugin records to the next batched `$snapshot`. Dropped when replay isn't installed.
+        /// Sends replay plugin records as a `$snapshot` now, with any touches still batched. Dropped when replay
+        /// isn't installed.
         func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }
+
+        /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
+        /// autocapture integration subscribes to keep them in the crash report, so a crash before the send doesn't lose them.
+        let onPendingReplayTouchesChanged = PostHogMulticastCallback<[String: Any]?>()
 
         /// Whether `optIn()` starts session replay: whether the app wants it, from `config.sessionReplay`
         /// and the app's last `startSessionRecording()`/`stopSessionRecording()` while opted in, so consent
@@ -244,14 +249,12 @@ let maxRetryDelay = 30.0
             // available for flag requests. Seeded from the anonymous ID on first init.
             _ = config.storageManager?.getDeviceId()
 
-            let theRemoteConfig = PostHogRemoteConfig(config, theStorage, api, { [weak self] in
+            let theRemoteConfig = PostHogRemoteConfig(config, theStorage, api) { [weak self] in
                 self?.getDefaultPersonProperties() ?? [:]
-            }, { [weak self] flagKey, flagValue in
-                self?.reportFeatureFlagCalled(flagKey: flagKey, flagValue: flagValue)
-            }, currentSessionId: { [weak self] in
+            } currentSessionId: { [weak self] in
                 // Read-only: takes only the session manager's lock and never rotates.
                 self?.sessionManager.getSessionId(readOnly: true)
-            })
+            }
             remoteConfig = theRemoteConfig
 
             #if !os(watchOS)
@@ -2039,7 +2042,8 @@ let maxRetryDelay = 30.0
         skipBuildProperties: Bool = false,
         propertyAllowlist: Set<String>? = nil,
         deduplicatePersonProperties: Bool = false,
-        aiLane: Bool = false
+        aiLane: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> String? {
         let buildSetup = currentSetupGeneration()
         guard let prepared = prepareCaptureEvent(
@@ -2063,7 +2067,8 @@ let maxRetryDelay = 30.0
             hedgeLog("PostHog event \(event) was built before the SDK was closed or set up again, so it was dropped")
             return nil
         }
-        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties)?
+        return finishCaptureEvent(prepared, aiLane: aiLane, queues: queues, deduplicatePersonProperties: deduplicatePersonProperties,
+                                  bypassReplayBuffer: bypassReplayBuffer)?
             .uuid.postHogUuidString
     }
 
@@ -2212,7 +2217,8 @@ let maxRetryDelay = 30.0
         _ prepared: PostHogEvent,
         aiLane: Bool,
         queues: CaptureQueues,
-        deduplicatePersonProperties: Bool = false
+        deduplicatePersonProperties: Bool = false,
+        bypassReplayBuffer: Bool = false
     ) -> PostHogEvent? {
         guard let queue = queues.lane else {
             releaseClaimIfCarried(prepared)
@@ -2251,7 +2257,7 @@ let maxRetryDelay = 30.0
         // Session Replay has its own queue
         if isSnapshotEvent {
             releaseClaimIfCarried(posthogEvent)
-            queues.replay?.add(posthogEvent)
+            queues.replay?.add(posthogEvent, bypassBuffer: bypassReplayBuffer)
             onEventCaptured.invoke(posthogEvent)
             return queues.replay == nil ? nil : posthogEvent
         }
@@ -3793,6 +3799,11 @@ let maxRetryDelay = 30.0
         }
     }
 
+    /// Whether `setup` has completed, without logging when it hasn't.
+    var isSetUp: Bool {
+        setupLock.withLock { enabled }
+    }
+
     private func isEnabled() -> Bool {
         let enabled = setupLock.withLock { self.enabled }
         if !enabled {
@@ -4178,6 +4189,17 @@ let maxRetryDelay = 30.0
                 remote: PostHogRemoteMasking.parse(from: remoteConfig?.getRemoteConfig())
             )
             return ["maskAllTextInputs": resolved.maskAllTextInputs, "maskAllImages": resolved.maskAllImages]
+        }
+
+        /// Whether the project's remote config enables network timing capture for session replay
+        /// (`capturePerformance.network_timing`). First-party wrappers that record network samples
+        /// themselves read this, because they turn `captureNetworkTelemetry` off and so install no
+        /// network plugin. Does not read the local `captureNetworkTelemetry` flag.
+        /// Returns false when no remote config is cached.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkTimingEnabledRemotely() -> Bool {
+            PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig?.getRemoteConfig())
         }
 
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers
@@ -4635,6 +4657,9 @@ let maxRetryDelay = 30.0
             guard !installedIntegrations.contains(where: { ObjectIdentifier($0) == id }) else { return }
             guard case .installed = integration.install(self) else { return }
             installedIntegrations.append(integration)
+            // Give it the current crash context and steps, as setup() and optIn() do after installing
+            notifyContextDidChange()
+            notifyExceptionStepsDidChange()
             hedgeLog("Integration \(type(of: integration)) added")
         }
     }

@@ -77,6 +77,10 @@ A custom keyboard can only send events when it has [Open Access](https://develop
 
 The SDK doesn't collect the IDFA. It has had no references to Apple's AdSupport framework since 1.2.0, so it doesn't trip App Store static analysis.
 
+## App Store privacy details
+
+Releasing on the App Store? See [what the store asks for](https://posthog.com/docs/session-replay/mobile#app-store-and-google-play-requirements), including which data types to declare for PostHog.
+
 ## Older versions
 
 This page covers 4.x.x. If your app is on 3.x.x, check which version you have installed:

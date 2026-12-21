@@ -65,11 +65,10 @@
         ) async throws {
             // A turn's first model call ends with its prompt; later calls in a tool loop end with
             // tool output.
-            model.tracker.callStarted()
+            var firstCallPrompt: String?
+            if let last = request.transcript.last, case .prompt = last { firstCallPrompt = last.id }
+            model.tracker.callStarted(promptId: firstCallPrompt)
             defer { model.tracker.callFinished() }
-            if let last = request.transcript.last, case .prompt = last {
-                model.tracker.turnStarted(promptId: last.id)
-            }
             do {
                 try await base.respond(to: request, model: model.base, streamingInto: channel)
             } catch {

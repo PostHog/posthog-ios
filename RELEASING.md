@@ -33,7 +33,7 @@ When the PR is merged to `main`, the release workflow will automatically:
    - Apply changesets and bump the version (in `package.json` and `PostHogVersion.swift`)
    - Update the `CHANGELOG.md`
    - Commit the version bump to `main`
-   - Create a git tag and GitHub release
+   - Use the same Releaser GitHub App to push an annotated tag at that exact commit and create the GitHub release, without a second approval
 
 Swift Package Manager reads the version from the git tag, so the tag is the release. posthog-ios 4.x.x is distributed only through Swift Package Manager. See [CocoaPods](#cocoapods).
 
@@ -75,6 +75,11 @@ If the release workflow fails with "No changesets found", ensure your PR include
 Make sure the PR includes a changeset file and was merged to `main`, or trigger the workflow manually from the Actions tab.
 
 ### Failed or cancelled release
+
+Once **Commit version bump** succeeds, **do not re-run the version bump**. The commit consumed the changesets on `main`. A rerun could pick up a later change and skip the version you are trying to release.
+
+- **Version bump landed on main:** Check the remote tag against the SHA from **Commit version bump**. If the tag is missing, have a maintainer review a one-off recovery workflow that runs under the `Release` environment and uses the Releaser App to push the annotated version tag at that exact SHA, not the current tip of `main`. If the tag points elsewhere, stop and investigate rather than moving it.
+- **SwiftPM tag published:** The version is already available to SwiftPM. If the GitHub release is missing, create it from the existing tag using the changelog at that commit.
 
 The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. The workflow also alerts if the GitHub release exists but the released Slack notification was skipped. Once the GitHub/SPM release exists, alerts describe follow-up problems rather than claiming the release failed. It only acts on runs that a push or a manual dispatch started in this repository.
 

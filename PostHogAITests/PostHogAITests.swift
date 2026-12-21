@@ -570,12 +570,117 @@
             tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
             // The next turn fails before the tracker has caught up with this one.
             tracker.recordError(ProviderRefused(), promptId: "later-prompt")
+            tracker.waitForQueuedWork()
             tokens.input = 5
             tracker.update(responding: false, entries: [first, answer], tokens: tokens, now: .now)
 
             let generation = try await events.wait(for: "$ai_generation")
             #expect(generation["$ai_is_error"] == nil)
             #expect(generation["$ai_error"] == nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A failed turn closed by a late next prompt keeps its input and error")
+        func failedTurnClosedByLateNextPrompt() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            func prompt(_ text: String) -> Transcript.Entry {
+                .prompt(Transcript.Prompt(segments: [.text(.init(content: text))]))
+            }
+            let first = prompt("Hi")
+            let second = prompt("Second")
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "It is fine."))]))
+            var tokens = PostHogAITracker.TokenCounts()
+            tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
+            tracker.recordError(ProviderRefused(), promptId: first.id)
+            tracker.waitForQueuedWork()
+            // The framework rolls the failed turn back; the session change is reported late, with the next prompt.
+            tracker.update(responding: true, entries: [], tokens: tokens, now: .now)
+            tracker.update(responding: true, entries: [second], tokens: tokens, now: .now)
+            tokens.input = 5
+            tracker.update(responding: false, entries: [second, answer], tokens: tokens, now: .now)
+
+            let all = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(all.count == 2)
+            let failed = try #require(all.first { ($0["$ai_is_error"] as? Bool) == true })
+            #expect((failed["$ai_input"] as? [[String: Any]])?.compactMap { $0["content"] as? String } == ["Hi"])
+            #expect(failed["$ai_error"] != nil)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A failed turn replaced by the next prompt in one update keeps its input and error")
+        func failedTurnReplacedByNextPromptInOneUpdate() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            func prompt(_ text: String) -> Transcript.Entry {
+                .prompt(Transcript.Prompt(segments: [.text(.init(content: text))]))
+            }
+            func inputs(_ event: [String: Any]) -> [String]? {
+                (event["$ai_input"] as? [[String: Any]])?.compactMap { $0["content"] as? String }
+            }
+            let first = prompt("Hi")
+            let second = prompt("Second")
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "It is fine."))]))
+            var tokens = PostHogAITracker.TokenCounts()
+            tracker.update(responding: true, entries: [first], tokens: tokens, now: .now)
+            tracker.recordError(ProviderRefused(), promptId: first.id)
+            tracker.waitForQueuedWork()
+            tracker.update(responding: true, entries: [second], tokens: tokens, now: .now)
+            tokens.input = 5
+            tracker.update(responding: false, entries: [second, answer], tokens: tokens, now: .now)
+
+            let all = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(all.count == 2)
+            let failed = try #require(all.first { ($0["$ai_is_error"] as? Bool) == true })
+            #expect(inputs(failed) == ["Hi"])
+            #expect(failed["$ai_error"] != nil)
+            let succeeded = try #require(all.first { $0["$ai_is_error"] == nil })
+            #expect(inputs(succeeded) == ["Second"])
+            #expect(succeeded["$ai_input_tokens"] as? Int == 5)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A failed turn that called a tool keeps its tool span when a late next prompt closes it")
+        func failedToolTurnClosedByLateNextPrompt() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let source = LanguageModelSession(model: FakeModel(), tools: [Temperature()])
+            _ = try await source.respond(to: "Temperature in Lisbon?")
+            let transcript = Array(source.transcript)
+            let promptIndex = try #require(transcript.firstIndex { if case .prompt = $0 { true } else { false } })
+            let prefix = Array(transcript[..<promptIndex])
+            let firstTurn = transcript[promptIndex...].filter { if case .response = $0 { false } else { true } }
+            #expect(firstTurn.count == 3)
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            let second = Transcript.Entry.prompt(Transcript.Prompt(segments: [.text(.init(content: "Second"))]))
+            let answer = Transcript.Entry.response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "It is fine."))]))
+            var tokens = PostHogAITracker.TokenCounts()
+            for count in 1 ... firstTurn.count {
+                tracker.update(responding: true, entries: prefix + firstTurn[..<count], tokens: tokens, now: .now)
+            }
+            tracker.recordError(ProviderRefused(), promptId: transcript[promptIndex].id)
+            tracker.waitForQueuedWork()
+            tracker.update(responding: true, entries: prefix, tokens: tokens, now: .now)
+            tracker.update(responding: true, entries: prefix + [second], tokens: tokens, now: .now)
+            tokens.input = 5
+            tracker.update(responding: false, entries: prefix + [second, answer], tokens: tokens, now: .now)
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            let spans = try await events.wait(for: "$ai_span", count: 1)
+            #expect(generations.count == 2)
+            let failed = try #require(generations.first { ($0["$ai_is_error"] as? Bool) == true })
+            #expect(failed["$ai_tools_called"] as? String == "getTemperature")
+            #expect(failed["$ai_error"] != nil)
+            #expect(spans.count == 1)
+            #expect(spans.first?["$ai_parent_id"] as? String == failed["$ai_span_id"] as? String)
+            #expect(spans.first?["$ai_output_state"] as? String == "21")
+            let succeeded = try #require(generations.first { $0["$ai_is_error"] == nil })
+            #expect(succeeded["$ai_tools_called"] == nil)
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
@@ -646,7 +751,58 @@
             #expect(PostHogAITracker.privateErrorSummary(error) == expected)
         }
 
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("Back-to-back turns keep their own tokens and messages when the session's changes are reported too late")
+        func turnsWithLateReports() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = makeSessionWithoutReports(tools: [Temperature()], sdk: sdk)
+
+            _ = try await session.respond(to: "Temperature in Lisbon?")
+            _ = try await session.respond(to: "And Porto?")
+
+            let generations = try await events.wait(for: "$ai_generation", count: 2)
+            #expect(generations.map { $0["$ai_input_tokens"] as? Int } == [52, 12])
+            #expect(generations.map { $0["$ai_output_tokens"] as? Int } == [9, 3])
+            let lastInput = generations.map { ($0["$ai_input"] as? [[String: Any]])?.last?["content"] as? String }
+            #expect(lastInput == ["Temperature in Lisbon?", "And Porto?"])
+            #expect(generations.allSatisfy { $0["$ai_is_error"] == nil })
+            #expect(events.all(named: "$ai_span").count == 1)
+        }
+
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        @Test("A tool that fails at once is captured when the session's changes are reported too late")
+        func toolErrorWithLateReports() async throws {
+            let (sdk, events) = makeSDK()
+            defer { sdk.close() }
+            let session = makeSessionWithoutReports(tools: [BrokenTemperature()], sdk: sdk)
+
+            await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Temperature in Lisbon?")
+            }
+
+            let generation = try await events.wait(for: "$ai_generation")
+            #expect(generation["$ai_is_error"] as? Bool == true)
+            #expect(generation["$ai_input_tokens"] as? Int == 40)
+            #expect((generation["$ai_input"] as? [[String: Any]])?.last?["content"] as? String == "Temperature in Lisbon?")
+            let span = try await events.wait(for: "$ai_span")
+            #expect(span["$ai_span_name"] as? String == "getTemperature")
+            #expect(span["$ai_is_error"] as? Bool == true)
+            #expect(span["$ai_parent_id"] as? String == generation["$ai_span_id"] as? String)
+        }
+
         // MARK: - Helpers
+
+        /// A tracked session whose tracker never gets the framework's change reports, the worst case
+        /// of them coming late.
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        private func makeSessionWithoutReports(tools: [any Tool], sdk: PostHogSDK) -> LanguageModelSession {
+            let tracker = PostHogAITracker(model: FakeModel(), postHog: sdk, privacyMode: false, properties: nil,
+                                           sessionId: nil, modelOverride: nil, providerOverride: nil)
+            let session = LanguageModelSession(model: TrackedModel(base: FakeModel(), tracker: tracker), tools: tools)
+            tracker.begin(session)
+            return session
+        }
 
         final class Recorder<Value>: @unchecked Sendable {
             private let lock = NSLock()

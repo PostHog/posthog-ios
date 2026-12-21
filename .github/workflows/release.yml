@@ -121,7 +121,7 @@ jobs:
         run: echo "::warning::The SDK reference didn't regenerate. Run generate-references.yml to retry."
 
   version-bump:
-    name: Bump version and commit to main
+    name: Bump version and publish release
     needs: [check-changesets, notify-approval-needed, update-references]
     runs-on: ubuntu-latest
     # Use `always()` to ensure the job runs even if notify-approval-needed or update-references fails
@@ -130,8 +130,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      committed: ${{ steps.commit-version-bump.outputs.commit-hash != '' }}
-      new-version: ${{ steps.apply-changesets.outputs.new-version }}
+      released: ${{ steps.create-release.outcome == 'success' }}
     steps:
       - name: Notify Slack - Approved
         continue-on-error: true
@@ -143,19 +142,12 @@ jobs:
           message: '✅ Release approved! Version bump in progress...'
           emoji_reaction: 'white_check_mark'
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_PRIVATE_KEY }}
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ steps.releaser.outputs.token }}
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -201,6 +193,15 @@ jobs:
             echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Mint the token after install and build steps so dependency code never runs while it exists.
+      - name: Get GitHub App token
+        id: releaser
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_IOS_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Commit version bump
         id: commit-version-bump
         if: steps.check-changes.outputs.committed == 'true'
@@ -211,10 +212,47 @@ jobs:
           branch: main
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+
+      - name: Tag and push to GitHub
+        id: tag
+        if: steps.check-changes.outputs.committed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          RELEASE_VERSION: ${{ steps.apply-changesets.outputs.new-version }}
+          RELEASE_COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+        run: |
+          # ghcommit creates the commit remotely. main may have advanced since then.
+          git fetch --no-tags origin "${RELEASE_COMMIT:?Missing version bump commit}"
+          git tag -a "$RELEASE_VERSION" "$RELEASE_COMMIT" -m "$RELEASE_VERSION"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$RELEASE_VERSION"
+
+      - name: Create GitHub release
+        id: create-release
+        if: steps.tag.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          RELEASE_VERSION: ${{ steps.apply-changesets.outputs.new-version }}
+          RELEASE_COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+        run: |
+          git show "$RELEASE_COMMIT:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
+          LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '/^## Next$/{next} /^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' "$RUNNER_TEMP/CHANGELOG.md")
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            /repos/${{ github.repository }}/releases \
+            -f tag_name="$RELEASE_VERSION" \
+            -f target_commitish="$RELEASE_COMMIT" \
+            -f name="$RELEASE_VERSION" \
+            -f body="$LAST_CHANGELOG_ENTRY" \
+            -F draft=false \
+            -F prerelease=false \
+            -F generate_release_notes=false
+
       - name: Send failure event to PostHog
         if: ${{ failure() }}
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
           event: 'posthog-sdk-github-release-workflow-failure'
@@ -229,8 +267,10 @@ jobs:
               "packageName": "posthog-ios",
               "packageVersion": "${{ steps.apply-changesets.outputs.new-version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Failed to prepare release posthog-ios@${{ steps.apply-changesets.outputs.new-version }} :rotating_light:",
-              "alertContext": "The version bump/changelog step failed before packages were published."
+              "alertText": ":rotating_light: Release workflow failed for posthog-ios@${{ steps.apply-changesets.outputs.new-version }} :rotating_light:",
+              "alertContext": "${{ steps.tag.outcome == 'success' && 'SwiftPM tag published, but GitHub release creation failed.' ||
+                steps.commit-version-bump.outcome == 'success' && 'Version bump landed on main; check the tag and GitHub release before retrying.' ||
+                'The version bump failed.' }}"
             }
 
   notify-rejected:
@@ -273,90 +313,11 @@ jobs:
           message: '${{ steps.check-rejection.outputs.message }}'
           emoji_reaction: 'no_entry_sign'
 
-  create-github-release:
-    name: Tag and create GitHub release
-    needs: [version-bump, notify-approval-needed]
-    runs-on: ubuntu-latest
-    if: always() && needs.version-bump.outputs.committed == 'true'
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.get-version.outputs.version }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Get version from package.json
-        id: get-version
-        run: |
-          NEW_VERSION=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
-          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-          echo "Version to release: $NEW_VERSION"
-
-      - name: Tag and push to GitHub
-        env:
-          RELEASE_VERSION: ${{ steps.get-version.outputs.version }}
-        run: |
-          git tag -a "$RELEASE_VERSION" -m "$RELEASE_VERSION"
-          git push origin "$RELEASE_VERSION"
-
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.get-version.outputs.version }}
-        run: |
-          # Read from the first until the second header in the changelog file
-          LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '/^## Next$/{next} /^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' CHANGELOG.md)
-          gh api \
-            --method POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            /repos/${{ github.repository }}/releases \
-            -f tag_name="$RELEASE_VERSION" \
-            -f target_commitish='main' \
-            -f name="$RELEASE_VERSION" \
-            -f body="$LAST_CHANGELOG_ENTRY" \
-            -F draft=false \
-            -F prerelease=false \
-            -F generate_release_notes=false
-
-      # Notify in case of failure
-      - name: Send failure event to PostHog
-        if: ${{ failure() }}
-        continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
-        with:
-          posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
-          event: 'posthog-sdk-github-release-workflow-failure'
-          properties: >-
-            {
-              "commitSha": "${{ github.sha }}",
-              "jobStatus": "${{ job.status }}",
-              "ref": "${{ github.ref }}",
-              "repository": "${{ github.repository }}",
-              "sdk": "posthog-ios",
-              "jobName": "create-github-release",
-              "packageName": "posthog-ios",
-              "packageVersion": "${{ steps.get-version.outputs.version || 'unknown' }}",
-              "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Failed to create GitHub release for posthog-ios@v${{ steps.get-version.outputs.version }} :rotating_light:",
-              "alertContext": "The GitHub release creation step failed."
-            }
-
-
   notify-released:
     name: Notify Slack - Released
-    needs: [notify-approval-needed, create-github-release]
+    needs: [notify-approval-needed, version-bump]
     runs-on: ubuntu-latest
-    if: always() && needs.create-github-release.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && needs.version-bump.outputs.released == 'true' && needs.notify-approval-needed.outputs.slack_ts != ''
     steps:
       - name: Notify Slack - Released
         uses: PostHog/.github/.github/actions/slack-thread-reply@cc755983073d8c8d9e94d8b84ff761e6451d287f # main

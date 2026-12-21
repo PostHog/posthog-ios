@@ -275,6 +275,31 @@ class PostHogIntegrationInstallationTest {
             return (PostHogSDK.with(config), runState)
         }
 
+        private struct LowMemoryKillsSut {
+            let sut: PostHogSDK
+            let runState: URL
+            let contexts: URL
+        }
+
+        private func lowMemoryKillsSutWithContext(captureLowMemoryKills: Bool) -> LowMemoryKillsSut {
+            let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+            config.disableRemoteConfigForTesting = true
+            config.disableFlushOnBackgroundForTesting = true
+            config.disableReachabilityForTesting = true
+            config.errorTrackingConfig.autoCapture = true
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                config.errorTrackingConfig.captureLowMemoryKills = captureLowMemoryKills
+            #endif
+            let storage = PostHogStorage(config)
+            storage.reset()
+            let runState = storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName)
+            try? Data("{}".utf8).write(to: runState)
+            let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+            try? FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+            try? Data("{}".utf8).write(to: contexts.appendingPathComponent("7.json"))
+            return LowMemoryKillsSut(sut: PostHogSDK.with(config), runState: runState, contexts: contexts)
+        }
+
         #if os(macOS)
             @Test("an environment that can't detect low memory kills leaves another process's kill data when remote config disables autocapture")
             func unsupportedEnvironmentKeepsKillDataWhenRemotelyDisabled() throws {
@@ -314,13 +339,19 @@ class PostHogIntegrationInstallationTest {
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
-            @Test("turning low memory kills off deletes the saved run state")
-            func disablingLowMemoryKillsDeletesRunState() {
-                let (sut, runState) = lowMemoryKillsSut(captureLowMemoryKills: false)
-                defer { sut.close() }
+            @Test("turning low memory kills off deletes the saved run state and process contexts")
+            func disablingLowMemoryKillsDeletesKillData() throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                let setup = lowMemoryKillsSutWithContext(captureLowMemoryKills: false)
+                defer { setup.sut.close() }
 
-                #expect(sut.getErrorTrackingIntegration() != nil)
-                #expect(!FileManager.default.fileExists(atPath: runState.path))
+                #expect(setup.sut.getErrorTrackingIntegration() != nil)
+                #expect(!FileManager.default.fileExists(atPath: setup.runState.path))
+                #expect(!FileManager.default.fileExists(atPath: setup.contexts.path))
             }
         #endif
 

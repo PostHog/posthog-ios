@@ -281,7 +281,9 @@ import Foundation
                 return false
             }
             guard Self.captureLowMemoryKillsSetting(postHog) else {
+                // Without this setting nothing saves or prunes contexts here, and they hold identity and properties.
                 PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                purgeProcessContexts(postHog)
                 return false
             }
 

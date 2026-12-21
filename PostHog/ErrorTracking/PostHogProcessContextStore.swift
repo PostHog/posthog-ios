@@ -13,6 +13,8 @@ import Foundation
 /// lets that report be tied back to the person and session it happened in.
 final class PostHogProcessContextStore {
     static let directoryName = "posthog.processContexts"
+    /// The launch that saved a context, so it's matched to that run and not another with the same process ID.
+    static let launchIdKey = "$launch_id"
     static let maxAge: TimeInterval = 7 * 24 * 60 * 60
     /// Every launch leaves a context, and most are never claimed.
     static let maxFiles = 20
@@ -83,16 +85,6 @@ final class PostHogProcessContextStore {
     /// Process IDs get reused, so a context written after `latest` belongs to a later process
     /// and is ignored.
     func takeContext(pid: Int32, notAfter latest: Date) -> [String: Any]? {
-        takeContextWithDate(pid: pid, notAfter: latest)?.context
-    }
-
-    /// Like `takeContext(pid:notAfter:)`, also returning when the context was last written.
-    ///
-    /// - Parameter earliest: When the process started, if known. A context written before it belongs
-    ///   to an earlier process with the same ID.
-    func takeContextWithDate(pid: Int32, notBefore earliest: Date? = nil,
-                             notAfter latest: Date) -> (context: [String: Any], lastWritten: Date)?
-    {
         queue.sync {
             let url = fileURL(for: pid)
             guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
@@ -100,15 +92,30 @@ final class PostHogProcessContextStore {
                   // `@backDeployed(before: iOS 27.2)` and emits a weak reference that resolves to
                   // 0x0 on iOS 27.2 builds missing the export.
                   lastWritten.timeIntervalSinceReferenceDate <= latest.timeIntervalSinceReferenceDate,
-                  lastWritten.timeIntervalSinceReferenceDate >= (earliest?.timeIntervalSinceReferenceDate ?? -.infinity),
                   let data = try? Data(contentsOf: url),
                   let context = fromJSONData(data)
             else {
                 return nil
             }
             try? FileManager.default.removeItem(at: url)
-            return (context, lastWritten)
+            return context
         }
+    }
+
+    /// Returns and removes the context saved by launch `launchId` under `pid`, with when it was last written.
+    ///
+    /// Static, so it runs before a store for this process deletes a file left under the same process ID.
+    static func takeContext(in directory: URL, pid: Int32, launchId: String) -> (context: [String: Any], lastWritten: Date)? {
+        let url = directory.appendingPathComponent("\(pid).json")
+        guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+              let data = try? Data(contentsOf: url),
+              let context = fromJSONData(data),
+              context[launchIdKey] as? String == launchId
+        else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: url)
+        return (context, lastWritten)
     }
 
     private func takePendingBlob() -> Data? {

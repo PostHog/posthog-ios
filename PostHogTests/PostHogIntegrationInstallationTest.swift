@@ -257,6 +257,95 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
+        private func lowMemoryKillsSut(captureLowMemoryKills: Bool, seedRunState: Bool = true) -> (PostHogSDK, URL) {
+            let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+            config.disableRemoteConfigForTesting = true
+            config.disableFlushOnBackgroundForTesting = true
+            config.disableReachabilityForTesting = true
+            config.errorTrackingConfig.autoCapture = true
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                config.errorTrackingConfig.captureLowMemoryKills = captureLowMemoryKills
+            #endif
+            let storage = PostHogStorage(config)
+            storage.reset()
+            let runState = storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName)
+            if seedRunState {
+                try? Data("{}".utf8).write(to: runState)
+            }
+            return (PostHogSDK.with(config), runState)
+        }
+
+        #if os(macOS)
+            @Test("an environment that can't detect low memory kills leaves the saved run state of another process sharing the storage")
+            func unsupportedEnvironmentKeepsRunState() {
+                // An app extension sharing its host's app group takes the same path as macOS here.
+                let (sut, runState) = lowMemoryKillsSut(captureLowMemoryKills: true)
+                defer { sut.close() }
+
+                #expect(sut.getErrorTrackingIntegration() != nil)
+                #expect(FileManager.default.fileExists(atPath: runState.path))
+            }
+        #endif
+
+        #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+            @Test("turning low memory kills off deletes the saved run state")
+            func disablingLowMemoryKillsDeletesRunState() {
+                let (sut, runState) = lowMemoryKillsSut(captureLowMemoryKills: false)
+                defer { sut.close() }
+
+                #expect(sut.getErrorTrackingIntegration() != nil)
+                #expect(!FileManager.default.fileExists(atPath: runState.path))
+            }
+        #endif
+
+        #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+            @Test("reports a low memory kill of a previous run that had the same process ID as this one")
+            func reportsKillWhenProcessIdIsReused() throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
+
+                let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableReachabilityForTesting = true
+                config.disableQueueTimerForTesting = true
+                config.flushAt = 1
+                config.errorTrackingConfig.autoCapture = true
+                config.errorTrackingConfig.captureLowMemoryKills = true
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+
+                // The killed run: same process ID, app, OS and boot as this one, in the foreground.
+                var previous = PostHogRunStateTracker.currentState()
+                previous.launchId = "killed-run"
+                previous.updatedAt = Date().addingTimeInterval(-30)
+                previous.isInForeground = true
+                previous.debuggerAttached = false
+                try JSONSerialization.data(withJSONObject: previous.toJSON())
+                    .write(to: storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName))
+                let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+                try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+                try JSONSerialization.data(withJSONObject: [
+                    "distinct_id": "killed-user",
+                    "event_properties": ["$session_id": "killed-session"],
+                    PostHogProcessContextStore.launchIdKey: "killed-run",
+                ]).write(to: contexts.appendingPathComponent("\(previous.pid).json"))
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                let event = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
+                #expect(event.distinctId == "killed-user")
+                #expect(event.properties["$session_id"] as? String == "killed-session")
+                #expect(event.properties["$exception_source"] as? String == "ios.low_memory_kill")
+            }
+        #endif
+
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
             @Test("low memory kills are a local setting: the integration installs when cached remote config disables autocapture")
             func lowMemoryKillsIgnoreRemoteConfig() async throws {

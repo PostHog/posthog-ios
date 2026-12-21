@@ -45,6 +45,7 @@ final class PostHogRunStateTracker {
     private let url: URL
     private let notificationCenter: NotificationCenter
     private let isDebuggerAttached: () -> Bool
+    private let writeFile: (Data, URL) throws -> Void
     private let lock = NSLock()
     private var state: PostHogRunState
     private var stopped = false
@@ -55,12 +56,14 @@ final class PostHogRunStateTracker {
     init(directory: URL,
          current: PostHogRunState,
          notificationCenter: NotificationCenter = .default,
-         isDebuggerAttached: @escaping () -> Bool = PostHogDebugUtils.isDebuggerAttached)
+         isDebuggerAttached: @escaping () -> Bool = PostHogDebugUtils.isDebuggerAttached,
+         writeFile: @escaping (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) })
     {
         url = directory.appendingPathComponent(Self.fileName)
         state = current
         self.notificationCenter = notificationCenter
         self.isDebuggerAttached = isDebuggerAttached
+        self.writeFile = writeFile
     }
 
     /// The state of this run as far as it is known now.
@@ -69,7 +72,6 @@ final class PostHogRunStateTracker {
         return PostHogRunState(
             pid: ProcessInfo.processInfo.processIdentifier,
             launchId: processLaunchId,
-            startedAt: Date(),
             appVersion: info?["CFBundleShortVersionString"] as? String,
             appBuild: info?["CFBundleVersion"] as? String,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
@@ -119,6 +121,19 @@ final class PostHogRunStateTracker {
         return previous
     }
 
+    /// Sets whether the app is in the foreground, when it couldn't be read at start. Ignored after a lifecycle
+    /// notification, which is newer.
+    func setInitialForeground(_ isActive: Bool) {
+        let debuggerAttached = isDebuggerAttached()
+        lock.withLock {
+            guard !stopped, !sawTransition, !state.exitedCleanly else { return }
+            state.isInForeground = isActive
+            state.debuggerAttached = state.debuggerAttached || debuggerAttached
+            state.updatedAt = Date()
+            writeLocked()
+        }
+    }
+
     /// Records that the app is about to exit on its own, through `exit()` or `applicationWillTerminate`.
     func markExitedCleanly() {
         update { $0.exitedCleanly = true }
@@ -155,9 +170,15 @@ final class PostHogRunStateTracker {
     }
 
     private func writeLocked() {
-        guard let data = try? JSONSerialization.data(withJSONObject: state.toJSON()) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        do {
+            let data = try JSONSerialization.data(withJSONObject: state.toJSON())
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try writeFile(data, url)
+        } catch {
+            // The older state left on disk may say foreground, which would turn a later routine kill into a report.
+            hedgeLog("Failed to save the run state, deleting the older one: \(error)")
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private static func bootTime() -> TimeInterval? {

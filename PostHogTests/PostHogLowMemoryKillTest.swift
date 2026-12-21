@@ -11,7 +11,7 @@ struct PostHogLowMemoryKillTest {
                        osVersion: String = "26.0", bootTime: TimeInterval? = 1000, foreground: Bool = true,
                        exitedCleanly: Bool = false, debuggerAttached: Bool = false) -> PostHogRunState
     {
-        PostHogRunState(pid: 42, launchId: launchId, startedAt: Date(timeIntervalSince1970: 50), appVersion: appVersion,
+        PostHogRunState(pid: 42, launchId: launchId, appVersion: appVersion,
                         appBuild: appBuild, osVersion: osVersion, bootTime: bootTime, isInForeground: foreground, exitedCleanly: exitedCleanly,
                         debuggerAttached: debuggerAttached, updatedAt: Date(timeIntervalSince1970: 100))
     }
@@ -73,14 +73,18 @@ final class PostHogRunStateTrackerTest {
     }
 
     private func current(launchId: String) -> PostHogRunState {
-        PostHogRunState(pid: 1, launchId: launchId, startedAt: Date(), appVersion: "1.0", appBuild: "1", osVersion: "26.0", bootTime: 1000,
+        PostHogRunState(pid: 1, launchId: launchId, appVersion: "1.0", appBuild: "1", osVersion: "26.0", bootTime: 1000,
                         isInForeground: false, exitedCleanly: false, debuggerAttached: false, updatedAt: Date())
     }
 
-    private func makeTracker(launchId: String) -> PostHogRunStateTracker {
+    private func makeTracker(launchId: String,
+                             writeFile: @escaping (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) -> PostHogRunStateTracker
+    {
         PostHogRunStateTracker(directory: directory, current: current(launchId: launchId), notificationCenter: center,
-                               isDebuggerAttached: { false })
+                               isDebuggerAttached: { false }, writeFile: writeFile)
     }
+
+    private struct WriteFailed: Error {}
 
     @Test("returns the previous run's last state")
     func returnsPreviousState() {
@@ -128,19 +132,28 @@ final class PostHogRunStateTrackerTest {
         }
     #endif
 
-    @Test("ignores a context an earlier process with the same ID saved before the killed run started")
-    func ignoresContextFromReusedPid() throws {
+    @Test("only takes the context saved by the killed launch, not another with the same process ID")
+    func takesContextOfTheKilledLaunchOnly() throws {
         let contexts = directory.appendingPathComponent("contexts")
-        let store = PostHogProcessContextStore(directory: contexts, currentPid: 7)
-        store.write(try JSONSerialization.data(withJSONObject: ["distinct_id": "earlier-user"]))
-        store.close()
-        let written = try #require(try contexts.appendingPathComponent("7.json")
-            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "distinct_id": "earlier-user",
+            PostHogProcessContextStore.launchIdKey: "earlier-launch",
+        ]).write(to: contexts.appendingPathComponent("7.json"))
 
-        let reader = PostHogProcessContextStore(directory: contexts, currentPid: 1)
-        #expect(reader.takeContextWithDate(pid: 7, notBefore: written.addingTimeInterval(1), notAfter: .distantFuture) == nil)
-        let taken = reader.takeContextWithDate(pid: 7, notBefore: written.addingTimeInterval(-1), notAfter: .distantFuture)
+        #expect(PostHogProcessContextStore.takeContext(in: contexts, pid: 7, launchId: "killed-launch") == nil)
+        let taken = PostHogProcessContextStore.takeContext(in: contexts, pid: 7, launchId: "earlier-launch")
         #expect(taken?.context["distinct_id"] as? String == "earlier-user")
+        #expect(PostHogProcessContextStore.takeContext(in: contexts, pid: 7, launchId: "earlier-launch") == nil)
+    }
+
+    @Test("the crash context carries this launch's ID")
+    func crashContextCarriesLaunchId() throws {
+        var persisted: [Data] = []
+        let writer = PostHogCrashCustomDataWriter(write: { _ in }, persist: { persisted.append($0) })
+        writer.setContext(["distinct_id": "user"])
+        let saved = try #require(persisted.last.flatMap { fromJSONData($0) })
+        #expect(saved[PostHogProcessContextStore.launchIdKey] as? String == PostHogRunStateTracker.processLaunchId)
     }
 
     @Test("stopping deletes the saved state")
@@ -152,6 +165,39 @@ final class PostHogRunStateTrackerTest {
         center.post(name: PostHogRunStateTracker.didBecomeActive, object: nil)
 
         #expect(makeTracker(launchId: "second").start(isActive: { false }) == nil)
+    }
+
+    @Test("the foreground state sampled later is kept unless a lifecycle change came first")
+    func initialForegroundSampledLater() {
+        let tracker = makeTracker(launchId: "first")
+        _ = tracker.start(isActive: { false })
+        tracker.setInitialForeground(true)
+        #expect(tracker.stateForTesting.isInForeground == true)
+
+        let other = makeTracker(launchId: "second")
+        _ = other.start(isActive: { false })
+        center.post(name: PostHogRunStateTracker.willResignActive, object: nil)
+        other.setInitialForeground(true)
+        #expect(other.stateForTesting.isInForeground == false)
+    }
+
+    @Test("a failed write deletes the saved state instead of leaving an older one")
+    func failedWriteDeletesState() {
+        var failWrites = false
+        let tracker = makeTracker(launchId: "first") { data, url in
+            if failWrites { throw WriteFailed() }
+            try data.write(to: url, options: .atomic)
+        }
+        _ = tracker.start(isActive: { true })
+        let url = directory.appendingPathComponent(PostHogRunStateTracker.fileName)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // As with a full disk: the replacement fails and the file still says foreground.
+        failWrites = true
+        center.post(name: PostHogRunStateTracker.willResignActive, object: nil)
+
+        let saved = (try? Data(contentsOf: url)).flatMap { fromJSONData($0) }.flatMap(PostHogRunState.init(json:))
+        #expect(saved?.isInForeground != true)
     }
 }
 
@@ -187,6 +233,20 @@ struct PostHogMemoryPressureMonitorTest {
             #expect(levels == ["warning"])
         }
     #endif
+
+    @Test("a memory warning without a level keeps the critical level of an earlier pressure event")
+    func warningKeepsCriticalLevel() {
+        var levels: [String] = []
+        let monitor = PostHogMemoryPressureMonitor { levels.append($0[PostHogMemoryPressureMonitor.pressureKey] as? String ?? "") }
+        monitor.record("warning")
+        monitor.record("critical")
+        monitor.recordMemoryWarning()
+
+        monitor.pressureReturnedToNormal()
+        monitor.recordMemoryWarning()
+
+        #expect(levels == ["warning", "critical", "critical", "warning"])
+    }
 
     @Test("delivers samples in the order they were counted, so the last one saved is the newest")
     func deliversSamplesInOrder() {

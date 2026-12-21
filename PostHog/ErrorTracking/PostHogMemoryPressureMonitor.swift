@@ -26,6 +26,7 @@ final class PostHogMemoryPressureMonitor {
     private var source: DispatchSourceMemoryPressure?
     private var memoryWarningObserver: NSObjectProtocol?
     private var events = 0
+    private var lastLevel: String?
 
     init(notificationCenter: NotificationCenter = .default, onChange: @escaping ([String: Any]) -> Void) {
         self.notificationCenter = notificationCenter
@@ -33,17 +34,23 @@ final class PostHogMemoryPressureMonitor {
     }
 
     func start() {
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source else { return }
-            self.record(source.data.contains(.critical) ? "critical" : "warning")
+            if source.data.contains(.critical) {
+                self.record("critical")
+            } else if source.data.contains(.warning) {
+                self.record("warning")
+            } else {
+                self.pressureReturnedToNormal()
+            }
         }
         #if os(iOS) || os(tvOS) || os(visionOS)
             // UIKit's warning can come without a kernel pressure event, e.g. when the app nears its own limit.
             let observer = notificationCenter.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                           object: nil, queue: nil)
             { [weak self] _ in
-                self?.record("warning")
+                self?.recordMemoryWarning()
             }
         #else
             let observer: NSObjectProtocol? = nil
@@ -70,12 +77,25 @@ final class PostHogMemoryPressureMonitor {
     /// Held from counting through delivery, so an older sample can't overwrite a newer one.
     private let recordLock = NSLock()
 
-    func record(_ level: String, date: Date = Date()) {
+    /// Forgets the last level, so a later UIKit warning is recorded as `warning`. The saved state is kept.
+    func pressureReturnedToNormal() {
+        lock.withLock { lastLevel = nil }
+    }
+
+    /// Records UIKit's memory warning. It has no level of its own, so an earlier critical level is kept.
+    func recordMemoryWarning() {
+        record(nil)
+    }
+
+    /// - Parameter level: `nil` keeps the last level, or `warning` if there's none.
+    func record(_ level: String?, date: Date = Date()) {
         recordLock.lock()
         defer { recordLock.unlock() }
-        let count = lock.withLock { () -> Int in
+        let (count, level) = lock.withLock { () -> (Int, String) in
             events += 1
-            return events
+            let resolved = level ?? lastLevel ?? "warning"
+            lastLevel = resolved
+            return (events, resolved)
         }
         var memory: [String: Any] = [
             Self.pressureKey: level,

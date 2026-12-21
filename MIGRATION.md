@@ -372,7 +372,7 @@ In an Xcode app project, you can choose traits for a package dependency from Xco
 When a trait is off, its public API is removed too. Code that uses it fails to compile instead of silently doing nothing, except where noted:
 
 - **`SessionReplay` off.** It removes `config.sessionReplay`, `config.sessionReplayConfig`, `PostHogSessionReplayConfig`, the console log types, `startSessionRecording()`, `startSessionRecording(resumeCurrent:)`, `stopSessionRecording()`, `isSessionReplayActive()`, and `.postHogNoMask()`. The `URLSession` helpers `postHogData`, `postHogDownload` and `postHogUpload` still compile, but record no network requests.
-- **`CrashReporting` off.** It removes `errorTrackingConfig.autoCapture`. `captureException` and the rest of `errorTrackingConfig` still work.
+- **`CrashReporting` off.** It removes `errorTrackingConfig.autoCapture` and `errorTrackingConfig.captureLowMemoryKills`. `captureException` and the rest of `errorTrackingConfig` still work.
 - **`Surveys` off.** It removes `config.surveys`, `config.surveysConfig`, `PostHogSurveysConfig`, `PostHogSurveysDelegate` and the survey display types.
 
 `.postHogMask()` stays available, because it also keeps tap autocapture out of masked areas.

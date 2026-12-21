@@ -89,11 +89,10 @@ import Foundation
 
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
                     // `crashReporter` is effectively immortal once enabled, so a strong capture is safe.
-                    let processContextStore = startMemoryExceptionReporting(postHog)
-                    // Before this process's context is saved: the previous run's is needed to attribute its kill.
-                    if let processContextStore {
-                        startLowMemoryKillDetection(postHog, contextStore: processContextStore, hasPendingCrashReport: hasPendingCrashReport)
-                    }
+                    // Kill detection goes first: the store deletes a context left under this process's ID,
+                    // which may be the killed run's.
+                    let detectsLowMemoryKills = startLowMemoryKillDetection(postHog, hasPendingCrashReport: hasPendingCrashReport)
+                    let processContextStore = startMemoryExceptionReporting(postHog, detectsLowMemoryKills: detectsLowMemoryKills)
                     let crashCustomData = PostHogCrashCustomDataWriter(
                         write: { crashReporter.customData = $0 },
                         persist: processContextStore.map { store in { store.write($0) } }
@@ -203,18 +202,16 @@ import Foundation
             return reporter
         }
 
-        /// Starts out-of-memory reporting: MetricKit on iOS 27+, otherwise low memory kill detection if
-        /// enabled. Returns the store the crash context must also be written to, or nil where there is no
-        /// such reporting.
-        private func startMemoryExceptionReporting(_ postHog: PostHogSDK) -> PostHogProcessContextStore? {
+        /// Starts out-of-memory reporting: MetricKit on iOS 27+, or saving the crash context for low memory
+        /// kill detection. Returns the store the crash context must also be written to, or nil where there is
+        /// no such reporting.
+        private func startMemoryExceptionReporting(_ postHog: PostHogSDK, detectsLowMemoryKills: Bool) -> PostHogProcessContextStore? {
             guard let appFolderUrl = postHog.storage?.appFolderUrl else { return nil }
             let makeStore = {
                 PostHogProcessContextStore(directory: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
             }
             #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
                 if #available(iOS 27.0, *) {
-                    // MetricKit reports these kills with a stack trace, so nothing is inferred.
-                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
                     let store = makeStore()
                     let reporter = PostHogMemoryExceptionReporter(postHog: postHog, contextStore: store)
                     reporter.start()
@@ -223,10 +220,7 @@ import Foundation
                     return store
                 }
             #endif
-            guard Self.supportsLowMemoryKillDetection, postHog.config.errorTrackingConfig.captureLowMemoryKills else {
-                PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
-                return nil
-            }
+            guard detectsLowMemoryKills else { return nil }
             let store = makeStore()
             processContextStore = store
             return store
@@ -239,7 +233,15 @@ import Foundation
                 // MetricKit reports these kills instead, and it follows the remote setting.
                 if #available(iOS 27.0, *) { return false }
             #endif
-            return supportsLowMemoryKillDetection && postHog.config.errorTrackingConfig.captureLowMemoryKills
+            return supportsLowMemoryKillDetection && captureLowMemoryKillsSetting(postHog)
+        }
+
+        private static func captureLowMemoryKillsSetting(_ postHog: PostHogSDK) -> Bool {
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                postHog.config.errorTrackingConfig.captureLowMemoryKills
+            #else
+                false
+            #endif
         }
 
         private static var supportsLowMemoryKillDetection: Bool {
@@ -252,17 +254,45 @@ import Foundation
         }
 
         /// Reports the previous run's end if it looks like a low memory kill, then starts recording this run.
-        private func startLowMemoryKillDetection(_ postHog: PostHogSDK, contextStore: PostHogProcessContextStore, hasPendingCrashReport: Bool) {
-            guard memoryExceptionReporterIsActive == false, let appFolderUrl = postHog.storage?.appFolderUrl else { return }
+        /// Returns whether this run is recorded.
+        private func startLowMemoryKillDetection(_ postHog: PostHogSDK, hasPendingCrashReport: Bool) -> Bool {
+            guard let appFolderUrl = postHog.storage?.appFolderUrl else { return false }
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                if #available(iOS 27.0, *) {
+                    // MetricKit reports these kills with a stack trace, so nothing is inferred.
+                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                    return false
+                }
+            #endif
+            // An app extension may share its host's storage, so it leaves the host's saved state alone.
+            guard Self.supportsLowMemoryKillDetection else {
+                if Self.captureLowMemoryKillsSetting(postHog) {
+                    hedgeLog("captureLowMemoryKills is ignored: low memory kills are not detected in app extensions")
+                }
+                return false
+            }
+            guard Self.captureLowMemoryKillsSetting(postHog) else {
+                PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                return false
+            }
+
             let current = PostHogRunStateTracker.currentState()
             let tracker = PostHogRunStateTracker(directory: appFolderUrl, current: current)
             runStateTracker = tracker
-            let lifecycle = ApplicationLifecyclePublisher.shared
-            guard let previous = tracker.start(isActive: { lifecycle.hasBecomeActive && !lifecycle.isInBackground }),
+            let lifecycle = DI.main.appLifecyclePublisher
+            // UIKit's state can only be read on main. Off main, it's sampled there once it can be.
+            let previous = tracker.start(isActive: { Thread.isMainThread && lifecycle.isActive })
+            if !Thread.isMainThread {
+                DispatchQueue.main.async { [weak tracker] in
+                    tracker?.setInitialForeground(lifecycle.isActive)
+                }
+            }
+            guard let previous,
                   PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
-            else { return }
+            else { return true }
 
-            let saved = contextStore.takeContextWithDate(pid: previous.pid, notBefore: previous.startedAt, notAfter: Date())
+            let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+            let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId)
             // Whichever was written last is closest to when the process was killed.
             // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
             let lastWritten = saved?.lastWritten.timeIntervalSinceReferenceDate ?? 0
@@ -272,14 +302,7 @@ import Foundation
             {
                 hedgeLog("Low memory kill of the previous run reported")
             }
-        }
-
-        private var memoryExceptionReporterIsActive: Bool {
-            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
-                memoryExceptionReporter != nil
-            #else
-                false
-            #endif
+            return true
         }
 
         /// Saved contexts hold identity and event properties, so they go when autocapture is disabled.

@@ -218,6 +218,7 @@ final class PostHogCrashCustomDataWriter {
             var payload = context
             payload[PostHogExceptionStepFields.stepsKey] = steps
             payload[PostHogTerminationReport.memoryKey] = memory
+            payload[PostHogProcessContextStore.launchIdKey] = PostHogRunStateTracker.processLaunchId
             if crashReportsDisabled {
                 payload[Self.crashReportsDisabledKey] = true
             }

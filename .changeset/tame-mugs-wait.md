@@ -2,4 +2,4 @@
 "posthog-ios": patch
 ---
 
-Fix a dropped frame every 5 seconds on 120 Hz screens when surveys are enabled: the periodic check for a survey to show now runs off the main thread and reads survey state from disk once per check.
+Reduce main-thread work when surveys are enabled: the check for a survey to show, which runs every 5 seconds and could drop frames on 120 Hz screens, now runs off the main thread.

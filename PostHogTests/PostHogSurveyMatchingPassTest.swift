@@ -79,21 +79,27 @@
         }
 
         @Test("concurrent matching passes and close or uninstall do not race or leak seen surveys", arguments: [false, true])
-        func concurrentMatchingAndUninstall(useClose: Bool) throws {
+        func concurrentMatchingAndUninstall(useClose: Bool) async throws {
             let seenFlagSurvey = try matchingSurvey("seen-flagged", ["linked_flag_key": "flag-a"])
             let activeFlagSurvey = try matchingSurvey("active-flagged", ["linked_flag_key": "flag-a"])
+            server.featureFlags = ["flag-a": true]
+            defer { server.featureFlags = nil }
             for _ in 0 ..< 10 {
-                let postHog = getSut()
+                nonisolated(unsafe) let postHog = getSut()
                 defer {
+                    postHog.remoteConfig?.canReloadFlagsForTesting = false
                     postHog.reset()
                     postHog.close()
                 }
                 let storage = try #require(postHog.storage)
-                storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["flag-a": true])
+                await withCheckedContinuation { continuation in
+                    postHog.reloadFeatureFlags { _ in continuation.resume() }
+                }
+                try #require(postHog.remoteConfig?.getFeatureFlags()?["flag-a"] as? Bool == true)
                 storage.setDictionary(forKey: .surveySeen, contents: ["seenSurvey_seen-flagged": true])
 
                 PostHogSurveyIntegration.clearInstalls()
-                let integration = PostHogSurveyIntegration()
+                nonisolated(unsafe) let integration = PostHogSurveyIntegration()
                 postHog.addIntegration(integration)
                 integration.stop()
                 integration.setSurveys([seenFlagSurvey, activeFlagSurvey])
@@ -129,10 +135,13 @@
                     group.leave()
                 }
 
+                let done = AsyncLatch()
+                group.notify(queue: .global()) { done.signal() }
                 for _ in 0 ..< 5 {
                     start.signal()
                 }
-                #expect(group.wait(timeout: .now() + 10) == .success)
+                await done.wait(timeout: 10)
+                #expect(done.isSignaled)
                 #expect(integration.postHog == nil)
                 #expect(integration.progressStore == nil)
                 #expect(!leakedLock.withLock { leakedSeenSurvey })
@@ -275,14 +284,17 @@
         func resetGapBlocksStaleFlagEvaluation() async throws {
             let postHog = getSut(installSurveys: false)
             defer {
+                postHog.remoteConfig?.canReloadFlagsForTesting = false
                 server.featureFlags = nil
                 postHog.reset()
                 postHog.close()
             }
             postHog.config._surveys = true
-            let storage = try #require(postHog.storage)
             let remoteConfig = try #require(postHog.remoteConfig)
-            storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["old-user-flag": true])
+            server.featureFlags = ["old-user-flag": true]
+            await withCheckedContinuation { continuation in
+                postHog.reloadFeatureFlags { _ in continuation.resume() }
+            }
             // Warm in-memory flag cache so reset()'s storage.reset() leaves cached flags until remoteConfig.clear().
             try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
 
@@ -305,7 +317,6 @@
             #expect(matchedDuringResetGap.isEmpty, "matched previous user's flag-gated survey between epoch rotation and remoteConfig.clear()")
 
             // After reset() finishes and new flags load, flag-gated matching recovers cleanly.
-            server.featureFlags = ["old-user-flag": true]
             await withCheckedContinuation { continuation in
                 postHog.reloadFeatureFlags { _ in continuation.resume() }
             }
@@ -689,13 +700,16 @@
             func resetGapBeforeFlagClearBlocksActivation() async throws {
                 let (postHog, integration, controller) = displayingSDK()
                 defer {
+                    postHog.remoteConfig?.canReloadFlagsForTesting = false
                     server.featureFlags = nil
                     postHog.reset()
                     postHog.close()
                 }
-                let storage = try #require(postHog.storage)
                 let remoteConfig = try #require(postHog.remoteConfig)
-                storage.setDictionary(forKey: .enabledFeatureFlags, contents: ["old-user-flag": true])
+                server.featureFlags = ["old-user-flag": true]
+                await withCheckedContinuation { continuation in
+                    postHog.reloadFeatureFlags { _ in continuation.resume() }
+                }
                 try #require(remoteConfig.getFeatureFlags()?["old-user-flag"] as? Bool == true)
 
                 postHog.config.setBeforeSend { _ in nil }
@@ -721,7 +735,6 @@
                 #expect(controller.displayedSurvey == nil)
 
                 // A fresh pass after reset() completes can activate once new flags load.
-                server.featureFlags = ["old-user-flag": true]
                 await withCheckedContinuation { continuation in
                     postHog.reloadFeatureFlags { _ in continuation.resume() }
                 }

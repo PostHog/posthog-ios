@@ -69,6 +69,7 @@ final class PostHogRunStateTracker {
         return PostHogRunState(
             pid: ProcessInfo.processInfo.processIdentifier,
             launchId: processLaunchId,
+            startedAt: Date(),
             appVersion: info?["CFBundleShortVersionString"] as? String,
             appBuild: info?["CFBundleVersion"] as? String,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,

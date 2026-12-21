@@ -11,7 +11,7 @@ struct PostHogLowMemoryKillTest {
                        osVersion: String = "26.0", bootTime: TimeInterval? = 1000, foreground: Bool = true,
                        exitedCleanly: Bool = false, debuggerAttached: Bool = false) -> PostHogRunState
     {
-        PostHogRunState(pid: 42, launchId: launchId, appVersion: appVersion, appBuild: appBuild, osVersion: osVersion,
+        PostHogRunState(pid: 42, launchId: launchId, startedAt: Date(timeIntervalSince1970: 50), appVersion: appVersion, appBuild: appBuild, osVersion: osVersion,
                         bootTime: bootTime, isInForeground: foreground, exitedCleanly: exitedCleanly,
                         debuggerAttached: debuggerAttached, updatedAt: Date(timeIntervalSince1970: 100))
     }
@@ -72,7 +72,7 @@ final class PostHogRunStateTrackerTest {
     }
 
     private func current(launchId: String) -> PostHogRunState {
-        PostHogRunState(pid: 1, launchId: launchId, appVersion: "1.0", appBuild: "1", osVersion: "26.0", bootTime: 1000,
+        PostHogRunState(pid: 1, launchId: launchId, startedAt: Date(), appVersion: "1.0", appBuild: "1", osVersion: "26.0", bootTime: 1000,
                         isInForeground: false, exitedCleanly: false, debuggerAttached: false, updatedAt: Date())
     }
 
@@ -126,6 +126,21 @@ final class PostHogRunStateTrackerTest {
             #expect(tracker.stateForTesting.isInForeground == false)
         }
     #endif
+
+    @Test("ignores a context an earlier process with the same ID saved before the killed run started")
+    func ignoresContextFromReusedPid() throws {
+        let contexts = directory.appendingPathComponent("contexts")
+        let store = PostHogProcessContextStore(directory: contexts, currentPid: 7)
+        store.write(try JSONSerialization.data(withJSONObject: ["distinct_id": "earlier-user"]))
+        store.close()
+        let written = try #require(try contexts.appendingPathComponent("7.json")
+            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+
+        let reader = PostHogProcessContextStore(directory: contexts, currentPid: 1)
+        #expect(reader.takeContextWithDate(pid: 7, notBefore: written.addingTimeInterval(1), notAfter: .distantFuture) == nil)
+        let taken = reader.takeContextWithDate(pid: 7, notBefore: written.addingTimeInterval(-1), notAfter: .distantFuture)
+        #expect(taken?.context["distinct_id"] as? String == "earlier-user")
+    }
 
     @Test("stopping deletes the saved state")
     func stopDeletesState() {

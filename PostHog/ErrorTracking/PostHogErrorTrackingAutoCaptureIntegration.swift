@@ -247,7 +247,7 @@ import Foundation
                   PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
             else { return }
 
-            let saved = contextStore.takeContextWithDate(pid: previous.pid, notAfter: Date())
+            let saved = contextStore.takeContextWithDate(pid: previous.pid, notBefore: previous.startedAt, notAfter: Date())
             // Whichever was written last is closest to when the process was killed.
             // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
             let lastWritten = saved?.lastWritten.timeIntervalSinceReferenceDate ?? 0

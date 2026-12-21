@@ -10,6 +10,8 @@ struct PostHogRunState: Equatable {
     var pid: Int32
     /// Unique per process: a state written by this process isn't a previous run's.
     var launchId: String
+    /// When this run's tracking started. Anything it saved was written after this.
+    var startedAt: Date
     var appVersion: String?
     var appBuild: String?
     var osVersion: String
@@ -23,6 +25,7 @@ struct PostHogRunState: Equatable {
         var json: [String: Any] = [
             "pid": pid,
             "launch_id": launchId,
+            "started_at": startedAt.timeIntervalSince1970,
             "os_version": osVersion,
             "foreground": isInForeground,
             "exited_cleanly": exitedCleanly,
@@ -35,11 +38,12 @@ struct PostHogRunState: Equatable {
         return json
     }
 
-    init(pid: Int32, launchId: String, appVersion: String?, appBuild: String?, osVersion: String, bootTime: TimeInterval?,
+    init(pid: Int32, launchId: String, startedAt: Date, appVersion: String?, appBuild: String?, osVersion: String, bootTime: TimeInterval?,
          isInForeground: Bool, exitedCleanly: Bool, debuggerAttached: Bool, updatedAt: Date)
     {
         self.pid = pid
         self.launchId = launchId
+        self.startedAt = startedAt
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.osVersion = osVersion
@@ -53,12 +57,14 @@ struct PostHogRunState: Equatable {
     init?(json: [String: Any]) {
         guard let pid = (json["pid"] as? NSNumber)?.int32Value,
               let launchId = json["launch_id"] as? String,
+              let startedAt = (json["started_at"] as? NSNumber)?.doubleValue,
               let osVersion = json["os_version"] as? String,
               let updatedAt = (json["updated_at"] as? NSNumber)?.doubleValue
         else { return nil }
         self.init(
             pid: pid,
             launchId: launchId,
+            startedAt: Date(timeIntervalSince1970: startedAt),
             appVersion: json["app_version"] as? String,
             appBuild: json["app_build"] as? String,
             osVersion: osVersion,

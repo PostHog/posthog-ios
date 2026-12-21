@@ -87,7 +87,12 @@ final class PostHogProcessContextStore {
     }
 
     /// Like `takeContext(pid:notAfter:)`, also returning when the context was last written.
-    func takeContextWithDate(pid: Int32, notAfter latest: Date) -> (context: [String: Any], lastWritten: Date)? {
+    ///
+    /// - Parameter earliest: When the process started, if known. A context written before it belongs
+    ///   to an earlier process with the same ID.
+    func takeContextWithDate(pid: Int32, notBefore earliest: Date? = nil,
+                             notAfter latest: Date) -> (context: [String: Any], lastWritten: Date)?
+    {
         queue.sync {
             let url = fileURL(for: pid)
             guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
@@ -95,6 +100,7 @@ final class PostHogProcessContextStore {
                   // `@backDeployed(before: iOS 27.2)` and emits a weak reference that resolves to
                   // 0x0 on iOS 27.2 builds missing the export.
                   lastWritten.timeIntervalSinceReferenceDate <= latest.timeIntervalSinceReferenceDate,
+                  lastWritten.timeIntervalSinceReferenceDate >= (earliest?.timeIntervalSinceReferenceDate ?? -.infinity),
                   let data = try? Data(contentsOf: url),
                   let context = fromJSONData(data)
             else {

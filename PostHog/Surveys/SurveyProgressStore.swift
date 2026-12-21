@@ -55,7 +55,7 @@ import Foundation
     }
 
     final class SurveyProgressStore {
-        private let storage: PostHogStorage
+        let storage: PostHogStorage
 
         init(storage: PostHogStorage) {
             self.storage = storage
@@ -93,7 +93,7 @@ import Foundation
         /// invalid records like `load` does. Call inside `withSurveyState` with its generation.
         func validProgressKeysLocked(for surveys: [PostHogSurvey], generation: String) -> Set<String> {
             var records = storage.getDictionary(forKey: .surveyProgress) ?? [:]
-            guard storage.isSurveyGenerationCurrent(generation) else { return [] }
+            guard !records.isEmpty, storage.isSurveyGenerationCurrent(generation) else { return [] }
             var validKeys = Set<String>()
             var removedInvalid = false
             for survey in surveys {

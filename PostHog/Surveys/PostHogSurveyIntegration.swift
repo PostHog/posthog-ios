@@ -19,16 +19,15 @@
 
         typealias SurveyCallback = (_ surveys: [PostHogSurvey]) -> Void
 
-        private let kSurveySeenKeyPrefix = "seenSurvey_"
         private let kSurveyResponseKey = "$survey_response"
 
         private let postHogLock = NSLock()
         private var _postHog: PostHogSDK?
         private var _progressStore: SurveyProgressStore?
         var postHog: PostHogSDK? { postHogLock.withLock { _postHog } }
-        private var progressStore: SurveyProgressStore? { postHogLock.withLock { _progressStore } }
+        var progressStore: SurveyProgressStore? { postHogLock.withLock { _progressStore } }
         var config: PostHogConfig? { postHog?.config }
-        private var storage: PostHogStorage? { postHog?.storage }
+        private var storage: PostHogStorage? { progressStore?.storage }
         private var remoteConfig: PostHogRemoteConfig? { postHog?.remoteConfig }
 
         private var allSurveysLock = NSLock()
@@ -96,7 +95,7 @@
                 }
                 return (_postHog, _progressStore)
             }
-            _ = previous
+            withExtendedLifetime(previous) {}
         }
 
         func install(_ postHog: PostHogSDK) -> PostHogIntegrationInstallResult {
@@ -108,8 +107,15 @@
 
         func uninstall(_ postHog: PostHogSDK) {
             uninstallIfNeeded(from: postHog, installedPostHog: self.postHog, state: Self.integrationInstallState) {
-                stop()
+                #if os(iOS)
+                    let delegate = config?.surveysConfig.surveysDelegate
+                #endif
+                // Clear before stop() so concurrent matching/activation passes bail out before cleanup runs.
                 setInstalledPostHog(nil, progressStore: nil)
+                stop()
+                #if os(iOS)
+                    delegate?.cleanupSurveys()
+                #endif
             }
         }
 
@@ -155,78 +161,6 @@
             matchActiveSurveys(forceReload: forceReload, inputs: surveyMatchingInputs) { surveys, _ in callback(surveys) }
         }
 
-        /// Matches surveys and also reports the survey state generation the match read.
-        private func matchActiveSurveys(
-            forceReload: Bool = false,
-            inputs: SurveyMatchingInputs,
-            callback: @escaping ([PostHogSurvey], String?) -> Void
-        ) {
-            getSurveys(forceReload: forceReload) { [weak self] surveys in
-                guard let self else { return }
-
-                let state = self.readSurveyMatchingState(for: surveys, supportsResume: inputs.supportsResume)
-                let matchingSurveys = surveys
-                    .lazy
-                    .filter { // 1. unseen surveys,
-                        state.hasProgress($0) || !self.getSurveySeen(survey: $0, in: state)
-                    }
-                    .filter(\.isActive) // 2. that are active,
-                    .filter { survey in // 3. and match display conditions,
-                        // TODO: Check screen conditions
-                        // TODO: Check event conditions
-                        self.doesSurveyDeviceTypesMatch(survey: survey, deviceType: inputs.deviceType) &&
-                            // web-only conditions (CSS selector / URL) can never be satisfied natively
-                            !self.hasWebOnlyConditions(survey: survey)
-                    }
-                    .filter { survey in // 3.5. wait period has passed
-                        self.hasWaitPeriodPassed(survey: survey, lastSeenDate: state.lastSeenDate)
-                    }
-                    .filter { survey in // 4. and match linked flags
-                        let allKeys: [String?] = [
-                            [survey.linkedFlagKey],
-                            [survey.targetingFlagKey],
-                            // we check internal targeting flags only if this survey cannot be activated repeatedly
-                            [survey.canActivateRepeatedly || state.hasProgress(survey) ? nil : survey.internalTargetingFlagKey],
-                            survey.featureFlagKeys?.compactMap { kvp in
-                                kvp.key.isEmpty ? nil : kvp.value
-                            } ?? [],
-                        ]
-                        .joined()
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-
-                        guard allKeys.isEmpty || self.canEvaluateSurveyFeatureFlags else { return false }
-                        // all keys must be enabled
-                        return Set(allKeys)
-                            .allSatisfy(self.isSurveyFeatureFlagEnabled) && self.matchesLinkedFlagVariant(survey)
-                    }
-                    .filter { survey in // 5. and if event-based, have been activated by that event
-                        survey.hasEvents ? self.isSurveyEventActivated(survey: survey) : true
-                    }
-
-                callback(Array(matchingSurveys).sorted { state.hasProgress($0) && !state.hasProgress($1) }, state.generation)
-            }
-        }
-
-        /// Reads the survey state a matching pass needs under one survey state lock. The lock is released
-        /// before the filter runs so flag evaluation never runs while holding the cross-process file lock.
-        private func readSurveyMatchingState(for surveys: [PostHogSurvey], supportsResume: Bool) -> SurveyMatchingState {
-            let (postHog, progressStore) = postHogLock.withLock { (_postHog, _progressStore) }
-            guard let storage = postHog?.storage, !surveys.isEmpty else { return SurveyMatchingState() }
-            return storage.withSurveyState { generation in
-                SurveyMatchingState(
-                    seen: storage.getDictionary(forKey: .surveySeen) ?? [:],
-                    progressKeys: supportsResume ? progressStore?.validProgressKeysLocked(for: surveys, generation: generation) ?? [] : [],
-                    lastSeenDate: storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date),
-                    generation: generation
-                )
-            }
-        }
-
-        private var surveyMatchingInputs: SurveyMatchingInputs {
-            SurveyMatchingInputs(supportsResume: supportsSurveyResume, deviceType: PostHogContext.deviceType)
-        }
-
         private func onEvent(event: PostHogEvent) {
             cancelSurveys(matching: event)
             let candidates = eventsToSurveysLock.withLock { eventsToSurveys[event.event] } ?? []
@@ -248,7 +182,7 @@
             }
         }
 
-        private func getSurveys(forceReload: Bool = false, callback: @escaping SurveyCallback) {
+        func getSurveys(forceReload: Bool = false, callback: @escaping SurveyCallback) {
             guard let postHog, let remoteConfig = postHog.remoteConfig else {
                 return
             }
@@ -287,7 +221,7 @@
             progressStore?.reconcile(surveys)
         }
 
-        private func isSurveyFeatureFlagEnabled(flagKey: String?) -> Bool {
+        func isSurveyFeatureFlagEnabled(flagKey: String?) -> Bool {
             guard let flagKey, let postHog else {
                 return false
             }
@@ -295,7 +229,7 @@
             return postHog.isFeatureEnabled(flagKey, sendFeatureFlagEvent: false)
         }
 
-        private func matchesLinkedFlagVariant(_ survey: PostHogSurvey) -> Bool {
+        func matchesLinkedFlagVariant(_ survey: PostHogSurvey) -> Bool {
             guard let variant = survey.conditions?.linkedFlagVariant, !variant.isEmpty, variant != "any",
                   let key = survey.linkedFlagKey, !key.isEmpty
             else {
@@ -391,27 +325,6 @@
             }
         }
 
-        /// Returns the computed storage key for a given survey
-        private func getSurveySeenKey(_ survey: PostHogSurvey) -> String {
-            let surveySeenKey = "\(kSurveySeenKeyPrefix)\(survey.id)"
-            if let currentIteration = survey.currentIteration, currentIteration > 0 {
-                return "\(surveySeenKey)_\(currentIteration)"
-            }
-            return surveySeenKey
-        }
-
-        /// Returns the seenSurvey_ value for a survey from the pass's state
-        ///
-        /// Note: if the survey can be repeatedly activated by its events, or if the key is missing, this value will default to false
-        private func getSurveySeen(survey: PostHogSurvey, in state: SurveyMatchingState) -> Bool {
-            if survey.canActivateRepeatedly {
-                // if this survey can activate repeatedly, we override this return value
-                return false
-            }
-
-            return state.seen[getSurveySeenKey(survey)] as? Bool ?? false
-        }
-
         /// Mark a survey as seen
         private func setSurveySeen(survey: PostHogSurvey, generation: String? = nil) {
             guard let storage else { return }
@@ -422,61 +335,6 @@
                 storage.setDictionary(forKey: .surveySeen, contents: seenKeys)
                 // The wait period runs from the show (see `handleSurveyShown`), so submit and dismiss don't move it.
             }
-        }
-
-        /// Returns given match type or default value if nil
-        private func getMatchTypeOrDefault(_ matchType: PostHogSurveyMatchType?) -> PostHogSurveyMatchType {
-            matchType ?? .iContains
-        }
-
-        /// Checks if a survey with a device type condition matches the current device type
-        private func doesSurveyDeviceTypesMatch(survey: PostHogSurvey, deviceType: String?) -> Bool {
-            guard
-                let conditions = survey.conditions,
-                let deviceTypes = conditions.deviceTypes, deviceTypes.count > 0
-            else {
-                // not device type restrictions, assume true
-                return true
-            }
-
-            guard let deviceType else {
-                // if we don't know the current device type, we assume it is not a match
-                return false
-            }
-
-            let matchType = getMatchTypeOrDefault(conditions.deviceTypesMatchType)
-
-            return matchType.matches(targets: deviceTypes, value: deviceType)
-        }
-
-        /// Checks if a survey is scoped to web-only display conditions (CSS selector or URL).
-        ///
-        /// These conditions can only be evaluated in a web context, so a survey that carries them
-        /// should never display in a native app. This keeps web-only surveys from leaking onto iOS
-        /// when the same survey is enabled across both surfaces.
-        private func hasWebOnlyConditions(survey: PostHogSurvey) -> Bool {
-            guard let conditions = survey.conditions else {
-                return false
-            }
-
-            let hasSelector = !(conditions.selector?.isEmpty ?? true)
-            let hasUrl = !(conditions.url?.isEmpty ?? true)
-
-            return hasSelector || hasUrl
-        }
-
-        /// Checks if the wait period has passed since the last seen survey date
-        private func hasWaitPeriodPassed(survey: PostHogSurvey, lastSeenDate: Date?) -> Bool {
-            guard let waitPeriodInDays = survey.conditions?.seenSurveyWaitPeriodInDays else {
-                return true
-            }
-            guard let lastSeenDate else {
-                return true
-            }
-            let now = Date()
-            let diffSeconds = abs(now.timeIntervalSince(lastSeenDate))
-            let diffDays = Int(ceil(diffSeconds / secondsPerDay))
-            return diffDays > waitPeriodInDays
         }
 
         private func setLastSeenSurveyDate(_ date: Date) {
@@ -502,7 +360,7 @@
         }
 
         /// Checks if a survey has been previously activated by an associated event
-        private func isSurveyEventActivated(survey: PostHogSurvey) -> Bool {
+        func isSurveyEventActivated(survey: PostHogSurvey) -> Bool {
             let activatedConditions = eventActivatedSurveysLock.withLock { eventActivatedSurveys[survey.id] } ?? []
             let currentConditions = survey.conditions?.events?.values ?? []
             return activatedConditions.contains { currentConditions.contains($0) }
@@ -853,18 +711,20 @@
             survey: PostHogSurvey, language: String? = nil, questionTranslations: [PostHogSurveyQuestionTranslation?]? = nil,
             requireEventActivation: Bool = false, matchedGeneration: String? = nil
         ) -> Bool {
-            activeSurveyLock.withLock {
-                let (postHog, progressStore) = postHogLock.withLock { (_postHog, _progressStore) }
-                guard let storage = postHog?.storage else { return false }
+            // Read delegate capability outside locks so we never invert setupLock or call user code under lock.
+            let supportsResume = supportsSurveyResume
+            return activeSurveyLock.withLock {
+                guard let progressStore else { return false }
+                let storage = progressStore.storage
                 return storage.withSurveyState { generation in
                     if activeSurvey == nil {
                         guard matchedGeneration == nil || matchedGeneration == generation else { return false }
                         // Cancellation either clears activation before this check or observes the reserved attempt.
                         guard !requireEventActivation || !survey.hasEvents || isSurveyEventActivated(survey: survey) else { return false }
-                        let saved = supportsSurveyResume ? progressStore?.load(survey) : nil
+                        let saved = supportsResume ? progressStore.load(survey) : nil
                         // The pass read seen state earlier; the survey may have been marked seen since.
-                        if matchedGeneration != nil, saved == nil,
-                           getSurveySeen(survey: survey, in: SurveyMatchingState(seen: storage.getDictionary(forKey: .surveySeen) ?? [:]))
+                        if matchedGeneration != nil, saved == nil, !survey.canActivateRepeatedly,
+                           getSurveySeen(survey: survey, in: storage.getDictionary(forKey: .surveySeen) ?? [:])
                         {
                             return false
                         }
@@ -895,7 +755,7 @@
             }
         }
 
-        private var supportsSurveyResume: Bool {
+        var supportsSurveyResume: Bool {
             config?._surveysConfig.surveysDelegate.supportsSurveyResume == true
         }
 

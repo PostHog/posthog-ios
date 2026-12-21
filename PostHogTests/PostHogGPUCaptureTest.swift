@@ -2836,6 +2836,576 @@
             #expect((pinned as! CGImage).width == Int(160 * expectedScale))
         }
 
+        @Test("An off-screen scrolled postHogMask reporter with no mirror copy leaves visible non-mutable views untouched")
+        func offscreenScrolledReporterDoesNotCorruptVisibleContent() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let card = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            card.backgroundColor = .systemGreen
+            window.addSubview(card)
+            let imageLayer = CALayer()
+            imageLayer.frame = CGRect(x: 20, y: 40, width: 120, height: 80)
+            imageLayer.contents = try #require(PostHogGraphicsImageRenderer(size: imageLayer.bounds.size, scale: 1).image { context in
+                context.setFillColor(UIColor.blue.cgColor)
+                context.fill(imageLayer.bounds)
+            }?.cgImage)
+            window.layer.addSublayer(imageLayer)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let index = frame.copies.index()
+            try #require(index.copies(of: reporter.layer).isEmpty)
+            let cardCopy = try #require(index.copies(of: card.layer).first)
+            let imageCopy = try #require(index.copies(of: imageLayer).first)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.toPresentationRect(window), inline: .extent)
+            let remaining = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(remaining.count == 1)
+            #expect(mirror.inlineMask.extentStatsForTesting.count == 0)
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+            #expect(cardCopy.sublayers == nil)
+            #expect(cardCopy.backgroundColor == UIColor.systemGreen.cgColor)
+            #expect(imageCopy.sublayers == nil)
+            #expect(imageCopy.contents != nil)
+            #expect(imageCopy.backgroundColor == nil)
+        }
+
+        @Test("An off-screen scrolled postHogMask reporter does not turn a visible view's border black")
+        func offscreenScrolledReporterDoesNotCorruptVisibleContentBorder() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let card = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            card.backgroundColor = .white
+            card.layer.borderWidth = 4
+            card.layer.borderColor = UIColor.green.cgColor
+            fixture.window.addSubview(card)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            fixture.window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let rightBorder = CGRect(x: 177, y: 44, width: 2, height: 92)
+            #expect(pixels.count(in: rightBorder) { $0.green > 200 && $0.red < 60 && $0.blue < 60 } == 2 * 92,
+                    "visible border outside the uncopied reporter was blacked out")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A clipped postHogMask reporter inside a scroll view does not over-redact a header text field")
+        func clippedScrollReporterDoesNotOverRedactHeaderTextField() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.config.maskAllTextInputs = false
+            let field = UITextField(frame: CGRect(x: 20, y: 20, width: 160, height: 40))
+            field.backgroundColor = .white
+            fixture.window.addSubview(field)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            fixture.window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let isWhite: (RGBA) -> Bool = { $0.red > 240 && $0.green > 240 && $0.blue > 240 }
+            #expect(pixels.count(in: CGRect(x: 102, y: 22, width: 76, height: 36), where: isWhite) == 76 * 36,
+                    "header text field was replaced whole outside the uncopied reporter's rect")
+            #expect(pixels.count(in: CGRect(x: 22, y: 22, width: 76, height: 16), where: isWhite) == 76 * 16,
+                    "header text field above the uncopied reporter's rect was blacked out")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A drawn layer at a fractional window origin under an uncopied postHogMask reporter bleeds nothing past the outset rect")
+        func partlyCoveredLayerAtFractionalOriginUnderUncopiedReporterBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 160, height: 100))
+            paint.secretX = 19.5
+            fixture.window.addSubview(paint)
+            let offscreen = UIView(frame: CGRect(x: 1200, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -1160, y: 40, width: 60, height: 100))
+            offscreen.addSubview(reporter)
+            fixture.window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 40, y: 40, width: 60, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right part kept, so the layer was pinned and covered, not replaced")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A non-.resize backing store over the per-bitmap cap at native density falls back to capture scale instead of replacing whole")
+        func partlyCoveredNonResizeOverCapFallsBackToCaptureScale() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            paint.contentMode = .left
+            paint.contentScaleFactor = 3
+            window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copy = try #require(frame.copies.index().copies(of: paint.layer).first)
+            try #require(copy.liveBackingStore != nil)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(copy.liveBackingStore == nil)
+            #expect(copy.contentsScale == 1)
+            #expect(copy.contentsGravity == .resize)
+            #expect(copy.pinnedDownsampled == true)
+            let pinned = try #require(copy.contents as AnyObject?)
+            try #require(CFGetTypeID(pinned) == CGImage.typeID)
+            #expect((pinned as! CGImage).width == 700)
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A partly covered backing store shown through a portal reuses the pinned bitmap and leaks nothing on redraw")
+        func partlyCoveredPortalCopiesReusePinnedStoreAndLeakNothingOnRedraw() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let portal = try makePortal(showing: paint.layer, frame: CGRect(x: 20, y: 170, width: 160, height: 100),
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            try #require(copies.allSatisfy { $0.liveBackingStore != nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(copies.allSatisfy { $0.liveBackingStore == nil })
+            let firstImage = try #require(copies[0].contents as AnyObject?)
+            let secondImage = try #require(copies[1].contents as AnyObject?)
+            try #require(CFGetTypeID(firstImage) == CGImage.typeID)
+            #expect(firstImage === secondImage)
+
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let livePortal = try makePortal(showing: livePaint.layer, frame: CGRect(x: 20, y: 170, width: 160, height: 100),
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let liveReporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveReporter)
+            defer { liveReporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                livePaint.secretX = 90
+                livePaint.background = .yellow
+                liveReporter.frame.origin.x = 100
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "portal pinned store reuse")
+            let isWhite: (RGBA) -> Bool = { $0.red > 240 && $0.green > 240 && $0.blue > 240 }
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96), where: isWhite) == 76 * 96,
+                    "source right half kept, so the layer was covered, not replaced")
+            #expect(pixels.count(in: CGRect(x: 102, y: 172, width: 76, height: 96), where: isWhite) == 76 * 96,
+                    "portal right half kept, so the portal copy was covered, not replaced")
+        }
+
+        @Test("A magnified portal under an uncopied postHogMask reporter does not reuse the source's downsampled pin and bleeds nothing")
+        func magnifiedPortalUnderUncopiedReporterDoesNotReuseDownsampledPinAndBleedsNothing() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 0, y: 120)
+            portal.transform = CATransform3DMakeScale(4, 4, 1)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -3000, y: 120, width: 240, height: 400))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == CGRect(x: 0, y: 120, width: 240, height: 400))
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            try #require(copies.allSatisfy { $0.liveBackingStore != nil })
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: CGRect(x: 0, y: 120, width: 240, height: 400), inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 480)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 0, y: 120)
+            livePortal.transform = CATransform3DMakeScale(4, 4, 1)
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: CGRect(x: -3000, y: 120, width: 240, height: 400))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let portalRight = CGRect(x: 240, y: 120, width: 400, height: 400)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { portalRight.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in portal right region, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A rotated non-uniformly-scaled portal whose AABB shrinks under an uncopied reporter does not reuse the source's downsampled pin")
+        func rotatedNonUniformPortalUnderUncopiedReporterDoesNotReuseDownsampledPin() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            // Scale (0.15, 3.0) then rotate +90deg maps 200x40 -> 120x30 (AABB ratios 0.6 and 0.75), while true scale is 3.0.
+            let portalTransform = CATransform3DConcat(
+                CATransform3DMakeScale(0.15, 3, 1),
+                CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+            )
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 200, y: 120)
+            portal.transform = portalTransform
+            let reporterRect = CGRect(x: 80, y: 120, width: 120, height: 9)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 600)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 200, y: 120)
+            livePortal.transform = portalTransform
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let unmaskedPortal = CGRect(x: 80, y: 129, width: 120, height: 21)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { unmaskedPortal.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in rotated portal, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A 3D perspective portal under an uncopied reporter does not reuse the source's downsampled pin")
+        func perspectivePortalUnderUncopiedReporterDoesNotReuseDownsampledPin() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            // Positive Y rotation tilts x > 0 away from the eye so the AABB stays within 160x100 while the step is non-affine.
+            var portalTransform = CATransform3DIdentity
+            portalTransform.m34 = -1.0 / 500.0
+            portalTransform = CATransform3DRotate(portalTransform, 0.6, 0, 1, 0)
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 100, y: 180)
+            portal.transform = portalTransform
+            let reporterRect = CGRect(x: 100, y: 180, width: 60, height: 100)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 480)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 100, y: 180)
+            livePortal.transform = portalTransform
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let unmaskedPortal = CGRect(x: 160, y: 180, width: 120, height: 100)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { unmaskedPortal.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in perspective portal, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("An unpinnable CALayer.mask or mask sublayer under an uncopied reporter is hidden and cleared instead of painted opaque black",
+              arguments: [false, true])
+        func writtenInPlaceMaskUnderUncopiedReporterHidesInsteadOfRevealing(nestedInMaskSublayer: Bool) async throws {
+            func makeHalfAlphaSurface() throws -> IOSurface {
+                let surface = try #require(IOSurface(properties: [.width: 160, .height: 100, .bytesPerElement: 4, .pixelFormat: 0x4247_5241]))
+                surface.lock(options: [], seed: nil)
+                defer { surface.unlock(options: [], seed: nil) }
+                let context = CGContext(data: surface.baseAddress, width: surface.width, height: surface.height, bitsPerComponent: 8,
+                                        bytesPerRow: surface.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                context?.clear(CGRect(x: 0, y: 0, width: 160, height: 100))
+                context?.setFillColor(UIColor.white.cgColor)
+                context?.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+                return surface
+            }
+
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let secret = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            secret.backgroundColor = .magenta
+            let surfaceLayer = CALayer()
+            surfaceLayer.frame = secret.bounds
+            surfaceLayer.contents = try makeHalfAlphaSurface()
+            if nestedInMaskSublayer {
+                let container = CALayer()
+                container.frame = secret.bounds
+                container.addSublayer(surfaceLayer)
+                secret.layer.mask = container
+            } else {
+                secret.layer.mask = surfaceLayer
+            }
+            let reporterRect = CGRect(x: 20, y: 40, width: 80, height: 100)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(secret)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let maskCopy = try #require(frame.copies.index().copies(of: surfaceLayer).first)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(maskCopy.isHidden == true)
+            #expect(maskCopy.contents == nil)
+            #expect(maskCopy.backgroundColor == nil)
+            #expect(maskCopy.sublayers == nil)
+
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let liveSecret = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            liveSecret.backgroundColor = .magenta
+            let liveSurfaceLayer = CALayer()
+            liveSurfaceLayer.frame = liveSecret.bounds
+            liveSurfaceLayer.contents = try makeHalfAlphaSurface()
+            if nestedInMaskSublayer {
+                let container = CALayer()
+                container.frame = liveSecret.bounds
+                container.addSublayer(liveSurfaceLayer)
+                liveSecret.layer.mask = container
+            } else {
+                liveSecret.layer.mask = liveSurfaceLayer
+            }
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(liveSecret)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let hiddenRight = CGRect(x: 100, y: 40, width: 80, height: 100)
+            let revealed = pixels.points(where: Self.isMagenta).filter { hiddenRight.contains($0) }
+            #expect(revealed.isEmpty, "\(revealed.count) magenta pixels revealed outside the uncopied reporter by blacked-out mask")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
         @Test(
             "Main-thread cost of pinning a partly covered layer's backing store, per layer (prints, doesn't assert)",
             .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")

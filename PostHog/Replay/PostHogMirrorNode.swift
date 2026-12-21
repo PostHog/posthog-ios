@@ -718,9 +718,7 @@
         /// without downscaling past `copyPixelScale` (falling back to capture scale if a non-`.resize` store exceeds
         /// `maxPixels` at native density). Returns the bitmap's byte size and whether it was drawn below `contentsScale`,
         /// or nil when it can't be copied within `maxPixels`.
-        func pinBackingStore(captureScale: CGFloat, maxPixels: Int,
-                             interpolationQuality: CGInterpolationQuality? = nil) -> (bytes: Int, resampled: Bool)?
-        {
+        func pinBackingStore(captureScale: CGFloat, maxPixels: Int) -> (bytes: Int, resampled: Bool)? {
             dispatchPrecondition(condition: .onQueue(.main))
             guard let backingStore = liveBackingStore else { return nil }
             let safeContentsScale = contentsScale > 0 && contentsScale.isFinite ? contentsScale : 1
@@ -748,7 +746,7 @@
                 requestedScale: requestedScale,
                 maxPixels: maxPixels,
                 downscaleToFit: false,
-                interpolationQuality: interpolationQuality ?? (requestedScale < safeContentsScale ? .low : .high),
+                interpolationQuality: requestedScale < safeContentsScale ? .low : .high,
                 scratch: scratch
             ) {
                 copied = nativeOrResize
@@ -765,7 +763,7 @@
                           requestedScale: cappedScale,
                           maxPixels: maxPixels,
                           downscaleToFit: false,
-                          interpolationQuality: interpolationQuality ?? .low,
+                          interpolationQuality: .low,
                           scratch: scratch
                       )
             {
@@ -916,6 +914,22 @@
         /// materialized layers.
         func convert(_ rect: CGRect, to target: MirrorNode) -> CGRect {
             mappedUp(rect, to: target) ?? convertThroughLayers(rect, to: target)
+        }
+
+        /// Exact 2D affine transform from this node's bounds coordinates to `target`'s, or nil if any step up to
+        /// `target` is 3D, non-affine, passes through a transform layer, or `target` isn't an ancestor.
+        func affineTransform(to target: MirrorNode) -> CGAffineTransform? {
+            var composed = CATransform3DIdentity
+            var node = self
+            while node !== target {
+                guard let parent = node.superlayer, node.kind != .transform, parent.kind != .transform else { return nil }
+                let step = node.transform(toSuperlayer: parent)
+                guard CATransform3DIsAffine(step) else { return nil }
+                composed = CATransform3DConcat(composed, step)
+                node = parent
+            }
+            guard CATransform3DIsAffine(composed) else { return nil }
+            return CATransform3DGetAffineTransform(composed)
         }
 
         /// Core Animation's own mapping up to an ancestor, checked against it: affine steps compose exactly, and a 3D step

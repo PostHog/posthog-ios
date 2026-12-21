@@ -676,6 +676,9 @@
                     sharedBackingStoreLayers.add(source)
                     copy.setBackingStoreContents(contents)
                     walk.backingStoreNodes.append(copy)
+                    walk.copies.recordMutable(copy)
+                } else if Self.isWrittenInPlace(contents) {
+                    walk.copies.recordMutable(copy)
                 }
             }
 

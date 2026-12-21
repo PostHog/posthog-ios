@@ -112,6 +112,8 @@
             private var laterCopies: [ObjectIdentifier: [MirrorNode]] = [:]
             /// In-place copies hidden because a portal that hides its source draws the source instead.
             private var hiddenByPortal: Set<ObjectIdentifier> = []
+            /// Copies whose contents can change in place before `materialize` (live backing stores or written in place).
+            private var mutableCopies: [MirrorNode] = []
 
             var count: Int { copies.count }
 
@@ -156,6 +158,10 @@
                 hiddenByPortal.insert(ObjectIdentifier(copy))
             }
 
+            mutating func recordMutable(_ copy: MirrorNode) {
+                mutableCopies.append(copy)
+            }
+
             func sources(in range: Range<Int>) -> [CALayer] {
                 copies[range].compactMap(\.source)
             }
@@ -168,7 +174,8 @@
             }
 
             func index() -> CopyIndex {
-                CopyIndex(bySource: bySource, laterCopies: laterCopies, hiddenByPortal: hiddenByPortal, count: copies.count)
+                CopyIndex(bySource: bySource, laterCopies: laterCopies, hiddenByPortal: hiddenByPortal,
+                          mutableCopies: mutableCopies, count: copies.count)
             }
         }
 
@@ -183,6 +190,7 @@
             fileprivate let bySource: [ObjectIdentifier: MirrorNode]
             fileprivate let laterCopies: [ObjectIdentifier: [MirrorNode]]
             fileprivate let hiddenByPortal: Set<ObjectIdentifier>
+            let mutableCopies: [MirrorNode]
             let count: Int
 
             /// Whether `copy`, or a layer above it up to `root`, is hidden because a portal draws its source instead.
@@ -404,7 +412,8 @@
                 var remaining: [PostHogReplayIntegration.MaskedRegion] = []
                 for (regionIndex, region) in regions.enumerated() {
                     guard !inline.contains(regionIndex) || blockedWithoutRect.remove(region.owner) != nil else { continue }
-                    // A rect-only or portal region drawn in the mirror is masked where its copies are drawn.
+                    // A rect-only or portal region drawn in the mirror is masked where its copies are drawn; an uncopied
+                    // extent reporter can supply an outset rect when a mutable backing store under it was downsampled.
                     let rects = extents.drawnRects[regionIndex] ?? (pass.blocked.contains(region.owner) ? pass.copyRects(of: region.object) : nil)
                     remaining += rects.map { rects in
                         rects.map { PostHogReplayIntegration.MaskedRegion(region.object, rect: $0, inline: region.inline) }

@@ -56,8 +56,9 @@ import Foundation
                 // autocapture is disabled, so purge it rather than let a later re-enable transmit
                 // a crash that happened while the project was opted out.
                 purgePendingCrashReportIfNeeded()
-                purgeProcessContexts(postHog)
-                if let appFolderUrl = postHog.storage?.appFolderUrl {
+                // An app extension may share its host's storage, where the host keeps kill data for its local setting.
+                if Self.ownsKillData, let appFolderUrl = postHog.storage?.appFolderUrl {
+                    purgeProcessContexts(postHog)
                     PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
                 }
 
@@ -242,6 +243,14 @@ import Foundation
             #else
                 false
             #endif
+        }
+
+        /// Whether this process saves kill data (process contexts and run state), so it may delete it.
+        private static var ownsKillData: Bool {
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                if #available(iOS 27.0, *) { return true }
+            #endif
+            return supportsLowMemoryKillDetection
         }
 
         private static var supportsLowMemoryKillDetection: Bool {

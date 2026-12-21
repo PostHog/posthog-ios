@@ -147,6 +147,20 @@ final class PostHogRunStateTrackerTest {
         #expect(PostHogProcessContextStore.takeContext(in: contexts, pid: 7, launchId: "earlier-launch") == nil)
     }
 
+    @Test("ignores and deletes a context older than the store's age limit")
+    func ignoresExpiredContext() throws {
+        let contexts = directory.appendingPathComponent("contexts")
+        try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+        let file = contexts.appendingPathComponent("7.json")
+        try JSONSerialization.data(withJSONObject: [PostHogProcessContextStore.launchIdKey: "killed-launch"]).write(to: file)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-PostHogProcessContextStore.maxAge - 60)], ofItemAtPath: file.path
+        )
+
+        #expect(PostHogProcessContextStore.takeContext(in: contexts, pid: 7, launchId: "killed-launch") == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test("the crash context carries this launch's ID")
     func crashContextCarriesLaunchId() throws {
         var persisted: [Data] = []

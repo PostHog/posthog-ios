@@ -107,8 +107,15 @@ final class PostHogProcessContextStore {
     /// Static, so it runs before a store for this process deletes a file left under the same process ID.
     static func takeContext(in directory: URL, pid: Int32, launchId: String) -> (context: [String: Any], lastWritten: Date)? {
         let url = directory.appendingPathComponent("\(pid).json")
-        guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-              let data = try? Data(contentsOf: url),
+        guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
+            return nil
+        }
+        // Runs before the store's own pruning, so its age limit is applied here too.
+        guard Date().timeIntervalSince(lastWritten) <= maxAge else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url),
               let context = fromJSONData(data),
               context[launchIdKey] as? String == launchId
         else {

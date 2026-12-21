@@ -276,6 +276,32 @@ class PostHogIntegrationInstallationTest {
         }
 
         #if os(macOS)
+            @Test("an environment that can't detect low memory kills leaves another process's kill data when remote config disables autocapture")
+            func unsupportedEnvironmentKeepsKillDataWhenRemotelyDisabled() throws {
+                let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableReachabilityForTesting = true
+                config.errorTrackingConfig.autoCapture = true
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
+                // Left by a host app with captureLowMemoryKills on, which ignores the remote setting.
+                let runState = storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName)
+                try Data("{}".utf8).write(to: runState)
+                let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+                try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: contexts.appendingPathComponent("7.json"))
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                #expect(sut.getErrorTrackingIntegration() == nil)
+                #expect(FileManager.default.fileExists(atPath: runState.path))
+                #expect(FileManager.default.fileExists(atPath: contexts.appendingPathComponent("7.json").path))
+            }
+
             @Test("an environment that can't detect low memory kills leaves the saved run state of another process sharing the storage")
             func unsupportedEnvironmentKeepsRunState() {
                 // An app extension sharing its host's app group takes the same path as macOS here.

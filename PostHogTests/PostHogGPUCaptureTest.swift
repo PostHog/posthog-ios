@@ -3677,14 +3677,10 @@
             CATransaction.commit()
             CATransaction.flush()
 
-            let drawnBackingStore = try #require(drawn.layer.contents as AnyObject?)
-            try #require(try Self.kind(of: drawnBackingStore) == "CABackingStore")
-            let labelContents = label.layer.contents as AnyObject?
-            let labelBackingStore: AnyObject?
-            if let labelContents, (try? Self.kind(of: labelContents)) == "CABackingStore" {
-                labelBackingStore = labelContents
-            } else {
-                labelBackingStore = nil
+            // Confirm the live window view has a real `CABackingStore` so step 4 exercises `prepareBackingStores`.
+            try autoreleasepool {
+                let liveDrawnContents = try #require(drawn.layer.contents as AnyObject?)
+                try #require(try Self.kind(of: liveDrawnContents) == "CABackingStore")
             }
 
             // 1. Target Metal/CARenderer creation on an exiting pthread.
@@ -3709,55 +3705,118 @@
             warmTarget.detachWarmUpTreeOnMain()
 
             // 3. Direct backing-store copy via the dedicated non-exiting worker pthread, invoked from an exiting pthread.
-            // Sample retain counts before `setBackingStoreContents` retains the stores on the nodes, so after
-            // `prepareBackingStore` swaps `.liveBackingStore` for `.value(cgImage)` the counts must match exactly.
-            let drawnRetainBefore = CFGetRetainCount(drawnBackingStore)
-            let labelRetainBefore = labelBackingStore.map { CFGetRetainCount($0) }
+            final class BackingStoreDeallocProbe {
+                let onDeinit: () -> Void
+                init(_ onDeinit: @escaping () -> Void) {
+                    self.onDeinit = onDeinit
+                }
 
-            let drawnNode = MirrorNode(kind: .plain)
-            drawnNode.bounds = drawn.layer.bounds
-            drawnNode.contentsScale = drawn.layer.contentsScale
-            drawnNode.contentsGravity = drawn.layer.contentsGravity
-            drawnNode.setBackingStoreContents(drawnBackingStore)
-
-            var labelNode: MirrorNode?
-            if let labelBackingStore {
-                let node = MirrorNode(kind: .plain)
-                node.bounds = label.layer.bounds
-                node.contentsScale = label.layer.contentsScale
-                node.contentsGravity = label.layer.contentsGravity
-                node.setBackingStoreContents(labelBackingStore)
-                labelNode = node
+                deinit {
+                    onDeinit()
+                }
             }
-
-            let beforeDirectCopy = readCommitId()
+            var probeKey: UInt8 = 0
+            var drawnDeallocated = false
+            var labelDeallocated = false
+            var labelHadBackingStore = false
+            var scratchClearedAfterDrawn = false
+            var scratchClearedAfterLabel = true
             var workerRan = false
-            try runOnExitingPthread {
-                workerRan = MirrorNode.withBackingStoreCopyScratch { scratch in
-                    drawnNode.prepareBackingStore(captureScale: 1, scratch: scratch)
-                    labelNode?.prepareBackingStore(captureScale: 1, scratch: scratch)
+            let beforeDirectCopy = readCommitId()
+
+            try autoreleasepool {
+                let drawnBackingStore: AnyObject = try autoreleasepool {
+                    let view = DrawnView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    let store = try #require(view.layer.contents as AnyObject?)
+                    view.layer.contents = nil
+                    return store
+                }
+                try #require(try Self.kind(of: drawnBackingStore) == "CABackingStore")
+                objc_setAssociatedObject(
+                    drawnBackingStore,
+                    &probeKey,
+                    BackingStoreDeallocProbe { drawnDeallocated = true },
+                    .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                )
+
+                let labelBackingStore: AnyObject? = autoreleasepool {
+                    let view = UILabel(frame: CGRect(x: 0, y: 0, width: 80, height: 30))
+                    view.text = "Hello"
+                    view.textColor = .black
+                    view.backgroundColor = .white
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    guard let store = view.layer.contents as AnyObject?,
+                          (try? Self.kind(of: store)) == "CABackingStore"
+                    else { return nil }
+                    view.layer.contents = nil
+                    return store
+                }
+                if let labelBackingStore {
+                    labelHadBackingStore = true
+                    objc_setAssociatedObject(
+                        labelBackingStore,
+                        &probeKey,
+                        BackingStoreDeallocProbe { labelDeallocated = true },
+                        .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                    )
+                }
+
+                let drawnNode = MirrorNode(kind: .plain)
+                drawnNode.bounds = drawn.layer.bounds
+                drawnNode.contentsScale = drawn.layer.contentsScale
+                drawnNode.contentsGravity = drawn.layer.contentsGravity
+                drawnNode.setBackingStoreContents(drawnBackingStore)
+
+                var labelNode: MirrorNode?
+                if let labelBackingStore {
+                    let node = MirrorNode(kind: .plain)
+                    node.bounds = label.layer.bounds
+                    node.contentsScale = label.layer.contentsScale
+                    node.contentsGravity = label.layer.contentsGravity
+                    node.setBackingStoreContents(labelBackingStore)
+                    labelNode = node
+                }
+
+                try runOnExitingPthread {
+                    workerRan = MirrorNode.withBackingStoreCopyScratch { scratch in
+                        drawnNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                        scratchClearedAfterDrawn = scratch.contents == nil
+                        if let labelNode {
+                            labelNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                            scratchClearedAfterLabel = scratch.contents == nil
+                        }
+                    }
+                }
+                #expect(!drawnNode.hasLiveBackingStore)
+                let drawnCopied = try #require(drawnNode.contents as AnyObject?)
+                #expect(CFGetTypeID(drawnCopied) == CGImage.typeID)
+                if let labelNode {
+                    #expect(!labelNode.hasLiveBackingStore)
+                    let labelCopied = try #require(labelNode.contents as AnyObject?)
+                    #expect(CFGetTypeID(labelCopied) == CGImage.typeID)
+                }
+                // Positive control: the associated probes stay alive while the backing stores are still in scope.
+                #expect(!drawnDeallocated, "dealloc probe fired while DrawnView CABackingStore was still alive")
+                if labelHadBackingStore {
+                    #expect(!labelDeallocated, "dealloc probe fired while UILabel CABackingStore was still alive")
                 }
             }
             #expect(workerRan)
             #expect(readCommitId() == beforeDirectCopy, "backing-store copy from exiting pthread committed a CATransaction")
-            #expect(CFGetRetainCount(drawnBackingStore) == drawnRetainBefore, "scratch layer retained DrawnView CABackingStore")
-            // Read via `map` to match `labelRetainBefore` without creating an extra `if let` strong binding in Debug builds.
-            if let labelRetainBefore {
-                #expect(labelBackingStore.map { CFGetRetainCount($0) } == labelRetainBefore,
-                        "scratch layer retained UILabel CABackingStore")
-            }
-            let drawnCopied = try #require(drawnNode.contents as AnyObject?)
-            #expect(CFGetTypeID(drawnCopied) == CGImage.typeID)
-            if let labelNode {
-                let labelCopied = try #require(labelNode.contents as AnyObject?)
-                #expect(CFGetTypeID(labelCopied) == CGImage.typeID)
+            #expect(scratchClearedAfterDrawn, "copyBackingStore left DrawnView CABackingStore on scratch layer")
+            #expect(scratchClearedAfterLabel, "copyBackingStore left UILabel CABackingStore on scratch layer")
+            #expect(drawnDeallocated, "DrawnView CABackingStore leaked after backing-store copy")
+            if labelHadBackingStore {
+                #expect(labelDeallocated, "UILabel CABackingStore leaked after backing-store copy")
             }
 
             // 4. Full prewarm + build + off-main prepareBackingStores + materialize + exiting-pthread encode/readback.
             await prewarm(mirror, for: window)
             CATransaction.flush()
 
-            let frameRetainBefore = CFGetRetainCount(drawnBackingStore)
             let frame = try autoreleasepool {
                 try #require(mirror.build(window: window, scale: 1))
             }
@@ -3765,7 +3824,11 @@
             frame.freeze()
             PostHogGPUMirrorCapture.encodeQueue.sync {}
             #expect(readCommitId() == beforePrepare, "prepareBackingStores committed a CATransaction")
-            #expect(CFGetRetainCount(drawnBackingStore) == frameRetainBefore, "prepareBackingStores retained CABackingStore")
+            var scratchClearedAfterPrepare = false
+            #expect(MirrorNode.withBackingStoreCopyScratch { scratch in
+                scratchClearedAfterPrepare = scratch.contents == nil
+            })
+            #expect(scratchClearedAfterPrepare, "prepareBackingStores left CABackingStore on scratch layer")
 
             try #require(frame.materializeIfNeeded() == .ready)
             CATransaction.flush()

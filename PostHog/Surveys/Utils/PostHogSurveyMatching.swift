@@ -85,7 +85,7 @@
                     }
                     return surveyMatchingRerun
                 }
-                // When surveys are cached, getSurveys calls back synchronously, so this lands after the pass's completion.
+                // Non-forced getSurveys calls back synchronously, so any rerun lands after the pass's main completion.
                 guard rerun else { return }
                 DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
             }
@@ -153,11 +153,12 @@
         }
 
         var canEvaluateSurveyFeatureFlags: Bool {
-            freshFeatureFlagsLock.withLock {
+            guard let remoteConfig = postHog?.remoteConfig else { return false }
+            return freshFeatureFlagsLock.withLock {
                 surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable
-            } && postHog?.remoteConfig?.isLoadingFeatureFlags != true
+            } && !remoteConfig.isLoadingFeatureFlags
                 // Checking a flag before any have loaded would read no value and filter out flag-gated surveys.
-                && postHog?.remoteConfig?.getFeatureFlags() != nil
+                && remoteConfig.getFeatureFlags() != nil
         }
 
         func subscribeToRemoteConfigUpdates() {

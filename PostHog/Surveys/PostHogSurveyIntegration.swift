@@ -22,7 +22,11 @@
         private let kSurveySeenKeyPrefix = "seenSurvey_"
         private let kSurveyResponseKey = "$survey_response"
 
-        var postHog: PostHogSDK?
+        private let postHogLock = NSLock()
+        private var _postHog: PostHogSDK?
+        private var _progressStore: SurveyProgressStore?
+        var postHog: PostHogSDK? { postHogLock.withLock { _postHog } }
+        private var progressStore: SurveyProgressStore? { postHogLock.withLock { _progressStore } }
         var config: PostHogConfig? { postHog?.config }
         private var storage: PostHogStorage? { postHog?.storage }
         private var remoteConfig: PostHogRemoteConfig? { postHog?.remoteConfig }
@@ -66,7 +70,6 @@
         /// Whether the delegate reported this attempt on screen. A survey closed before then (for example
         /// while its popup delay runs) was never shown, so it is not marked seen or reported dismissed.
         private var activeSurveyShown = false
-        private var progressStore: SurveyProgressStore?
         private var activeProgressWasPersisted = false
         private var activeSurveySubmissionId: String?
         private var activeSurveyLanguage: String?
@@ -85,10 +88,20 @@
         private var activeSurveyCompleted: Bool = false
         private var activeSurveyQuestionIndex: Int = 0
 
+        private func setInstalledPostHog(_ postHog: PostHogSDK?, progressStore: SurveyProgressStore?) {
+            let previous = postHogLock.withLock { () -> (PostHogSDK?, SurveyProgressStore?) in
+                defer {
+                    _postHog = postHog
+                    _progressStore = progressStore
+                }
+                return (_postHog, _progressStore)
+            }
+            _ = previous
+        }
+
         func install(_ postHog: PostHogSDK) -> PostHogIntegrationInstallResult {
             installIfNeeded(using: Self.integrationInstallState) {
-                self.postHog = postHog
-                if let storage = postHog.storage { progressStore = SurveyProgressStore(storage: storage) }
+                setInstalledPostHog(postHog, progressStore: postHog.storage.map(SurveyProgressStore.init))
                 start()
             }
         }
@@ -96,7 +109,7 @@
         func uninstall(_ postHog: PostHogSDK) {
             uninstallIfNeeded(from: postHog, installedPostHog: self.postHog, state: Self.integrationInstallState) {
                 stop()
-                self.postHog = nil
+                setInstalledPostHog(nil, progressStore: nil)
             }
         }
 
@@ -196,9 +209,10 @@
         }
 
         /// Reads the survey state a matching pass needs under one survey state lock. The lock is released
-        /// before the filter runs, because evaluating feature flags can call user code.
+        /// before the filter runs so flag evaluation never runs while holding the cross-process file lock.
         private func readSurveyMatchingState(for surveys: [PostHogSurvey], supportsResume: Bool) -> SurveyMatchingState {
-            guard let storage, !surveys.isEmpty else { return SurveyMatchingState() }
+            let (postHog, progressStore) = postHogLock.withLock { (_postHog, _progressStore) }
+            guard let storage = postHog?.storage, !surveys.isEmpty else { return SurveyMatchingState() }
             return storage.withSurveyState { generation in
                 SurveyMatchingState(
                     seen: storage.getDictionary(forKey: .surveySeen) ?? [:],
@@ -235,11 +249,11 @@
         }
 
         private func getSurveys(forceReload: Bool = false, callback: @escaping SurveyCallback) {
-            guard let remoteConfig else {
+            guard let postHog, let remoteConfig = postHog.remoteConfig else {
                 return
             }
 
-            guard let config = config, config._surveys else {
+            guard postHog.config._surveys else {
                 hedgeLog("Surveys disabled. Not loading surveys.")
                 return callback([])
             }
@@ -297,13 +311,14 @@
                     DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
                     return
                 }
-                guard hasActiveSurveyWindow(), canShowNextSurvey(), beginSurveyMatchingPass() else { return }
+                guard postHog != nil, hasActiveSurveyWindow(), canShowNextSurvey(), beginSurveyMatchingPass() else { return }
 
                 let refreshGeneration = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
                 let inputs = surveyMatchingInputs
                 runSurveyMatchingPass { [weak self] in
                     guard let self else { return }
-                    // The callback can run later or never (first load), so the pass ends when this block returns.
+                    // Non-forced getSurveys calls back synchronously, so defer clears in-flight on early
+                    // return (e.g. after uninstall) and otherwise queues any rerun after the main completion.
                     defer { self.endSurveyMatchingPass() }
                     self.matchActiveSurveys(inputs: inputs) { activeSurveys, stateGeneration in
                         DispatchQueue.main.async { [weak self] in
@@ -399,11 +414,12 @@
 
         /// Mark a survey as seen
         private func setSurveySeen(survey: PostHogSurvey, generation: String? = nil) {
-            storage?.withSurveyState { currentGeneration in
+            guard let storage else { return }
+            storage.withSurveyState { currentGeneration in
                 guard generation == nil || generation == currentGeneration else { return }
-                var seenKeys = storage?.getDictionary(forKey: .surveySeen) ?? [:]
+                var seenKeys = storage.getDictionary(forKey: .surveySeen) ?? [:]
                 seenKeys[getSurveySeenKey(survey)] = true
-                storage?.setDictionary(forKey: .surveySeen, contents: seenKeys)
+                storage.setDictionary(forKey: .surveySeen, contents: seenKeys)
                 // The wait period runs from the show (see `handleSurveyShown`), so submit and dismiss don't move it.
             }
         }
@@ -838,7 +854,8 @@
             requireEventActivation: Bool = false, matchedGeneration: String? = nil
         ) -> Bool {
             activeSurveyLock.withLock {
-                guard let storage else { return false }
+                let (postHog, progressStore) = postHogLock.withLock { (_postHog, _progressStore) }
+                guard let storage = postHog?.storage else { return false }
                 return storage.withSurveyState { generation in
                     if activeSurvey == nil {
                         guard matchedGeneration == nil || matchedGeneration == generation else { return false }

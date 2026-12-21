@@ -76,6 +76,51 @@
             integration.uninstall(postHog)
         }
 
+        @Test("concurrent matching passes and uninstall do not race on postHog")
+        func concurrentMatchingAndUninstall() throws {
+            let survey = try matchingSurvey("concurrent", ["linked_flag_key": "flag-a"])
+            for _ in 0 ..< 10 {
+                let postHog = getSut()
+                defer {
+                    postHog.reset()
+                    postHog.close()
+                }
+                let integration = try getSurveyIntegration(postHog)
+                integration.setSurveys([survey])
+
+                let group = DispatchGroup()
+                let start = DispatchSemaphore(value: 0)
+                let queue = DispatchQueue(label: "test.surveys.uninstall.race", attributes: .concurrent)
+
+                for _ in 0 ..< 4 {
+                    group.enter()
+                    queue.async {
+                        _ = start.wait(timeout: .now() + 5)
+                        for _ in 0 ..< 25 {
+                            integration.getActiveMatchingSurveys { _ in }
+                        }
+                        group.leave()
+                    }
+                }
+                group.enter()
+                queue.async {
+                    _ = start.wait(timeout: .now() + 5)
+                    integration.uninstall(postHog)
+                    group.leave()
+                }
+
+                for _ in 0 ..< 5 {
+                    start.signal()
+                }
+                #expect(group.wait(timeout: .now() + 10) == .success)
+                #expect(integration.postHog == nil)
+
+                var callbackCalled = false
+                integration.getActiveMatchingSurveys { _ in callbackCalled = true }
+                #expect(!callbackCalled)
+            }
+        }
+
         #if os(iOS)
             @MainActor
             private func displayingSDK() -> (PostHogSDK, PostHogSurveyIntegration, SurveyDisplayController) {
@@ -275,6 +320,55 @@
                 await drainMainQueue()
                 #expect(integration.canShowNextSurvey())
                 integration.uninstall(postHog)
+            }
+
+            @MainActor
+            @Test("uninstall during an off-main matching pass does not activate a survey or start another pass")
+            func uninstallDuringPassBlocksActivation() async throws {
+                let (postHog, integration, controller) = displayingSDK()
+                defer { postHog.reset()
+                    postHog.close()
+                }
+                let storage = try #require(postHog.storage)
+                postHog.config.setBeforeSend { _ in nil }
+                integration.setSurveys([try matchingSurvey("uninstalled")])
+
+                let originalRunner = integration.runSurveyMatchingPass
+                let passFinished = AsyncLatch()
+                integration.runSurveyMatchingPass = { work in
+                    originalRunner {
+                        work()
+                        passFinished.signal()
+                    }
+                }
+
+                let entered = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                storage.testOnSurveyStateLock = {
+                    storage.testOnSurveyStateLock = nil
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+
+                integration.showNextSurvey()
+                try #require(entered.wait(timeout: .now() + 5) == .success)
+                // Queue a rerun before uninstalling so the rerun path is exercised too.
+                integration.showNextSurvey()
+
+                integration.uninstall(postHog)
+                #expect(integration.postHog == nil)
+
+                release.signal()
+                await passFinished.wait(timeout: 3)
+                await drainMainQueue()
+
+                #expect(integration.canShowNextSurvey())
+                #expect(controller.displayedSurvey == nil)
+
+                var dispatchedAfterUninstall = false
+                integration.runSurveyMatchingPass = { _ in dispatchedAfterUninstall = true }
+                integration.showNextSurvey()
+                #expect(!dispatchedAfterUninstall)
             }
         #endif
     }

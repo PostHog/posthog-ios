@@ -87,11 +87,21 @@ testOniOSSimulator:
 
 # Mounted interaction tests use a small test host and the SDK's real survey views.
 # Override SURVEY_UI_DESTINATION to select an installed simulator explicitly.
-SURVEY_UI_DESTINATION ?= platform=iOS Simulator,name=$$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/^[[:space:]]*//; s/ \(.*//')
+# Boots the simulator and warms up the test host once before running the suite.
 testSurveyUI:
-	set -o pipefail && xcrun xcodebuild test -project PostHog.xcodeproj -scheme PostHogSurveyUI \
-	  -destination "$(SURVEY_UI_DESTINATION)" -parallel-testing-enabled NO \
-	  $(SURVEY_UI_XCODEBUILD_ARGS) | tee survey-ui-tests.log | xcpretty
+	@set -euo pipefail; \
+	udid="$$(scripts/boot-ios-simulator.sh "$(SURVEY_UI_DESTINATION)")"; \
+	dest="$${udid:+platform=iOS Simulator,id=$$udid}"; \
+	dest="$${dest:-$(SURVEY_UI_DESTINATION)}"; \
+	xcrun xcodebuild build-for-testing -project PostHog.xcodeproj -scheme PostHogSurveyUI \
+	  -destination "$$dest" -parallel-testing-enabled NO 2>&1 | tee survey-ui-tests.log | xcpretty; \
+	echo "Warming up the survey test host"; \
+	xcrun xcodebuild test-without-building -project PostHog.xcodeproj -scheme PostHogSurveyUI \
+	  -destination "$$dest" -parallel-testing-enabled NO \
+	  -only-testing:PostHogSurveyUITests/SurveyAutoSubmitUITests/testCustomSkipButtonText 2>&1 | xcpretty || true; \
+	xcrun xcodebuild test-without-building -project PostHog.xcodeproj -scheme PostHogSurveyUI \
+	  -destination "$$dest" -parallel-testing-enabled NO \
+	  $(SURVEY_UI_XCODEBUILD_ARGS) 2>&1 | tee -a survey-ui-tests.log | xcpretty
 	@grep -qE "Test Case .*SurveyAutoSubmitUITests.* passed" survey-ui-tests.log || { \
 	  echo "error: no survey UI tests executed."; exit 1; }
 
@@ -100,11 +110,12 @@ testSurveyUI:
 # UIKit presentation needs an app host. Keep the rest of the suite hostless: it relies on
 # xctest's bundle identity and app-group entitlements. Override the destination for a specific OS.
 testPresentationMasks:
-	@device="$$(xcrun simctl list devices available | grep -E '^[[:space:]]*iPhone' | head -1 | sed -E 's/^[[:space:]]*//; s/ \(.*//')"; \
-	[ -n "$$device" ] || { echo "No available iPhone simulator found."; exit 1; }; \
-	set -o pipefail; \
+	@set -euo pipefail; \
+	udid="$$(scripts/boot-ios-simulator.sh "$(PRESENTATION_TEST_DESTINATION)")"; \
+	dest="$${udid:+platform=iOS Simulator,id=$$udid}"; \
+	dest="$${dest:-$(PRESENTATION_TEST_DESTINATION)}"; \
 	xcrun xcodebuild test -project PostHog.xcodeproj -scheme PostHog \
-	  -destination "$${PRESENTATION_TEST_DESTINATION:-platform=iOS Simulator,name=$$device}" \
+	  -destination "$$dest" \
 	  -parallel-testing-enabled NO \
 	  POSTHOG_PRESENTATION_TEST_HOST='$$(BUILT_PRODUCTS_DIR)/PostHogExample.app/PostHogExample' \
 	  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$$(inherited) TEST_PRESENTATION_MASKS' \

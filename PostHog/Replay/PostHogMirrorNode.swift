@@ -651,30 +651,26 @@
 
         private static let maxBackingStorePixels = 4_194_304
 
-        /// `encodeQueue` only. Single reused scratch layer with actions disabled: allocating per copy without
-        /// committing leaks each layer into the worker thread's uncommitted implicit transaction, and clearing
-        /// `contents` after each render avoids retaining the host's `CABackingStore`.
-        private static let backingStoreScratchLayer: CALayer = {
-            let layer = CALayer()
-            let disabled = NSNull()
-            layer.actions = [
-                "bounds": disabled,
-                "contents": disabled,
-                "contentsGravity": disabled,
-                "contentsScale": disabled,
-                "contentsRect": disabled,
-                "contentsCenter": disabled,
-            ]
-            return layer
-        }()
+        /// Runs `body` synchronously with the single scratch `CALayer` owned exclusively by
+        /// `BackingStoreCopyWorker`'s non-exiting pthread. Returns `false` if the worker thread could not start.
+        static func withBackingStoreCopyScratch(_ body: @escaping (CALayer) -> Void) -> Bool {
+            BackingStoreCopyWorker.shared.sync(body)
+        }
 
-        /// `encodeQueue` only. Replaces a live `CABackingStore` with a copied `CGImage` on this node before main-thread
-        /// `materialize`, keeping pixel copy work off-main without committing any `CATransaction`.
-        func prepareBackingStore(captureScale: CGFloat) {
-            dispatchPrecondition(condition: .onQueue(PostHogGPUMirrorCapture.encodeQueue))
+        #if TESTING
+            static var backingStoreCopyWaitingCallersForTesting: Int {
+                BackingStoreCopyWorker.shared.waitingCallersForTesting
+            }
+        #endif
+
+        /// Runs exclusively on `BackingStoreCopyWorker`'s non-exiting pthread. Replaces a live `CABackingStore` with a
+        /// copied `CGImage` on this node before main-thread `materialize`, keeping pixel copy work off-main without
+        /// committing any `CATransaction`.
+        func prepareBackingStore(captureScale: CGFloat, scratch: CALayer) {
+            assert(BackingStoreCopyWorker.isOnWorkerThread, "prepareBackingStore must run on BackingStoreCopyWorker's non-exiting pthread")
             guard case let .liveBackingStore(backingStore) = _contents else { return }
             autoreleasepool {
-                if let copied = copyBackingStore(backingStore, captureScale: captureScale) {
+                if let copied = copyBackingStore(backingStore, captureScale: captureScale, scratch: scratch) {
                     _contents = .value(copied.image)
                     _contentsGravity = .resize
                     _contentsScale = copied.scale
@@ -683,6 +679,14 @@
                 } else {
                     _contents = .value(nil)
                 }
+            }
+        }
+
+        /// Fail-closed fallback when the backing-store copy worker cannot be started, so a live `CABackingStore` never
+        /// reaches `CARenderer`.
+        func clearLiveBackingStore() {
+            if case .liveBackingStore = _contents {
+                _contents = .value(nil)
             }
         }
 
@@ -715,7 +719,7 @@
 
         /// Copies the backing store into an image sized to this node's bounds; unclipped content spilling past
         /// bounds under a non-resizing `contentsGravity` is clipped to the bounds.
-        private func copyBackingStore(_ contents: Any, captureScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+        private func copyBackingStore(_ contents: Any, captureScale: CGFloat, scratch: CALayer) -> (image: CGImage, scale: CGFloat)? {
             let size = bounds.size
             let rawScale = contentsScale
             let safeContentsScale = rawScale > 0 && rawScale.isFinite ? rawScale : 1
@@ -755,7 +759,6 @@
             context.interpolationQuality = .high
             context.translateBy(x: 0, y: CGFloat(pixelsHeight))
             context.scaleBy(x: CGFloat(pixelsWidth) / size.width, y: -CGFloat(pixelsHeight) / size.height)
-            let scratch = Self.backingStoreScratchLayer
             scratch.bounds = CGRect(origin: .zero, size: size)
             scratch.contents = contents
             scratch.contentsGravity = contentsGravity
@@ -872,6 +875,132 @@
                 maxY = Swift.max(maxY, projectedY)
             }
             return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+    }
+
+    /// Runs all off-main backing-store `CALayer.render(in:)` copies on one lazily started, detached, non-exiting
+    /// pthread without a `RunLoop`. A reapable GCD worker commits any implicit `CATransaction` created by mutating
+    /// a `CALayer` when GCD reaps the idle thread (`CA::Transaction::release_thread`). Because this thread never exits
+    /// and has no `RunLoop`, its implicit transaction is never committed; `CA_ASSERT_MAIN_THREAD_TRANSACTIONS=1` still
+    /// traps on layer mutation off-main, since that assertion checks the mutating thread rather than the commit.
+    private final class BackingStoreCopyWorker {
+        static let shared = BackingStoreCopyWorker()
+
+        private static let workerKey: pthread_key_t? = {
+            var key = pthread_key_t()
+            return pthread_key_create(&key, nil) == 0 ? key : nil
+        }()
+
+        static var isOnWorkerThread: Bool {
+            guard let key = workerKey else { return true }
+            return pthread_getspecific(key) != nil
+        }
+
+        private let callerLock = NSLock()
+        private let workCondition = NSCondition()
+        private var started = false
+        private var pendingWork: ((CALayer) -> Void)?
+        private var completed = false
+
+        #if TESTING
+            private let waitingCallersLock = NSLock()
+            private var waitingCallers = 0
+
+            var waitingCallersForTesting: Int {
+                waitingCallersLock.withLock { waitingCallers }
+            }
+        #endif
+
+        func sync(_ body: @escaping (CALayer) -> Void) -> Bool {
+            #if TESTING
+                waitingCallersLock.withLock { waitingCallers += 1 }
+                callerLock.lock()
+                waitingCallersLock.withLock { waitingCallers -= 1 }
+            #else
+                callerLock.lock()
+            #endif
+            defer { callerLock.unlock() }
+
+            workCondition.lock()
+            if !started {
+                guard startThread() else {
+                    workCondition.unlock()
+                    return false
+                }
+                started = true
+            }
+            completed = false
+            pendingWork = body
+            workCondition.signal()
+            while !completed {
+                workCondition.wait()
+            }
+            pendingWork = nil
+            workCondition.unlock()
+            return true
+        }
+
+        private func startThread() -> Bool {
+            var attr = pthread_attr_t()
+            guard pthread_attr_init(&attr) == 0 else { return false }
+            defer { pthread_attr_destroy(&attr) }
+            guard pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 else { return false }
+            // Align QoS with `encodeQueue` (`userInitiated`) to avoid priority inversion during frame capture.
+            _ = pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0)
+
+            let context = Unmanaged.passRetained(self).toOpaque()
+            var thread: pthread_t?
+            let result = pthread_create(&thread, &attr, { rawPointer in
+                let worker = Unmanaged<BackingStoreCopyWorker>.fromOpaque(rawPointer).takeRetainedValue()
+                pthread_setname_np("com.posthog.replay.backingStoreCopy")
+                worker.run()
+                return nil
+            }, context)
+            if result != 0 {
+                Unmanaged<BackingStoreCopyWorker>.fromOpaque(context).release()
+                return false
+            }
+            return true
+        }
+
+        private func takeNextWork() -> (CALayer) -> Void {
+            workCondition.lock()
+            defer { workCondition.unlock() }
+            while true {
+                if let work = pendingWork {
+                    pendingWork = nil
+                    return work
+                }
+                workCondition.wait()
+            }
+        }
+
+        private func run() {
+            if let key = Self.workerKey {
+                pthread_setspecific(key, UnsafeRawPointer(bitPattern: 1))
+            }
+            let scratch = CALayer()
+            let disabled = NSNull()
+            scratch.actions = [
+                "bounds": disabled,
+                "contents": disabled,
+                "contentsGravity": disabled,
+                "contentsScale": disabled,
+                "contentsRect": disabled,
+                "contentsCenter": disabled,
+            ]
+            while true {
+                autoreleasepool {
+                    let work = takeNextWork()
+                    work(scratch)
+                    // Always drop references to the host's `CABackingStore`, even if `work` returns early.
+                    scratch.contents = nil
+                }
+                workCondition.lock()
+                completed = true
+                workCondition.signal()
+                workCondition.unlock()
+            }
         }
     }
 #endif

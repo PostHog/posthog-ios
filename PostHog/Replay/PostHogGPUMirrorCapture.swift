@@ -332,6 +332,8 @@
                         return
                     }
                     target.attachWarmUpTreeOnMain()
+                    // Running warm-up on `encodeQueue` lets `drainEncodeQueue()` skip or await it on `didEnterBackground`
+                    // and serializes `CARenderer` renders on the shared `MTLCommandQueue`, though another size queues behind it.
                     Self.encodeQueue.async { [self] in
                         if Self.encodeGeneration == encodeGen {
                             target.renderWarmUpAndWait()

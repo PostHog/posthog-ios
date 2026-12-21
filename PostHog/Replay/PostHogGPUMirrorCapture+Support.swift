@@ -113,15 +113,23 @@
                 }
             }
 
-            /// `encodeQueue`. Copies live `CABackingStore`s into `CGImage`s off-main without committing any `CATransaction`.
+            /// `encodeQueue`. Copies live `CABackingStore`s into `CGImage`s on the dedicated non-exiting copy pthread
+            /// without committing any `CATransaction`.
             private func prepareBackingStores(_ nodes: [MirrorNode], ifStillAt generation: Int) {
                 dispatchPrecondition(condition: .onQueue(PostHogGPUMirrorCapture.encodeQueue))
                 guard stageLock.withLock({ stage == .preparing }) else { return }
-                for node in nodes {
-                    guard PostHogGPUMirrorCapture.encodeGeneration == generation,
-                          stageLock.withLock({ stage == .preparing })
-                    else { break }
-                    node.prepareBackingStore(captureScale: target.scale)
+                if PostHogGPUMirrorCapture.encodeGeneration == generation {
+                    let copied = MirrorNode.withBackingStoreCopyScratch { [self] scratch in
+                        for node in nodes {
+                            guard PostHogGPUMirrorCapture.encodeGeneration == generation,
+                                  stageLock.withLock({ stage == .preparing })
+                            else { break }
+                            node.prepareBackingStore(captureScale: target.scale, scratch: scratch)
+                        }
+                    }
+                    if !copied {
+                        nodes.forEach { $0.clearLiveBackingStore() }
+                    }
                 }
                 let waiters: [() -> Void] = stageLock.withLock {
                     if stage == .preparing {

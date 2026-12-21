@@ -80,6 +80,7 @@ extension QueueEndpoint where Record == PostHogEvent {
             maxBatchBytes: captureV1MaxBatchBytes,
             maxRecordBytes: { api.aiEventCap.limitBytes },
             removeContent: { $0.removingAiContent() },
+            dropFromNextAttempt: { api.dropFromCaptureV1Retry(path: PostHogApi.captureV1AiPath, uuids: $0) },
             maxQueueBytes: aiMaxQueueBytes,
             send: { events, completion in
                 api.captureAi(events: events, completion: completion)

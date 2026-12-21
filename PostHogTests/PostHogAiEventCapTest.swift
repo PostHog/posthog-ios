@@ -238,6 +238,19 @@ final class PostHogAiEventCapTest {
         #expect(atFloor.aiEventCap.limitBytes == PostHogAiEventCap.learnedFloorBytes + headroom)
     }
 
+    @Test("keeps the learned cap across reset()")
+    func resetKeepsCap() async {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        respond(headers: [PostHogAiEventCap.headerName: "5000000"])
+        await send(lane)
+
+        lane.storage.reset()
+
+        let relaunched = PostHogApi(lane.config, storage: PostHogStorage(lane.config))
+        #expect(relaunched.aiEventCap.limitBytes == 5_000_000 + headroom)
+    }
+
     @Test("persists the cap per project token")
     func persistedCapKeyedByToken() async {
         let lane = makeLane()
@@ -259,6 +272,50 @@ final class PostHogAiEventCapTest {
 
     private static func tooBig(limit: Int = 12_000_000) -> [String: Any] {
         ["result": "drop", "details": "ai_event_too_big", "limit": limit, "size": limit + 1000]
+    }
+
+    /// The second request went as the next attempt of the first: same request ID and `created_at`.
+    private func expectNextAttempt(_ sent: [URLRequest]) {
+        #expect(sent.map { $0.value(forHTTPHeaderField: "PostHog-Attempt") } == ["1", "2"])
+        #expect(sent[1].value(forHTTPHeaderField: "PostHog-Request-Id") == sent[0].value(forHTTPHeaderField: "PostHog-Request-Id"))
+        #expect(server.parseRequest(sent[1])?["created_at"] as? String == server.parseRequest(sent[0])?["created_at"] as? String)
+    }
+
+    private static func entryId(of event: PostHogEvent, in queue: PostHogQueue<PostHogEvent>) -> String? {
+        queue.fileQueue.peekEntries(100).first { PostHogEvent.fromJSON($0.data)?.uuid == event.uuid }?.id
+    }
+
+    @Test("counts an event refused for its size that can't go again without its content as dropped for ai_event_too_big")
+    func unresentRefusalsCountAsDropped() throws {
+        let wasLogging = hedgeLogEnabled
+        hedgeLogEnabled = true
+        defer { hedgeLogEnabled = wasLogging }
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        let resendable = generation(inputBytes: 2000)
+        let alreadyStripped = try #require(generation(inputBytes: 2000).removingAiContent())
+        let withoutContent = PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["$ai_model": "gpt"])
+        let overLimitWithoutContent = PostHogEvent(
+            event: "$ai_generation", distinctId: "user",
+            properties: ["$ai_input": "prompt", "blob": String(repeating: "b", count: 1_100_000)]
+        )
+        let events = [resendable, alreadyStripped, withoutContent, overLimitWithoutContent]
+        let uuids = events.map(\.uuid.postHogUuidString)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "results": Dictionary(uniqueKeysWithValues: uuids.map { ($0, Self.tooBig(limit: 1_000_000)) }),
+        ])
+        let identity = CaptureV1RequestIdentity(uuids: Set(uuids), requestId: "request", attempt: 1, createdAt: "now")
+
+        var result: PostHogUploadInfo?
+        let output = try captureStdout {
+            result = lane.api.captureV1Result(
+                PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AiPath, data: body,
+                events: events, identity: identity
+            )
+        }
+
+        #expect(result?.sizeRefusedRecordIds == [resendable.uuid.postHogUuidString])
+        #expect(output.contains("Capture \(PostHogApi.captureV1AiPath) (status 200): 3 dropped (ai_event_too_big: 3), 0 duplicates dropped, 0 to retry."))
     }
 
     @Test("sends an event refused for its size again once without its content, and learns the limit")
@@ -377,6 +434,118 @@ final class PostHogAiEventCapTest {
             #expect(Set(uuids(sent[1])) == [large.uuid.postHogUuidString, flaky.uuid.postHogUuidString])
             #expect(sent.map { $0.value(forHTTPHeaderField: "PostHog-Attempt") } == ["1", "2"])
         }
+    }
+
+    @Test("retries an event asked to retry as the next attempt when an event refused beside it can't go again")
+    func retryKeepsIdentityBesideUnresentRefusal() async throws {
+        try await withMockedClock { clock in
+            let lane = makeLane()
+            defer { tearDown(lane) }
+            let withoutContent = PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["$ai_model": "gpt"])
+            let flaky = PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["$ai_model": "gpt"])
+            respond { uuid, index in
+                guard index == 1 else { return ["result": "ok"] }
+                return uuid == withoutContent.uuid.postHogUuidString ? Self.tooBig() : ["result": "retry"]
+            }
+            lane.queue.add(withoutContent)
+            lane.queue.add(flaky)
+            lane.queue.flush()
+            await waitUntil { lane.queue.currentRetryCountForTesting == 1 && !lane.queue.isFlushingForTesting }
+            clock.date = clock.date.addingTimeInterval(maxRetryDelay + 1)
+            lane.queue.flush()
+            await waitUntil { lane.queue.depth == 0 }
+
+            let sent = requests(lane)
+            try #require(sent.count == 2)
+            #expect(uuids(sent[1]) == [flaky.uuid.postHogUuidString])
+            expectNextAttempt(sent)
+        }
+    }
+
+    @Test("resends only the refused event that has content, as the next attempt, when two are refused for their size")
+    func resendKeepsIdentityBesideUnresentRefusal() async throws {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        let strippable = generation(inputBytes: 2000)
+        let withoutContent = PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["$ai_model": "gpt"])
+        respond { _, index in index == 1 ? Self.tooBig() : ["result": "ok"] }
+        lane.queue.add(strippable)
+        lane.queue.add(withoutContent)
+        lane.queue.flush()
+        await waitUntil { lane.queue.depth == 0 && self.requests(lane).count == 2 }
+
+        let sent = requests(lane)
+        try #require(sent.count == 2)
+        #expect(uuids(sent[1]) == [strippable.uuid.postHogUuidString])
+        expectNextAttempt(sent)
+    }
+
+    @Test("keeps the next attempt's identity when the stripped copy of a refused event can't be stored")
+    func unstoredResendLeavesTheNextAttempt() async throws {
+        try await withMockedClock { clock in
+            let lane = makeLane()
+            defer { tearDown(lane) }
+            let large = generation(inputBytes: 2000)
+            let flaky = PostHogEvent(event: "$ai_span", distinctId: "user")
+            let server = self.server
+            server.aiResponseHandler = { request, index in
+                if index == 1, let id = Self.entryId(of: large, in: lane.queue) {
+                    lane.queue.fileQueue.remove(ids: [id])
+                }
+                let results = server.parsePostHogEvents(request).map(\.uuid.postHogUuidString).map { uuid -> (String, [String: Any]) in
+                    guard index == 1 else { return (uuid, ["result": "ok"]) }
+                    return (uuid, uuid == large.uuid.postHogUuidString ? Self.tooBig() : ["result": "retry"])
+                }
+                return HTTPStubsResponse(jsonObject: ["results": Dictionary(uniqueKeysWithValues: results)], statusCode: 200, headers: nil)
+            }
+            lane.queue.add(large)
+            lane.queue.add(flaky)
+            lane.queue.flush()
+            await waitUntil { lane.queue.currentRetryCountForTesting == 1 && !lane.queue.isFlushingForTesting }
+            clock.date = clock.date.addingTimeInterval(maxRetryDelay + 1)
+            lane.queue.flush()
+            await waitUntil { lane.queue.depth == 0 }
+
+            let sent = requests(lane)
+            try #require(sent.count == 2)
+            #expect(uuids(sent[1]) == [flaky.uuid.postHogUuidString])
+            expectNextAttempt(sent)
+        }
+    }
+
+    @Test("goes on with the rest of the flush after an immediate resend for size")
+    func resendKeepsDrainingTheFlush() async {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        let first = generation(inputBytes: 3 * 1024 * 1024)
+        let second = generation(inputBytes: 3 * 1024 * 1024)
+        respond { uuid, index in
+            index == 1 && uuid == first.uuid.postHogUuidString ? Self.tooBig() : ["result": "ok"]
+        }
+        // Over the byte threshold, the second add flushes both, in two requests.
+        lane.queue.add(first)
+        lane.queue.add(second)
+        await waitUntil { lane.queue.depth == 0 && self.requests(lane).count == 3 }
+
+        #expect(lane.queue.depth == 0)
+        #expect(requests(lane).flatMap { self.uuids($0) } == [first, first, second].map(\.uuid.postHogUuidString))
+    }
+
+    @Test("removes a queued event dropped for a learned cap right away, even when the rest of its batch is retried")
+    func droppedEntryRemovedDespiteRetry() async {
+        let lane = makeLane()
+        defer { tearDown(lane) }
+        lane.queue.add(PostHogEvent(event: "$ai_span", distinctId: "user"))
+        lane.queue.add(PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["metadata": String(repeating: "a", count: 4_000_000)]))
+        respond(headers: [PostHogAiEventCap.headerName: "3000000"])
+        await send(lane)
+        respond(status: 503)
+
+        lane.queue.flush()
+        await waitUntil { self.requests(lane).count == 2 && !lane.queue.isFlushingForTesting }
+
+        #expect(lane.queue.depth == 1)
+        #expect(lane.queue.currentRetryCountForTesting == 1)
     }
 
     @Test("strips and sends again an event alone in a request refused with a 413")

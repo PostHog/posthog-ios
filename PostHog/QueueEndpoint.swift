@@ -81,6 +81,10 @@ struct QueueEndpoint<Record> {
     /// The record without its content, or `nil` when it has none to remove.
     var removeContent: ((Record) -> Record?)?
 
+    /// Told the IDs of records a response asked to send again that the queue drops instead, such as a
+    /// record whose copy without its content couldn't be stored, so the next attempt counts only the records it sends.
+    var dropFromNextAttempt: ((Set<String>) -> Void)?
+
     /// FIFO limit on the total size of queued records on disk, on top of
     /// `maxQueueSize`. `nil` limits by count only.
     var maxQueueBytes: Int?

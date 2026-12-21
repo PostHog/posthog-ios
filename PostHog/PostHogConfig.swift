@@ -529,7 +529,8 @@ public typealias BeforeSendBlock = @Sendable (PostHogEvent) -> PostHogEvent?
     /// its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
     /// `$ai_output_state` and `$ai_tools`), so its metadata survives. The value caps the serialized
     /// properties, like PostHog's own cap, and the SDK allows 64 KiB more for the rest of the event.
-    /// In 4.x the value capped the whole serialized event, so a small value now lets up to 64 KiB more through.
+    /// In earlier 4.x releases the value capped the whole serialized event and defaulted to `8454144`, so a
+    /// small value now lets up to 64 KiB more through.
     /// A value above `48000000` uses `48000000` and logs a warning when `debug` is on. A value of `0` or
     /// less leaves it unset.
     /// Default: unset (`0`).

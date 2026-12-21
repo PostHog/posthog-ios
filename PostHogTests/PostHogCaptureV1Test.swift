@@ -39,6 +39,11 @@ final class PostHogCaptureV1Test {
         try #require(server.parseRequest(request))
     }
 
+    /// Events without AI content, one per UUID in order, for reading a response about them.
+    private func events(_ uuids: [String]) -> [PostHogEvent] {
+        uuids.compactMap(UUID.init(uuidString:)).map { PostHogEvent(event: "test", distinctId: "user", uuid: $0) }
+    }
+
     @Test("sends events to /i/v1/analytics/events with Bearer auth and V1 headers")
     func sendsV1Request() async throws {
         let api = makeApi(requestHeaders: [
@@ -140,7 +145,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             result = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath,
-                data: Data("not json".utf8), uuids: uuids, identity: identity
+                data: Data("not json".utf8), events: events(uuids), identity: identity
             )
         }
 
@@ -150,8 +155,8 @@ final class PostHogCaptureV1Test {
         #expect(result?.retryRecordIds?.isEmpty ?? true)
     }
 
-    @Test("counts a terminal status as the whole batch dropped, except a 413, which the queue resolves", arguments: [
-        (400, 2, 2), (401, 2, 2), (402, 2, 2), (415, 2, 2), (413, 1, 0), (413, 2, 0),
+    @Test("counts a terminal status as the whole batch dropped, except a multi-event 413", arguments: [
+        (400, 2, 2), (401, 2, 2), (402, 2, 2), (415, 2, 2), (413, 1, 1), (413, 2, 0),
     ])
     func terminalStatusCounts(status: Int, count: Int, dropped: Int) throws {
         let wasLogging = hedgeLogEnabled
@@ -163,7 +168,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: status, error: nil), path: PostHogApi.captureV1AiPath,
-                data: nil, uuids: uuids, identity: identity
+                data: nil, events: events(uuids), identity: identity
             )
         }
 
@@ -187,11 +192,11 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AiPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
-        #expect(output.contains("Capture \(PostHogApi.captureV1AiPath) (status 200): 1 dropped (misrouted_event: 1), 0 duplicates dropped, 0 to retry."))
+        #expect(output.contains("Capture \(PostHogApi.captureV1AiPath) (status 200): 2 dropped (ai_event_too_big: 1, misrouted_event: 1), 0 duplicates dropped, 0 to retry."))
         for uuid in uuids {
             #expect(!output.contains(uuid))
         }
@@ -214,7 +219,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AiPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -240,7 +245,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             result = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -263,7 +268,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -276,7 +281,7 @@ final class PostHogCaptureV1Test {
         let identity = CaptureV1RequestIdentity(uuids: Set(uuids), requestId: "request", attempt: 1, createdAt: "now")
         let info = PostHogUploadInfo(statusCode: 200, error: URLError(.networkConnectionLost))
 
-        let result = makeApi().captureV1Result(info, path: PostHogApi.captureV1AnalyticsPath, data: nil, uuids: uuids, identity: identity)
+        let result = makeApi().captureV1Result(info, path: PostHogApi.captureV1AnalyticsPath, data: nil, events: events(uuids), identity: identity)
 
         #expect(result.statusCode == 200)
         #expect(result.retryRecordIds?.isEmpty ?? true)
@@ -1411,6 +1416,28 @@ final class PostHogCaptureAiTest {
         #expect(stored.properties["$ai_model"] as? String == "gpt")
         #expect(stored.properties["$ai_content_removal_reason"] as? String == "event_too_large")
         #expect(stored.properties["$ai_event_bytes_before_removal"] as? Int ?? 0 > overLimit.utf8.count)
+    }
+
+    @Test("captureAi returns the UUID of an event over the size limit and overwrites the caller's removal markers")
+    func overwritesCallerRemovalMarkers() async throws {
+        let sut = makeSDK(configure: { $0.captureAiMaxEventBytes = 1024 })
+        defer { sut.close() }
+        let overLimit = String(repeating: "a", count: 1024 + PostHogAiEventCap.headroomBytes)
+
+        let uuid = sut.captureAi("$ai_generation", properties: [
+            "$ai_input": overLimit,
+            "$ai_content_removal_reason": "caller",
+            "$ai_event_bytes_before_removal": 1,
+        ])
+        await waitUntil { self.server.aiRequests.count == 1 }
+
+        let request = try #require(server.aiRequests.first)
+        let event = try #require(server.parsePostHogEvents(request).first)
+        #expect(uuid != nil)
+        #expect(event.uuid.postHogUuidString == uuid)
+        #expect(event.properties["$ai_input"] == nil)
+        #expect(event.properties["$ai_content_removal_reason"] as? String == "event_too_large")
+        #expect(event.properties["$ai_event_bytes_before_removal"] as? Int ?? 0 > overLimit.utf8.count)
     }
 
     @Test("a 404 from the AI endpoint keeps the batch for retry")

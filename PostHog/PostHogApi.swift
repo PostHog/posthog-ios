@@ -264,7 +264,7 @@ class PostHogApi {
                 if info.statusCode == 404 {
                     self.warnCaptureNotFoundOnce(url: url, path: path)
                 }
-                completion(self.captureV1Result(info, path: path, data: data, uuids: uuids, identity: identity))
+                completion(self.captureV1Result(info, path: path, data: data, events: events, identity: identity))
             }
         }.resume()
     }
@@ -312,16 +312,19 @@ class PostHogApi {
     /// the next request retries under the same identity.
     ///
     /// On the AI path an event refused for its size, by an `ai_event_too_big` drop or a 413 for a request
-    /// of one event, is reported in `sizeRefusedRecordIds` and not counted as a drop: the queue resends it
-    /// without its content, or drops it when it has none. A `limit` on such a drop teaches the AI event cap.
+    /// of one event, is reported in `sizeRefusedRecordIds` and not counted as a drop when its copy without
+    /// its content fits the AI event cap: the queue resends that copy. Otherwise the refusal stands and is
+    /// counted like any other drop. A `limit` on such a drop teaches the AI event cap.
     func captureV1Result(
         _ info: PostHogUploadInfo,
         path: String,
         data: Data?,
-        uuids: [String],
+        events: [PostHogEvent],
         identity: CaptureV1RequestIdentity
     ) -> PostHogUploadInfo {
+        let uuids = events.map(\.uuid.postHogUuidString)
         var retryUuids: Set<String> = []
+        var refusedForSize: [String] = []
         var sizeRefusedUuids: Set<String> = []
         var dropped = 0
         var droppedByDetails: [String: Int] = [:]
@@ -353,7 +356,7 @@ class PostHogApi {
                         if let limit = entry["limit"] as? Int {
                             aiEventCap.observe(limit)
                         }
-                        sizeRefusedUuids.insert(uuid)
+                        refusedForSize.append(uuid)
                         continue
                     }
                     dropped += 1
@@ -362,10 +365,19 @@ class PostHogApi {
                     break
                 }
             }
+            // Decided once every `limit` in the response is learned.
+            for uuid in refusedForSize {
+                if canResendWithoutContent(uuid, in: events) {
+                    sizeRefusedUuids.insert(uuid)
+                } else {
+                    dropped += 1
+                    droppedByDetails[Self.aiEventTooBigDetails, default: 0] += 1
+                }
+            }
         } else if statusCode.map(isCaptureV1RetriableStatusCode) ?? true {
             // No response or a retriable status: the whole batch is resent.
             retryUuids = Set(uuids)
-        } else if statusCode == 413, path == Self.captureV1AiPath, uuids.count == 1 {
+        } else if statusCode == 413, path == Self.captureV1AiPath, uuids.count == 1, canResendWithoutContent(uuids[0], in: events) {
             sizeRefusedUuids.insert(uuids[0])
         } else if statusCode != 413 || uuids.count == 1 {
             // A terminal status loses the whole batch. The queue halves and resends a multi-event 413.
@@ -373,7 +385,7 @@ class PostHogApi {
         }
 
         if !sizeRefusedUuids.isEmpty {
-            hedgeLog("Capture \(path): \(sizeRefusedUuids.count) event(s) refused for their size.")
+            hedgeLog("Capture \(path): \(sizeRefusedUuids.count) event(s) refused for their size, sending them again without their content.")
         }
 
         if dropped > 0 || duplicatesDropped > 0 || !retryUuids.isEmpty {
@@ -397,6 +409,27 @@ class PostHogApi {
             retryRecordIds: statusCode.map { 200 ... 299 ~= $0 } == true ? retryUuids : nil,
             sizeRefusedRecordIds: sizeRefusedUuids.isEmpty ? nil : sizeRefusedUuids
         )
+    }
+
+    /// Whether the event refused for its size can go once more: it still has content to remove, so it
+    /// wasn't resent for its size already, and its copy without it fits the AI event cap.
+    private func canResendWithoutContent(_ uuid: String, in events: [PostHogEvent]) -> Bool {
+        guard let event = events.first(where: { $0.uuid.postHogUuidString == uuid }),
+              let stripped = event.removingAiContent(),
+              let data = toJSONData(stripped.toJSON(droppingNullProperties: true))
+        else { return false }
+        return data.count <= aiEventCap.limitBytes
+    }
+
+    /// Leaves `uuids` out of the request `path` retries next, for events the queue won't send again.
+    func dropFromCaptureV1Retry(path: String, uuids: Set<String>) {
+        captureV1Lock.withLock {
+            guard let pending = captureV1PendingRetry[path] else { return }
+            let rest = pending.uuids.subtracting(uuids)
+            captureV1PendingRetry[path] = rest.isEmpty ? nil : CaptureV1RequestIdentity(
+                uuids: rest, requestId: pending.requestId, attempt: pending.attempt, createdAt: pending.createdAt
+            )
+        }
     }
 
     /// Legacy properties and the capture V1 option each one fills, in the

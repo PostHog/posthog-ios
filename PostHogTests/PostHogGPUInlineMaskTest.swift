@@ -1610,14 +1610,16 @@
             func median(_ values: [Double]) -> Double {
                 values.sorted()[values.count / 2]
             }
-            var turn1: [Double] = [], total: [Double] = []
+            var turn1: [Double] = [], turn2: [Double] = [], turn3: [Double] = [], total: [Double] = []
             for _ in 0 ..< 9 {
                 let start = CACurrentMediaTime()
                 let result = try await capture(fixture, scale: 2)
                 total.append((CACurrentMediaTime() - start) * 1000)
                 turn1.append(result.turn1Milliseconds)
+                turn2.append(result.turn2Milliseconds)
+                turn3.append(result.turn3Milliseconds)
             }
-            print("PHOTO-COST median ms: turn1 \(median(turn1)), capture through encode \(median(total))")
+            print("PHOTO-COST median ms: turn1 \(median(turn1)), turn2 \(median(turn2)), turn3 \(median(turn3)), capture through encode \(median(total))")
         }
 
         @Test(
@@ -1650,7 +1652,7 @@
             func median(_ values: [Double]) -> Double {
                 values.sorted()[values.count / 2]
             }
-            var off: [Double] = [], cold: [Double] = [], warm: [Double] = []
+            var off: [Double] = [], cold: [Double] = [], warm: [Double] = [], warmT2: [Double] = [], warmT3: [Double] = []
             for _ in 0 ..< 9 {
                 mask.isEnabledForTesting = false
                 off.append(try await capture(fixture).turn1Milliseconds)
@@ -1663,9 +1665,12 @@
                     _ = try await capture(fixture)
                 }
                 mask.waitForTextDrawsForTesting()
-                warm.append(try await capture(fixture).turn1Milliseconds)
+                let warmResult = try await capture(fixture)
+                warm.append(warmResult.turn1Milliseconds)
+                warmT2.append(warmResult.turn2Milliseconds)
+                warmT3.append(warmResult.turn3Milliseconds)
             }
-            print("INLINE-COST turn1 ms median: walk+freeze \(median(off)), walk+inline+freeze cold \(median(cold)), warm \(median(warm))")
+            print("INLINE-COST turn1 ms median: walk+freeze \(median(off)), walk+inline+freeze cold \(median(cold)), warm \(median(warm)), turn2 \(median(warmT2)), turn3 \(median(warmT3))")
             print("INLINE-COST turn1 ms min: walk+freeze \(off.min() ?? 0), walk+inline+freeze cold \(cold.min() ?? 0), warm \(warm.min() ?? 0)")
         }
 
@@ -1702,16 +1707,81 @@
             func median(_ values: [Double]) -> Double {
                 values.sorted()[values.count / 2]
             }
-            var turn1: [Double] = [], total: [Double] = [], rects = 0
+            var turn1: [Double] = [], turn2: [Double] = [], turn3: [Double] = [], total: [Double] = [], rects = 0
             for _ in 0 ..< 31 {
                 let start = CACurrentMediaTime()
                 let result = try await capture(fixture, scale: 2)
                 total.append((CACurrentMediaTime() - start) * 1000)
                 turn1.append(result.turn1Milliseconds)
+                turn2.append(result.turn2Milliseconds)
+                turn3.append(result.turn3Milliseconds)
                 rects = result.rectRegions.count
             }
-            print("NOCAPTURE-COST rects \(rects), median ms: turn1 \(median(turn1)), capture through encode \(median(total)); "
+            print("NOCAPTURE-COST rects \(rects), median ms: turn1 \(median(turn1)), turn2 \(median(turn2)), turn3 \(median(turn3)), capture through encode \(median(total)); "
                 + "min turn1 \(turn1.min() ?? 0)")
+        }
+
+        private final class DrawnRowView: UIView {
+            private let index: Int
+
+            init(frame: CGRect, index: Int) {
+                self.index = index
+                super.init(frame: frame)
+                isOpaque = false
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) {
+                fatalError()
+            }
+
+            override func draw(_ rect: CGRect) {
+                UIColor(white: index.isMultiple(of: 2) ? 0.94 : 0.88, alpha: 1).setFill()
+                UIRectFill(rect)
+                let text = "Row \(index): custom draw(_:) backing store" as NSString
+                text.draw(at: CGPoint(x: 4, y: 1), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 12),
+                    .foregroundColor: UIColor.darkText,
+                ])
+            }
+        }
+
+        @Test(
+            "Cost of 40 custom draw(_:) CABackingStore views at 2x: turn 1, turn 2, turn 3 and total (prints, doesn't assert)",
+            .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")
+        )
+        func drawnViewsCost() async throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+            let fixture = try await makeFixture(window: window)
+            defer { fixture.close() }
+            fixture.config.maskAllTextInputs = false
+            fixture.config.maskAllImages = false
+            await prewarm(fixture.mirror, for: window, scale: 2)
+            var firstContents: AnyObject?
+            for row in 0 ..< 40 {
+                let view = DrawnRowView(frame: CGRect(x: 16, y: 60 + CGFloat(row) * 20, width: 370, height: 18), index: row)
+                view.contentScaleFactor = 2
+                window.addSubview(view)
+                view.layer.displayIfNeeded()
+                if firstContents == nil { firstContents = view.layer.contents as AnyObject? }
+            }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            let sampleContents = try #require(firstContents)
+            let sampleKind = try #require(CFCopyTypeIDDescription(CFGetTypeID(sampleContents)) as String?)
+            try #require(sampleKind == "CABackingStore", "expected CABackingStore, got \(sampleKind)")
+            var turn1: [Double] = [], turn2: [Double] = [], turn3: [Double] = [], total: [Double] = []
+            for _ in 0 ..< 15 {
+                let start = CACurrentMediaTime()
+                let result = try await capture(fixture, scale: 2)
+                total.append((CACurrentMediaTime() - start) * 1000)
+                turn1.append(result.turn1Milliseconds)
+                turn2.append(result.turn2Milliseconds)
+                turn3.append(result.turn3Milliseconds)
+            }
+            print("DRAWN-COST median ms: turn1 \(Self.median(turn1)), turn2 \(Self.median(turn2)), turn3 \(Self.median(turn3)), "
+                + "capture through encode \(Self.median(total)); "
+                + "max turn1 \(turn1.max() ?? 0), max turn2 \(turn2.max() ?? 0), max turn3 \(turn3.max() ?? 0)")
         }
 
         // MARK: - ph-no-capture under masked views, and run styling

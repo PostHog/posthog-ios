@@ -62,11 +62,12 @@
             lifecycle.simulateAppDidEnterBackground()
         }
 
-        /// `freeze`, then waits for the encode queue to make the frame's layers, for a test that reads them or encodes on
-        /// main.
+        /// `freeze`, waits for off-main backing-store prep, then materializes the frame's layers on main, for a test
+        /// that reads them or encodes directly.
         func freezeAndMaterialize(_ frame: PostHogGPUMirrorCapture.Frame) {
             frame.freeze()
             PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            _ = frame.materializeIfNeeded()
         }
 
         func makeFixture(window: UIWindow? = nil, gpu: Bool = true) async throws -> GPUCaptureFixture {
@@ -125,6 +126,10 @@
                     }
                 }
             })
+        }
+
+        static func median(_ values: [Double]) -> Double {
+            values.sorted()[values.count / 2]
         }
 
         func makeMirror() throws -> PostHogGPUMirrorCapture {

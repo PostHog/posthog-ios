@@ -1,6 +1,7 @@
 #if os(iOS) && canImport(Metal) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
     import IOSurface
+    import Metal
     @testable import PostHog
     import QuartzCore
     import SwiftUI
@@ -3428,9 +3429,9 @@
             #expect(mirror.needsPrewarm(for: window.bounds.size, scale: scale))
         }
 
-        // MARK: - Layers made off main
+        // MARK: - Deferred materialization and main-thread CATransaction safety
 
-        @Test("A host change after turn 1, before the frame's layers are made off main, doesn't reach the frame")
+        @Test("A host change after turn 1, before the frame's layers are made on turn 2, doesn't reach the frame")
         func hostChangeBeforeMaterializeIsNotCopied() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
@@ -3448,6 +3449,7 @@
             CATransaction.flush()
             unblock()
             PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            try #require(frame.materializeIfNeeded() == .ready)
             #expect(frame.encode())
             let image = await readback(frame)
             frame.release()
@@ -3456,11 +3458,16 @@
             #expect(pixels[130, 230] == .white)
         }
 
-        @Test("A background drain skips a frame's queued layer make and render, and the frame's release still detaches and frees its layers",
+        @Test("A background drain skips a frame's queued backing-store prep or render, and the frame's release still detaches and frees its layers",
               arguments: [false, true])
         func drainedFrameStillDetaches(madeBeforeDrain: Bool) async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            // Include a drawn view so `freeze()` queues off-main backing-store prep when `!madeBeforeDrain`.
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3469,7 +3476,7 @@
             if !madeBeforeDrain { frame.freeze() }
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
-                // As on `didEnterBackground`, with the make (or only the render) still queued.
+                // As on `didEnterBackground`, with backing-store prep (or only the render) still queued.
                 PostHogReplayIntegration.drainGPUEncodes()
             }
             #expect(readback == nil)
@@ -3480,10 +3487,14 @@
             #expect(mirror.copiesForTesting.isEmpty)
         }
 
-        @Test("A frame released before its layers are made off main makes none and leaves nothing attached")
+        @Test("A frame released before its layers are made makes none and leaves nothing attached")
         func releaseBeforeMaterializeLeavesNothingAttached() async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3491,9 +3502,520 @@
             frame.freeze()
             frame.release()
             unblock()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
             #expect(!mirror.hasAttachedFrameForTesting)
             #expect(mirror.copiesMadeForTesting == 0)
             #expect(!frame.encode())
+        }
+
+        @Test("Off-main GPU capture stages never increment the live UIWindow CAContext.commitId or leak backing stores or mirror layers")
+        func offMainWorkNeverCommitsLiveWindowContext() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            CATransaction.flush()
+
+            let context = try #require(window.layer.value(forKey: "context") as? NSObject)
+            let readCommitId: () -> UInt32 = {
+                (context.value(forKey: "commitId") as? NSNumber)?.uint32Value ?? 0
+            }
+            // Positive check that `commitId` tracks live commits on this window.
+            let baseline = readCommitId()
+            CATransaction.begin()
+            window.layer.opacity = 0.99
+            CATransaction.commit()
+            CATransaction.flush()
+            let afterMainCommit = readCommitId()
+            #expect(afterMainCommit > baseline)
+            CATransaction.begin()
+            window.layer.opacity = 1
+            CATransaction.commit()
+            CATransaction.flush()
+
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+
+            func runOffMainBlockingMain(on queue: DispatchQueue, _ work: @escaping () -> Void) {
+                let done = DispatchSemaphore(value: 0)
+                queue.async {
+                    precondition(!Thread.isMainThread)
+                    work()
+                }
+                // Separate block so the previous closure's captures release before main checks counts.
+                queue.async { done.signal() }
+                done.wait()
+            }
+
+            // 1. Target Metal/CARenderer creation off-main does not commit the live window context.
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let key = PostHogGPUMirrorCapture.TargetKey(size: window.bounds.size, scale: 1)
+            let serialUtility = DispatchQueue(label: "test.gpuCapture.offMainUtility", qos: .utility)
+            let beforeTargetMake = readCommitId()
+            var createdTarget: PostHogGPUMirrorCapture.Target?
+            runOffMainBlockingMain(on: serialUtility) {
+                createdTarget = PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue)
+            }
+            #expect(readCommitId() == beforeTargetMake, "Target.make committed a CATransaction off-main")
+            let warmTarget = try #require(createdTarget)
+
+            // 2. Warm-up render off-main (between main-thread attach and detach) does not commit the live window context.
+            warmTarget.attachWarmUpTreeOnMain()
+            let beforeWarmRender = readCommitId()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                warmTarget.renderWarmUpAndWait()
+            }
+            #expect(readCommitId() == beforeWarmRender, "renderWarmUpAndWait committed a CATransaction off-main")
+            warmTarget.detachWarmUpTreeOnMain()
+
+            // 3. Full prewarm + build + off-main backing-store prep + materialize + off-main encode + off-main readback.
+            await prewarm(mirror, for: window)
+            CATransaction.flush()
+
+            let backingStoreRetainBefore = CFGetRetainCount(backingStore)
+            let frame = try autoreleasepool {
+                try #require(mirror.build(window: window, scale: 1))
+            }
+            // Freeze queues `prepareBackingStores` onto `encodeQueue`; block main while it completes so any
+            // `commitId` bump can only come from off-main.
+            let beforePrepare = readCommitId()
+            frame.freeze()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {}
+            #expect(readCommitId() == beforePrepare, "off-main backing-store copy committed a CATransaction")
+            #expect(CFGetRetainCount(backingStore) == backingStoreRetainBefore, "scratch layer retained backingStore")
+
+            try #require(frame.materializeIfNeeded() == .ready)
+            CATransaction.flush()
+
+            let beforeEncode = readCommitId()
+            var encoded = false
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                encoded = frame.encode()
+            }
+            #expect(encoded)
+            #expect(readCommitId() == beforeEncode, "frame.encode() committed a CATransaction off-main")
+
+            let beforeReadback = readCommitId()
+            var readbackImage: CGImage?
+            let readbackDone = DispatchSemaphore(value: 0)
+            frame.readbackResult(on: DispatchQueue.global(qos: .userInitiated)) { result in
+                precondition(!Thread.isMainThread)
+                readbackImage = result.image
+                readbackDone.signal()
+            }
+            readbackDone.wait()
+            #expect(readCommitId() == beforeReadback, "readback committed a CATransaction off-main")
+            let image = try #require(readbackImage)
+            #expect(try Pixels(image)[40, 40] == .red)
+
+            frame.release()
+            CATransaction.flush()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting > 0)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("Exiting pthreads never commit the live UIWindow CAContext.commitId or leak backing stores during GPU capture")
+        func exitingPthreadNeverCommitsLiveWindowContext() async throws {
+            final class PthreadBox {
+                let work: () -> Void
+                init(_ work: @escaping () -> Void) {
+                    self.work = work
+                }
+            }
+
+            func runOnExitingPthread(_ work: @escaping () -> Void) throws {
+                let context = Unmanaged.passRetained(PthreadBox(work)).toOpaque()
+                var thread: pthread_t?
+                let created = pthread_create(&thread, nil, { rawPointer in
+                    let box = Unmanaged<PthreadBox>.fromOpaque(rawPointer).takeRetainedValue()
+                    autoreleasepool {
+                        precondition(!Thread.isMainThread)
+                        box.work()
+                    }
+                    return nil
+                }, context)
+                guard created == 0, let thread else {
+                    Unmanaged<PthreadBox>.fromOpaque(context).release()
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(created))
+                }
+                let joined = pthread_join(thread, nil)
+                try #require(joined == 0, "pthread_join failed with \(joined)")
+            }
+
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            let label = UILabel(frame: CGRect(x: 80, y: 20, width: 80, height: 30))
+            label.text = "Hello"
+            label.textColor = .black
+            label.backgroundColor = .white
+            window.addSubview(drawn)
+            window.addSubview(label)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            label.layer.displayIfNeeded()
+            CATransaction.flush()
+
+            let context = try #require(window.layer.value(forKey: "context") as? NSObject)
+            let readCommitId: () -> UInt32 = {
+                (context.value(forKey: "commitId") as? NSNumber)?.uint32Value ?? 0
+            }
+            // Positive check that `commitId` tracks live commits on this window.
+            let baseline = readCommitId()
+            CATransaction.begin()
+            window.layer.opacity = 0.99
+            CATransaction.commit()
+            CATransaction.flush()
+            #expect(readCommitId() > baseline)
+            CATransaction.begin()
+            window.layer.opacity = 1
+            CATransaction.commit()
+            CATransaction.flush()
+
+            // Confirm the live window view has a real `CABackingStore` so step 4 exercises `prepareBackingStores`.
+            try autoreleasepool {
+                let liveDrawnContents = try #require(drawn.layer.contents as AnyObject?)
+                try #require(try Self.kind(of: liveDrawnContents) == "CABackingStore")
+            }
+
+            // 1. Target Metal/CARenderer creation on an exiting pthread.
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let key = PostHogGPUMirrorCapture.TargetKey(size: window.bounds.size, scale: 1)
+            let beforeTargetMake = readCommitId()
+            var createdTarget: PostHogGPUMirrorCapture.Target?
+            try runOnExitingPthread {
+                createdTarget = PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue)
+            }
+            #expect(readCommitId() == beforeTargetMake, "Target.make on exiting pthread committed a CATransaction")
+            let warmTarget = try #require(createdTarget)
+
+            // 2. Warm-up render on an exiting pthread (between main-thread attach and detach).
+            warmTarget.attachWarmUpTreeOnMain()
+            let beforeWarmRender = readCommitId()
+            try runOnExitingPthread {
+                warmTarget.renderWarmUpAndWait()
+            }
+            #expect(readCommitId() == beforeWarmRender, "renderWarmUpAndWait on exiting pthread committed a CATransaction")
+            warmTarget.detachWarmUpTreeOnMain()
+
+            // 3. Direct backing-store copy via the dedicated non-exiting worker pthread, invoked from an exiting pthread.
+            final class BackingStoreDeallocProbe {
+                let onDeinit: () -> Void
+                init(_ onDeinit: @escaping () -> Void) {
+                    self.onDeinit = onDeinit
+                }
+
+                deinit {
+                    onDeinit()
+                }
+            }
+            var probeKey: UInt8 = 0
+            var drawnDeallocated = false
+            var labelDeallocated = false
+            var labelHadBackingStore = false
+            var scratchClearedAfterDrawn = false
+            var scratchClearedAfterLabel = true
+            var workerRan = false
+            let beforeDirectCopy = readCommitId()
+
+            try autoreleasepool {
+                let drawnBackingStore: AnyObject = try autoreleasepool {
+                    let view = DrawnView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    let store = try #require(view.layer.contents as AnyObject?)
+                    view.layer.contents = nil
+                    return store
+                }
+                try #require(try Self.kind(of: drawnBackingStore) == "CABackingStore")
+                objc_setAssociatedObject(
+                    drawnBackingStore,
+                    &probeKey,
+                    BackingStoreDeallocProbe { drawnDeallocated = true },
+                    .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                )
+
+                let labelBackingStore: AnyObject? = autoreleasepool {
+                    let view = UILabel(frame: CGRect(x: 0, y: 0, width: 80, height: 30))
+                    view.text = "Hello"
+                    view.textColor = .black
+                    view.backgroundColor = .white
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    guard let store = view.layer.contents as AnyObject?,
+                          (try? Self.kind(of: store)) == "CABackingStore"
+                    else { return nil }
+                    view.layer.contents = nil
+                    return store
+                }
+                if let labelBackingStore {
+                    labelHadBackingStore = true
+                    objc_setAssociatedObject(
+                        labelBackingStore,
+                        &probeKey,
+                        BackingStoreDeallocProbe { labelDeallocated = true },
+                        .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                    )
+                }
+
+                let drawnNode = MirrorNode(kind: .plain)
+                drawnNode.bounds = drawn.layer.bounds
+                drawnNode.contentsScale = drawn.layer.contentsScale
+                drawnNode.contentsGravity = drawn.layer.contentsGravity
+                drawnNode.setBackingStoreContents(drawnBackingStore)
+
+                var labelNode: MirrorNode?
+                if let labelBackingStore {
+                    let node = MirrorNode(kind: .plain)
+                    node.bounds = label.layer.bounds
+                    node.contentsScale = label.layer.contentsScale
+                    node.contentsGravity = label.layer.contentsGravity
+                    node.setBackingStoreContents(labelBackingStore)
+                    labelNode = node
+                }
+
+                try runOnExitingPthread {
+                    workerRan = MirrorNode.withBackingStoreCopyScratch { scratch in
+                        drawnNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                        scratchClearedAfterDrawn = scratch.contents == nil
+                        if let labelNode {
+                            labelNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                            scratchClearedAfterLabel = scratch.contents == nil
+                        }
+                    }
+                }
+                #expect(!drawnNode.hasLiveBackingStore)
+                let drawnCopied = try #require(drawnNode.contents as AnyObject?)
+                #expect(CFGetTypeID(drawnCopied) == CGImage.typeID)
+                if let labelNode {
+                    #expect(!labelNode.hasLiveBackingStore)
+                    let labelCopied = try #require(labelNode.contents as AnyObject?)
+                    #expect(CFGetTypeID(labelCopied) == CGImage.typeID)
+                }
+                // Positive control: the associated probes stay alive while the backing stores are still in scope.
+                #expect(!drawnDeallocated, "dealloc probe fired while DrawnView CABackingStore was still alive")
+                if labelHadBackingStore {
+                    #expect(!labelDeallocated, "dealloc probe fired while UILabel CABackingStore was still alive")
+                }
+            }
+            #expect(workerRan)
+            #expect(readCommitId() == beforeDirectCopy, "backing-store copy from exiting pthread committed a CATransaction")
+            #expect(scratchClearedAfterDrawn, "copyBackingStore left DrawnView CABackingStore on scratch layer")
+            #expect(scratchClearedAfterLabel, "copyBackingStore left UILabel CABackingStore on scratch layer")
+            #expect(drawnDeallocated, "DrawnView CABackingStore leaked after backing-store copy")
+            if labelHadBackingStore {
+                #expect(labelDeallocated, "UILabel CABackingStore leaked after backing-store copy")
+            }
+
+            // 4. Full prewarm + build + off-main prepareBackingStores + materialize + exiting-pthread encode/readback.
+            await prewarm(mirror, for: window)
+            CATransaction.flush()
+
+            let frame = try autoreleasepool {
+                try #require(mirror.build(window: window, scale: 1))
+            }
+            let beforePrepare = readCommitId()
+            frame.freeze()
+            PostHogGPUMirrorCapture.encodeQueue.sync {}
+            #expect(readCommitId() == beforePrepare, "prepareBackingStores committed a CATransaction")
+            var scratchClearedAfterPrepare = false
+            #expect(MirrorNode.withBackingStoreCopyScratch { scratch in
+                scratchClearedAfterPrepare = scratch.contents == nil
+            })
+            #expect(scratchClearedAfterPrepare, "prepareBackingStores left CABackingStore on scratch layer")
+
+            try #require(frame.materializeIfNeeded() == .ready)
+            CATransaction.flush()
+
+            let beforeEncode = readCommitId()
+            var encoded = false
+            try runOnExitingPthread {
+                encoded = frame.encode()
+            }
+            #expect(encoded)
+            #expect(readCommitId() == beforeEncode, "frame.encode() on exiting pthread committed a CATransaction")
+
+            let beforeReadback = readCommitId()
+            var readbackImage: CGImage?
+            let readbackDone = DispatchSemaphore(value: 0)
+            try runOnExitingPthread {
+                frame.readbackResult(on: DispatchQueue.global(qos: .userInitiated)) { result in
+                    precondition(!Thread.isMainThread)
+                    readbackImage = result.image
+                    readbackDone.signal()
+                }
+            }
+            readbackDone.wait()
+            #expect(readCommitId() == beforeReadback, "readbackResult from exiting pthread committed a CATransaction")
+            let image = try #require(readbackImage)
+            #expect(try Pixels(image)[40, 40] == .red)
+
+            frame.release()
+            CATransaction.flush()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting > 0)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("Backing-store copy worker serializes concurrent callers on one named pthread, clears scratch contents, and honors drain cancellation")
+        func backingStoreCopyWorkerConcurrencyAndDrainCancellation() async throws {
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var threadNames: [String] = []
+            var threadIDs: [UInt] = []
+            var sawNonNilScratchContents = false
+
+            for _ in 0 ..< 8 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let ran = MirrorNode.withBackingStoreCopyScratch { scratch in
+                        var nameBuffer = [CChar](repeating: 0, count: 64)
+                        pthread_getname_np(pthread_self(), &nameBuffer, nameBuffer.count)
+                        let name = String(cString: nameBuffer)
+                        let threadID = UInt(bitPattern: pthread_self())
+                        let hadContents = scratch.contents != nil
+                        // Intentionally leave contents set to verify the worker clears it before the next caller.
+                        scratch.contents = UIColor.red.cgColor
+                        lock.withLock {
+                            threadNames.append(name)
+                            threadIDs.append(threadID)
+                            if hadContents { sawNonNilScratchContents = true }
+                        }
+                    }
+                    #expect(ran)
+                    group.leave()
+                }
+            }
+            group.wait()
+            #expect(threadNames.count == 8)
+            #expect(Set(threadNames) == ["com.posthog.replay.backingStoreCopy"])
+            #expect(Set(threadIDs).count == 1)
+            #expect(!sawNonNilScratchContents)
+
+            // Verify the worker releases `work` and its captures before signaling completion.
+            weak var weakToken: NSObject?
+            do {
+                let token = NSObject()
+                weakToken = token
+                let ran = MirrorNode.withBackingStoreCopyScratch { _ in
+                    withExtendedLifetime(token) {}
+                }
+                #expect(ran)
+            }
+            #expect(weakToken == nil, "worker retained closure capture after signaling completion")
+
+            // Hold the worker busy while `freeze()` queues `prepareBackingStores`, then trigger a drain before release.
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            var liveNodes: [MirrorNode] = []
+            func collectLiveNodes(_ node: MirrorNode) {
+                if node.hasLiveBackingStore { liveNodes.append(node) }
+                node.sublayers?.forEach(collectLiveNodes)
+                if let mask = node.mask { collectLiveNodes(mask) }
+            }
+            if let rootCopy = frame.rootCopy { collectLiveNodes(rootCopy) }
+            try #require(!liveNodes.isEmpty)
+
+            let workerEntered = DispatchSemaphore(value: 0)
+            let releaseWorker = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = MirrorNode.withBackingStoreCopyScratch { _ in
+                    workerEntered.signal()
+                    releaseWorker.wait()
+                }
+            }
+            workerEntered.wait()
+
+            let generationBeforeDrain = PostHogGPUMirrorCapture.encodeGeneration
+            frame.freeze()
+            let waitingDeadline = Date().addingTimeInterval(5)
+            while MirrorNode.backingStoreCopyWaitingCallersForTesting == 0, Date() < waitingDeadline {
+                sched_yield()
+            }
+            #expect(MirrorNode.backingStoreCopyWaitingCallersForTesting > 0, "prepareBackingStores never waited on the busy worker")
+
+            let drainDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                PostHogGPUMirrorCapture.drainEncodeQueue()
+                drainDone.signal()
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while PostHogGPUMirrorCapture.encodeGeneration == generationBeforeDrain, Date() < deadline {
+                sched_yield()
+            }
+            #expect(PostHogGPUMirrorCapture.encodeGeneration > generationBeforeDrain)
+            #expect(drainDone.wait(timeout: .now() + 0.2) == .timedOut, "drainEncodeQueue returned while a copy was still in flight")
+            releaseWorker.signal()
+            drainDone.wait()
+
+            let allStillLive = liveNodes.allSatisfy(\.hasLiveBackingStore)
+            #expect(allStillLive, "nodes were copied after drain bumped encodeGeneration")
+            #expect(frame.materializeIfNeeded() == .drained)
+            frame.release()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+
+            // Verify `clearLiveBackingStore()` clears and releases `.liveBackingStore` nodes while preserving `.value` nodes.
+            let sentinel = NSObject()
+            let sentinelRetainBefore = CFGetRetainCount(sentinel)
+            let liveNode = MirrorNode(kind: .plain)
+            liveNode.setBackingStoreContents(sentinel)
+            liveNode.clearLiveBackingStore()
+            #expect(!liveNode.hasLiveBackingStore)
+            #expect(liveNode.contents == nil)
+            #expect(CFGetRetainCount(sentinel) == sentinelRetainBefore)
+
+            let value = NSObject()
+            let valueNode = MirrorNode(kind: .plain)
+            valueNode.contents = value
+            valueNode.clearLiveBackingStore()
+            #expect(!valueNode.hasLiveBackingStore)
+            #expect((valueNode.contents as AnyObject?) === value)
+        }
+
+        @Test("Releasing a frame while its render is in flight defers detachment back to main and frees every mirror layer")
+        func releaseDuringInFlightRenderDefersDetachToMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            await prewarm(mirror, for: window)
+
+            for _ in 0 ..< 5 {
+                let frame = try #require(mirror.build(window: window, scale: 1))
+                freezeAndMaterialize(frame)
+                let started = DispatchSemaphore(value: 0)
+                let finished = DispatchSemaphore(value: 0)
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    started.signal()
+                    _ = frame.encode()
+                    finished.signal()
+                }
+                started.wait()
+                frame.release()
+                finished.wait()
+                await drainMain()
+                CATransaction.flush()
+                #expect(!mirror.hasAttachedFrameForTesting)
+                #expect(mirror.copiesForTesting.isEmpty)
+            }
         }
 
         @Test("A frame released after a later frame at its size made its layers leaves the later frame's layers to render")
@@ -3530,6 +4052,63 @@
             #expect(!first.encode())
             first.release()
             second.release()
+        }
+
+        @Test("Stale frame never renders or detaches a newer frame that reuses the same root layer")
+        func staleFrameNeverMatchesReusedRootAddress() async throws {
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let size = CGSize(width: 40, height: 40)
+            let key = PostHogGPUMirrorCapture.TargetKey(size: size, scale: 1)
+            let target = try #require(PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue))
+
+            let reusedRoot = CALayer()
+            reusedRoot.frame = CGRect(origin: .zero, size: size)
+            reusedRoot.backgroundColor = UIColor.red.cgColor
+            let middleRoot = CALayer()
+            middleRoot.frame = CGRect(origin: .zero, size: size)
+            middleRoot.backgroundColor = UIColor.blue.cgColor
+
+            func makeFrame(_ root: CALayer) -> PostHogGPUMirrorCapture.Frame {
+                let node = MirrorNode(prebuilt: root, kind: .plain, isBackdrop: false)
+                let walk = PostHogGPUMirrorCapture.Walk(scale: 1, root: root, maskableLayerClass: nil)
+                return PostHogGPUMirrorCapture.Frame(target: target, root: node, walk: walk, madeForTesting: { _ in })
+            }
+
+            let first = makeFrame(reusedRoot)
+            let second = makeFrame(middleRoot)
+            let third = makeFrame(reusedRoot)
+            defer {
+                first.release()
+                second.release()
+                third.release()
+            }
+
+            // A -> B -> A: `third` attaches the exact same `ObjectIdentifier` as `first`.
+            freezeAndMaterialize(first)
+            freezeAndMaterialize(second)
+            second.release()
+            freezeAndMaterialize(third)
+
+            let firstEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: first.encode())
+                }
+            }
+            #expect(!firstEncoded)
+
+            first.release()
+            #expect(target.hasAttachedFrameForTesting)
+
+            let thirdEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: third.encode())
+                }
+            }
+            #expect(thirdEncoded)
+
+            third.release()
+            #expect(!target.hasAttachedFrameForTesting)
         }
 
         @Test("A shape layer's dash phase and miter limit are mirrored")

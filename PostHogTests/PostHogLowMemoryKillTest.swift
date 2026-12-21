@@ -84,10 +84,10 @@ final class PostHogRunStateTrackerTest {
     @Test("returns the previous run's last state")
     func returnsPreviousState() {
         let first = makeTracker(launchId: "first")
-        #expect(first.start() == nil)
+        #expect(first.start(isActive: { false }) == nil)
         center.post(name: PostHogRunStateTracker.didBecomeActive, object: nil)
 
-        let previous = makeTracker(launchId: "second").start()
+        let previous = makeTracker(launchId: "second").start(isActive: { false })
         #expect(previous?.launchId == "first")
         #expect(previous?.isInForeground == true)
         #expect(previous?.exitedCleanly == false)
@@ -96,25 +96,46 @@ final class PostHogRunStateTrackerTest {
     @Test("records leaving the foreground and exiting")
     func recordsTransitions() {
         let tracker = makeTracker(launchId: "first")
-        _ = tracker.start()
+        _ = tracker.start(isActive: { false })
         center.post(name: PostHogRunStateTracker.didBecomeActive, object: nil)
         center.post(name: PostHogRunStateTracker.willResignActive, object: nil)
         #expect(tracker.stateForTesting.isInForeground == false)
 
         tracker.markExitedCleanly()
-        let previous = makeTracker(launchId: "second").start()
+        let previous = makeTracker(launchId: "second").start(isActive: { false })
         #expect(previous?.exitedCleanly == true)
     }
+
+    @Test("a lifecycle change while the foreground state is sampled wins over the sample")
+    func transitionDuringStartWins() {
+        let tracker = makeTracker(launchId: "first")
+        _ = tracker.start(isActive: {
+            center.post(name: PostHogRunStateTracker.willResignActive, object: nil)
+            return true
+        })
+        #expect(tracker.stateForTesting.isInForeground == false)
+        #expect(makeTracker(launchId: "second").start(isActive: { false })?.isInForeground == false)
+    }
+
+    #if os(iOS) || os(tvOS)
+        @Test("entering the background clears the foreground state")
+        func enteringBackgroundClearsForeground() {
+            let tracker = makeTracker(launchId: "first")
+            _ = tracker.start(isActive: { true })
+            center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            #expect(tracker.stateForTesting.isInForeground == false)
+        }
+    #endif
 
     @Test("stopping deletes the saved state")
     func stopDeletesState() {
         let tracker = makeTracker(launchId: "first")
-        _ = tracker.start()
+        _ = tracker.start(isActive: { false })
         center.post(name: PostHogRunStateTracker.didBecomeActive, object: nil)
         tracker.stop()
         center.post(name: PostHogRunStateTracker.didBecomeActive, object: nil)
 
-        #expect(makeTracker(launchId: "second").start() == nil)
+        #expect(makeTracker(launchId: "second").start(isActive: { false }) == nil)
     }
 }
 
@@ -150,6 +171,19 @@ struct PostHogMemoryPressureMonitorTest {
             #expect(levels == ["warning"])
         }
     #endif
+
+    @Test("delivers samples in the order they were counted, so the last one saved is the newest")
+    func deliversSamplesInOrder() {
+        let lock = NSLock()
+        var counts: [Int] = []
+        let monitor = PostHogMemoryPressureMonitor { memory in
+            lock.withLock { counts.append(memory[PostHogMemoryPressureMonitor.pressureEventsKey] as? Int ?? 0) }
+        }
+        DispatchQueue.concurrentPerform(iterations: 200) { index in
+            monitor.record(index.isMultiple(of: 2) ? "warning" : "critical")
+        }
+        #expect(counts == Array(1 ... 200))
+    }
 
     @Test("the crash context carries the memory state until opt-out")
     func crashContextCarriesMemory() throws {

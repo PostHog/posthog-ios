@@ -29,14 +29,17 @@ final class PostHogRunStateTracker {
         // Not `didEnterBackground`: a user force quitting from the app switcher only makes the app inactive.
         static let willResignActive = UIApplication.willResignActiveNotification
         static let willTerminate: Notification.Name? = UIApplication.willTerminateNotification
+        static let didEnterBackground: Notification.Name? = UIApplication.didEnterBackgroundNotification
     #elseif os(macOS)
         static let didBecomeActive = NSApplication.didBecomeActiveNotification
         static let willResignActive = NSApplication.willResignActiveNotification
         static let willTerminate: Notification.Name? = NSApplication.willTerminateNotification
+        static let didEnterBackground: Notification.Name? = nil
     #else
         static let didBecomeActive = Notification.Name("PostHogRunStateTracker.didBecomeActive")
         static let willResignActive = Notification.Name("PostHogRunStateTracker.willResignActive")
         static let willTerminate: Notification.Name? = nil
+        static let didEnterBackground: Notification.Name? = nil
     #endif
 
     private let url: URL
@@ -45,6 +48,8 @@ final class PostHogRunStateTracker {
     private let lock = NSLock()
     private var state: PostHogRunState
     private var stopped = false
+    /// Set once a lifecycle notification updates the state; it's newer than the state sampled at start.
+    private var sawTransition = false
     private var observers: [NSObjectProtocol] = []
 
     init(directory: URL,
@@ -59,7 +64,7 @@ final class PostHogRunStateTracker {
     }
 
     /// The state of this run as far as it is known now.
-    static func currentState(isActive: Bool) -> PostHogRunState {
+    static func currentState() -> PostHogRunState {
         let info = Bundle.main.infoDictionary
         return PostHogRunState(
             pid: ProcessInfo.processInfo.processIdentifier,
@@ -68,7 +73,7 @@ final class PostHogRunStateTracker {
             appBuild: info?["CFBundleVersion"] as? String,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             bootTime: bootTime(),
-            isInForeground: isActive,
+            isInForeground: false,
             exitedCleanly: false,
             debuggerAttached: PostHogDebugUtils.isDebuggerAttached(),
             updatedAt: Date()
@@ -76,17 +81,32 @@ final class PostHogRunStateTracker {
     }
 
     /// Returns the state the previous run left, then replaces it with this run's.
-    func start() -> PostHogRunState? {
+    ///
+    /// - Parameter isActive: Samples whether the app is in the foreground now. Called after the
+    ///   lifecycle observers are registered, so a transition during startup isn't missed.
+    func start(isActive: () -> Bool) -> PostHogRunState? {
         let previous = (try? Data(contentsOf: url)).flatMap { fromJSONData($0) }.flatMap(PostHogRunState.init(json:))
 
-        lock.withLock { writeLocked() }
-
         observers.append(notificationCenter.addObserver(forName: Self.didBecomeActive, object: nil, queue: nil) { [weak self] _ in
-            self?.update { $0.isInForeground = true }
+            self?.update(transition: true) { $0.isInForeground = true }
         })
         observers.append(notificationCenter.addObserver(forName: Self.willResignActive, object: nil, queue: nil) { [weak self] _ in
-            self?.update { $0.isInForeground = false }
+            self?.update(transition: true) { $0.isInForeground = false }
         })
+        if let didEnterBackground = Self.didEnterBackground {
+            observers.append(notificationCenter.addObserver(forName: didEnterBackground, object: nil, queue: nil) { [weak self] _ in
+                self?.update(transition: true) { $0.isInForeground = false }
+            })
+        }
+
+        let sampledIsActive = isActive()
+        lock.withLock {
+            guard !stopped else { return }
+            if !sawTransition {
+                state.isInForeground = sampledIsActive
+            }
+            writeLocked()
+        }
         if let willTerminate = Self.willTerminate {
             observers.append(notificationCenter.addObserver(forName: willTerminate, object: nil, queue: nil) { [weak self] _ in
                 self?.markExitedCleanly()
@@ -121,10 +141,11 @@ final class PostHogRunStateTracker {
     }
 
     /// Written synchronously: the process may be killed right after a transition.
-    private func update(_ change: (inout PostHogRunState) -> Void) {
+    private func update(transition: Bool = false, _ change: (inout PostHogRunState) -> Void) {
         let debuggerAttached = isDebuggerAttached()
         lock.withLock {
             guard !stopped else { return }
+            sawTransition = sawTransition || transition
             change(&state)
             state.debuggerAttached = state.debuggerAttached || debuggerAttached
             state.updatedAt = Date()

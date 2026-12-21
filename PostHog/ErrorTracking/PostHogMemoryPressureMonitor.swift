@@ -67,7 +67,12 @@ final class PostHogMemoryPressureMonitor {
         }
     }
 
+    /// Held from counting through delivery, so an older sample can't overwrite a newer one.
+    private let recordLock = NSLock()
+
     func record(_ level: String, date: Date = Date()) {
+        recordLock.lock()
+        defer { recordLock.unlock() }
         let count = lock.withLock { () -> Int in
             events += 1
             return events

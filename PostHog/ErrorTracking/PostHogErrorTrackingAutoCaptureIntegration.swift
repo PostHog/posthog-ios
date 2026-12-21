@@ -239,11 +239,11 @@ import Foundation
         /// Reports the previous run's end if it looks like a low memory kill, then starts recording this run.
         private func startLowMemoryKillDetection(_ postHog: PostHogSDK, contextStore: PostHogProcessContextStore, hasPendingCrashReport: Bool) {
             guard memoryExceptionReporterIsActive == false, let appFolderUrl = postHog.storage?.appFolderUrl else { return }
-            let current = PostHogRunStateTracker.currentState(isActive: ApplicationLifecyclePublisher.shared.hasBecomeActive
-                && !ApplicationLifecyclePublisher.shared.isInBackground)
+            let current = PostHogRunStateTracker.currentState()
             let tracker = PostHogRunStateTracker(directory: appFolderUrl, current: current)
             runStateTracker = tracker
-            guard let previous = tracker.start(),
+            let lifecycle = ApplicationLifecyclePublisher.shared
+            guard let previous = tracker.start(isActive: { lifecycle.hasBecomeActive && !lifecycle.isInBackground }),
                   PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
             else { return }
 

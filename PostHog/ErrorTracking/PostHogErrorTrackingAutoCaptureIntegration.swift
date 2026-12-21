@@ -31,9 +31,6 @@ import Foundation
         private var processContextStore: PostHogProcessContextStore?
         private var runStateTracker: PostHogRunStateTracker?
         private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
-        /// False when remote config turned exception autocapture off and the integration runs only for
-        /// `captureLowMemoryKills`, a local setting. Crash reports are then dropped, never sent.
-        private var sendsCrashReports = true
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
         #endif
@@ -80,11 +77,10 @@ import Foundation
                 if let crashReporter = setupCrashReporter() {
                     self.crashReporter = crashReporter
                     self.postHog = postHog
-                    sendsCrashReports = !disabledByRemoteConfig
                     // Read before the crash report below is purged: a crash explains the previous run's end.
                     let hasPendingCrashReport = crashReporter.hasPendingCrashReport()
                     // Note: Order here matters, we need to process any pending crash report before enabling the crash reporter
-                    if sendsCrashReports {
+                    if !disabledByRemoteConfig {
                         processPendingCrashReportIfNeeded(reporter: crashReporter)
                     } else if hasPendingCrashReport {
                         hedgeLog("Autocapture disabled by remote config, purging pending crash report")
@@ -104,6 +100,10 @@ import Foundation
                         persist: processContextStore.map { store in { store.write($0) } }
                     )
                     self.crashCustomData = crashCustomData
+                    // Only here for `captureLowMemoryKills`: a crash from this run must not be sent on a later launch.
+                    if disabledByRemoteConfig {
+                        crashCustomData.disableCrashReports()
+                    }
                     contextChangedToken = postHog.onEventContextChanged.subscribe { [weak crashCustomData] context in
                         crashCustomData?.setContext(context)
                     }
@@ -131,8 +131,8 @@ import Foundation
                             self.remoteConfigLoadedToken = nil
                             guard postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false else { return }
                             if Self.capturesLowMemoryKills(postHog) {
-                                // Keep running for low memory kills. Crash reports from this run are dropped on the next launch.
-                                self.sendsCrashReports = false
+                                // Keep running for low memory kills, but drop this run's crash reports on a later launch.
+                                self.crashCustomData?.disableCrashReports()
                             } else {
                                 postHog.removeIntegration(self)
                             }
@@ -374,6 +374,10 @@ import Foundation
 
                 if savedContext[PostHogCrashCustomDataWriter.optedOutKey] as? Bool == true {
                     hedgeLog("Crash report dropped: it was recorded while opted out")
+                    return
+                }
+                if savedContext[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true {
+                    hedgeLog("Crash report dropped: it was recorded while exception autocapture was off in remote config")
                     return
                 }
 

@@ -213,6 +213,23 @@ struct PostHogMemoryPressureMonitorTest {
         writer.markOptedOut()
         #expect(blobs.last.flatMap { fromJSONData($0) }?[PostHogTerminationReport.memoryKey] == nil)
     }
+
+    @Test("the crash context marks crash reports as not to be sent once disabled")
+    func crashContextMarksCrashReportsDisabled() throws {
+        var blobs: [Data] = []
+        var persisted: [Data] = []
+        let writer = PostHogCrashCustomDataWriter(write: { blobs.append($0) }, persist: { persisted.append($0) })
+        writer.setContext(["distinct_id": "user"])
+        #expect(blobs.last.flatMap { fromJSONData($0) }?[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil)
+
+        writer.disableCrashReports()
+        writer.setContext(["distinct_id": "user"])
+        let saved = try #require(blobs.last.flatMap { fromJSONData($0) })
+        #expect(saved[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
+        #expect(saved["distinct_id"] as? String == "user")
+        let savedOnDisk = try #require(persisted.last.flatMap { fromJSONData($0) })
+        #expect(savedOnDisk[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
+    }
 }
 
 @Suite("Termination report", .serialized)

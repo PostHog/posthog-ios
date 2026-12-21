@@ -257,9 +257,9 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
-        #if os(iOS) || os(tvOS)
+        #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
             @Test("low memory kills are a local setting: the integration installs when cached remote config disables autocapture")
-            func lowMemoryKillsIgnoreRemoteConfig() async {
+            func lowMemoryKillsIgnoreRemoteConfig() async throws {
                 let token = "test_error_tracking_\(UUID().uuidString)"
                 let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
                 config.disableRemoteConfigForTesting = true
@@ -281,6 +281,11 @@ class PostHogIntegrationInstallationTest {
                     if #available(iOS 27.0, *) { usesMetricKit = true }
                 #endif
                 #expect((sut.getErrorTrackingIntegration() != nil) == !usesMetricKit)
+                if !usesMetricKit {
+                    let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
+                    let customData = try #require(reporter.customData.flatMap { fromJSONData($0) })
+                    #expect(customData[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
+                }
             }
         #endif
 
@@ -535,6 +540,27 @@ class PostHogIntegrationInstallationTest {
             #expect(!reporter.hasPendingCrashReport())
 
             // Any `$exception` from the pending report would be queued, and flushed, before this event.
+            sut.capture("after opt-in")
+            let events = getBatchedEvents(server)
+            #expect(events.contains { $0.event == "after opt-in" })
+            #expect(!events.contains { $0.event == "$exception" })
+        }
+
+        @Test("a pending crash report recorded while remote config had exception autocapture off is dropped")
+        func dropsCrashReportRecordedWhileRemotelyDisabled() throws {
+            let sut = getCrashReportingSut()
+            defer { sut.close() }
+            sut.optOut()
+
+            let reporter = try writePendingCrashReport(customData: [
+                "distinct_id": "crashed-user",
+                PostHogCrashCustomDataWriter.crashReportsDisabledKey: true,
+            ])
+            defer { reporter.purgePendingCrashReport() }
+
+            sut.optIn()
+            #expect(!reporter.hasPendingCrashReport())
+
             sut.capture("after opt-in")
             let events = getBatchedEvents(server)
             #expect(events.contains { $0.event == "after opt-in" })

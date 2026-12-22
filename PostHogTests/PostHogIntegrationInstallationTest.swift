@@ -312,7 +312,7 @@ class PostHogIntegrationInstallationTest {
                 storage.reset()
                 defer { storage.reset() }
                 storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
-                // Left by a host app with captureLowMemoryKills on, which ignores the remote setting.
+                // Left by a host app sharing this storage.
                 let runState = storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName)
                 try Data("{}".utf8).write(to: runState)
                 let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
@@ -414,8 +414,8 @@ class PostHogIntegrationInstallationTest {
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
-            @Test("low memory kills are a local setting: the integration installs when cached remote config disables autocapture")
-            func lowMemoryKillsIgnoreRemoteConfig() async throws {
+            @Test("low memory kills follow the remote exception autocapture setting")
+            func lowMemoryKillsFollowRemoteConfig() {
                 let token = "test_error_tracking_\(UUID().uuidString)"
                 let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
                 config.disableRemoteConfigForTesting = true
@@ -427,62 +427,31 @@ class PostHogIntegrationInstallationTest {
                 let storage = PostHogStorage(config)
                 defer { storage.reset() }
                 storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
+                let runState = storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName)
+                try? Data("{}".utf8).write(to: runState)
 
                 let sut = PostHogSDK.with(config)
                 defer { sut.close() }
 
-                var usesMetricKit = false
-                #if os(iOS) && compiler(>=6.4)
-                    // MetricKit reports these kills on iOS 27 and follows the remote setting.
-                    if #available(iOS 27.0, *) { usesMetricKit = true }
-                #endif
-                #expect((sut.getErrorTrackingIntegration() != nil) == !usesMetricKit)
-                if !usesMetricKit {
-                    let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
-                    let customData = try #require(reporter.customData.flatMap { fromJSONData($0) })
-                    #expect(customData[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
-                }
+                #expect(sut.getErrorTrackingIntegration() == nil)
+                #expect(!FileManager.default.fileExists(atPath: runState.path))
             }
         #endif
 
-        #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
-            @Test("low memory kills: crash reports are sent again once live config re-enables autocapture after a cached disable")
-            func lowMemoryKillsReenableCrashReports() async throws {
-                var usesMetricKit = false
-                #if os(iOS) && compiler(>=6.4)
-                    if #available(iOS 27.0, *) { usesMetricKit = true }
-                #endif
-                guard !usesMetricKit else { return }
-
-                server.remoteConfigErrorTracking = ["autocaptureExceptions": true]
-                server.configResponseDelay = 0.5
-
-                let token = "test_error_tracking_\(UUID().uuidString)"
-                let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
-                config.disableRemoteConfigForTesting = false
-                config.preloadFeatureFlags = false
-                config.disableFlushOnBackgroundForTesting = true
-                config.disableReachabilityForTesting = true
-                config.errorTrackingConfig.autoCapture = true
-                config.errorTrackingConfig.captureLowMemoryKills = true
-
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": false]])
-
-                let sut = PostHogSDK.with(config)
-                defer { sut.close() }
-
-                let reporter = try #require(sut.getErrorTrackingIntegration()?.crashReporterForTesting)
-                #expect(try crashCustomData(reporter)[PostHogCrashCustomDataWriter.crashReportsDisabledKey] as? Bool == true)
-
-                await waitUntil(timeout: 10) {
-                    reporter.customData.flatMap { fromJSONData($0) }?[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil
-                }
-                #expect(try crashCustomData(reporter)[PostHogCrashCustomDataWriter.crashReportsDisabledKey] == nil)
-                #expect(sut.getErrorTrackingIntegration() != nil)
+        @Test("error tracking integration uninstalls when a live config disabling autocapture landed before it subscribed")
+        func errorTrackingUninstallsWhenRemoteConfigLandedDuringInstall() async {
+            // As if the live /config landed while install ran, announced before the subscription existed.
+            PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = { postHog in
+                postHog.remoteConfig?.applyLiveRemoteConfigWithoutNotifyingForTesting(["errorTracking": ["autocaptureExceptions": false]])
             }
-        #endif
+            defer { PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = nil }
+
+            let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true)
+            defer { sut.close() }
+
+            await waitUntil(timeout: 5) { sut.getErrorTrackingIntegration() == nil }
+            #expect(sut.getErrorTrackingIntegration() == nil)
+        }
 
         @Test("error tracking integration uninstalls when remote config loads with autocapture disabled")
         func errorTrackingUninstallsWhenRemoteConfigDisables() async {
@@ -735,27 +704,6 @@ class PostHogIntegrationInstallationTest {
             #expect(!reporter.hasPendingCrashReport())
 
             // Any `$exception` from the pending report would be queued, and flushed, before this event.
-            sut.capture("after opt-in")
-            let events = getBatchedEvents(server)
-            #expect(events.contains { $0.event == "after opt-in" })
-            #expect(!events.contains { $0.event == "$exception" })
-        }
-
-        @Test("a pending crash report recorded while remote config had exception autocapture off is dropped")
-        func dropsCrashReportRecordedWhileRemotelyDisabled() throws {
-            let sut = getCrashReportingSut()
-            defer { sut.close() }
-            sut.optOut()
-
-            let reporter = try writePendingCrashReport(customData: [
-                "distinct_id": "crashed-user",
-                PostHogCrashCustomDataWriter.crashReportsDisabledKey: true,
-            ])
-            defer { reporter.purgePendingCrashReport() }
-
-            sut.optIn()
-            #expect(!reporter.hasPendingCrashReport())
-
             sut.capture("after opt-in")
             let events = getBatchedEvents(server)
             #expect(events.contains { $0.event == "after opt-in" })

@@ -124,8 +124,6 @@ final class PostHogCrashCustomDataWriter {
     static let optedOutKey = "$opted_out"
     /// Session replay touches not yet sent at crash time: `distinct_id`, `$session_id`, `timestamp` (ms) and `records`.
     static let replayTouchesKey = "$replay_pending_touches"
-    /// Set in `customData` while remote config has exception autocapture off; a crash report carrying it is dropped.
-    static let crashReportsDisabledKey = "$crash_reports_disabled"
 
     private static let writeLock = NSLock()
 
@@ -135,7 +133,6 @@ final class PostHogCrashCustomDataWriter {
     private var context: [String: Any] = [:]
     private var steps: [[String: Any]] = []
     private var memory: [String: Any]?
-    private var crashReportsDisabled = false
     /// `context` + `steps`, encoded once per change so a touch update doesn't re-encode them.
     private var encodedContext: Data?
     private var encodedTouches: Data?
@@ -164,16 +161,6 @@ final class PostHogCrashCustomDataWriter {
         lock.withLock {
             guard !optedOut else { return }
             self.steps = steps
-            writeLocked(contextChanged: true)
-        }
-    }
-
-    /// Sets whether crash reports recorded from now on are dropped instead of sent, because remote config
-    /// turned exception autocapture off.
-    func setCrashReportsDisabled(_ disabled: Bool) {
-        lock.withLock {
-            guard !optedOut, crashReportsDisabled != disabled else { return }
-            crashReportsDisabled = disabled
             writeLocked(contextChanged: true)
         }
     }
@@ -219,9 +206,6 @@ final class PostHogCrashCustomDataWriter {
             payload[PostHogExceptionStepFields.stepsKey] = steps
             payload[PostHogTerminationReport.memoryKey] = memory
             payload[PostHogProcessContextStore.launchIdKey] = PostHogRunStateTracker.processLaunchId
-            if crashReportsDisabled {
-                payload[Self.crashReportsDisabledKey] = true
-            }
             guard let encoded = try? JSONSerialization.data(withJSONObject: payload) else {
                 hedgeLog("Failed to serialize exception steps customData")
                 return

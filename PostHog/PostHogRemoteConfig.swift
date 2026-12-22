@@ -1597,6 +1597,21 @@ struct FeatureFlagsLoadResult {
             }
         }
 
+        /// Stores and applies a `/config` response as a live fetch would, without notifying
+        /// `onRemoteConfigLoaded`, so tests can simulate a response that landed before a subscriber existed.
+        func applyLiveRemoteConfigWithoutNotifyingForTesting(_ config: [String: Any]) {
+            remoteConfigLock.withLock {
+                remoteConfig = config
+                storage.setDictionary(forKey: .remoteConfig, contents: config)
+            }
+            processErrorTrackingConfig(config)
+            remoteConfigLock.withLock {
+                remoteConfigDidFetch = true
+                remoteConfigLoadedSinceSetup = true
+                remoteConfigRetryPending = false
+            }
+        }
+
         /// Force the "a /config request completed" flag without storing any config data, so tests can
         /// simulate a failed fetch (fetched == true, no cached/live config) without a live request.
         func setRemoteConfigDidFetchForTesting(_ didFetch: Bool) {

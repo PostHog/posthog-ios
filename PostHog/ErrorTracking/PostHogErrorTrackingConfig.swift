@@ -58,10 +58,10 @@ import Foundation
         /// From iOS 27, when the app is built with Xcode 27 or later, MetricKit reports out-of-memory
         /// terminations with a stack trace whether or not this is enabled, and the SDK doesn't infer them.
         ///
-        /// Requires `autoCapture`. Only iOS and tvOS apps; it does nothing in app extensions.
+        /// Only works while exception autocapture is on: `autoCapture` must be `true`, and exception
+        /// autocapture must not be turned off in your PostHog project settings. There's no separate project
+        /// setting for this option. Only iOS and tvOS apps; it does nothing in app extensions.
         ///
-        /// This is a local setting only. It works even when exception autocapture is turned off in your
-        /// PostHog project settings; crashes are still not sent then.
         /// Default: `false`.
         @available(watchOS, unavailable, message: "Low memory kill detection is not available on watchOS")
         @available(visionOS, unavailable, message: "Low memory kill detection is not available on visionOS")

@@ -319,7 +319,8 @@ import Foundation
         /// Deletes saved kill data when `autoCapture` is off, since the integration that would clean it up
         /// doesn't install. Leaves it alone where another process sharing the storage may own it.
         static func removeKillDataIfAutoCaptureIsOff(_ postHog: PostHogSDK) {
-            guard !postHog.config.errorTrackingConfig.autoCapture, ownsKillData,
+            // An app extension with autoCapture off may share storage with a host that has it on.
+            guard !postHog.config.errorTrackingConfig.autoCapture, ownsKillData, !isExtension(),
                   let appFolderUrl = postHog.storage?.appFolderUrl
             else { return }
             PostHogRunStateTracker.removeSavedState(in: appFolderUrl)

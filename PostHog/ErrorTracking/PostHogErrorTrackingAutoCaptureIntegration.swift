@@ -280,16 +280,17 @@ import Foundation
                   PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
             else { return true }
 
+            let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+            let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId)
             #if TESTING
                 Self.beforeReportingKillForTesting?(postHog)
             #endif
-            // A live /config may have turned exception autocapture off since `install` checked it.
+            // Checked last, right before sending: a live /config may have turned exception autocapture off since
+            // `install` checked it, and the watcher that would remove the integration isn't subscribed yet.
             if Self.isRemotelyDisabled(postHog) {
                 hedgeLog("Low memory kill of the previous run not reported: exception autocapture is off in remote config")
                 return true
             }
-            let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
-            let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId)
             // Whichever was written last is closest to when the process was killed.
             // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
             let lastWritten = saved?.lastWritten.timeIntervalSinceReferenceDate ?? 0
@@ -302,13 +303,21 @@ import Foundation
             return true
         }
 
-        /// Deletes saved kill data when `autoCapture` is off, since the integration that would clean it up
-        /// doesn't install. Leaves it alone where another process sharing the storage may own it.
-        static func removeKillDataIfAutoCaptureIsOff(_ postHog: PostHogSDK) {
-            // An app extension with autoCapture off may share storage with a host that has it on.
-            guard !postHog.config.errorTrackingConfig.autoCapture, ownsKillData, !isExtension(),
-                  let appFolderUrl = postHog.storage?.appFolderUrl
-            else { return }
+        /// Deletes saved kill data at setup when nothing will use it: `autoCapture` is off, or low memory kill
+        /// detection is off where it's the only user (before iOS 27). Runs even on an opted-out launch, when
+        /// the integration doesn't install. Leaves it alone where another process sharing the storage may own it.
+        static func removeUnusedKillData(_ postHog: PostHogSDK) {
+            // An app extension may share storage with a host whose settings differ.
+            guard ownsKillData, !isExtension(), let appFolderUrl = postHog.storage?.appFolderUrl else { return }
+            var unused = !postHog.config.errorTrackingConfig.autoCapture
+            if !unused, !captureLowMemoryKillsSetting(postHog) {
+                unused = true
+                #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                    // These contexts are MetricKit's, which doesn't depend on this setting.
+                    if #available(iOS 27.0, *) { unused = false }
+                #endif
+            }
+            guard unused else { return }
             PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
             try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
         }

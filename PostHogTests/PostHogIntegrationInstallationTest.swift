@@ -281,8 +281,11 @@ class PostHogIntegrationInstallationTest {
             let contexts: URL
         }
 
-        private func lowMemoryKillsSutWithContext(captureLowMemoryKills: Bool, autoCapture: Bool = true) -> LowMemoryKillsSut {
+        private func lowMemoryKillsSutWithContext(captureLowMemoryKills: Bool, autoCapture: Bool = true,
+                                                  optOut: Bool = false) -> LowMemoryKillsSut
+        {
             let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+            config.optOut = optOut
             config.disableRemoteConfigForTesting = true
             config.disableFlushOnBackgroundForTesting = true
             config.disableReachabilityForTesting = true
@@ -347,6 +350,30 @@ class PostHogIntegrationInstallationTest {
                 #expect(setup.sut.getErrorTrackingIntegration() == nil)
                 #expect(!FileManager.default.fileExists(atPath: setup.runState.path))
                 #expect(!FileManager.default.fileExists(atPath: setup.contexts.path))
+            }
+
+            @Test("turning low memory kills off deletes the saved kill data on an opted-out launch too")
+            func disablingLowMemoryKillsDeletesKillDataWhenOptedOut() {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                let setup = lowMemoryKillsSutWithContext(captureLowMemoryKills: false, optOut: true)
+                defer { setup.sut.close() }
+
+                #expect(setup.sut.getErrorTrackingIntegration() == nil)
+                #expect(!FileManager.default.fileExists(atPath: setup.runState.path))
+                #expect(!FileManager.default.fileExists(atPath: setup.contexts.path))
+            }
+
+            @Test("an opted-out launch keeps the saved kill data while low memory kills are on")
+            func optedOutLaunchKeepsKillData() {
+                let setup = lowMemoryKillsSutWithContext(captureLowMemoryKills: true, optOut: true)
+                defer { setup.sut.close() }
+
+                #expect(FileManager.default.fileExists(atPath: setup.runState.path))
+                #expect(FileManager.default.fileExists(atPath: setup.contexts.path))
             }
 
             @Test("turning low memory kills off deletes the saved run state and process contexts")
@@ -414,7 +441,7 @@ class PostHogIntegrationInstallationTest {
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
-            @Test("doesn't report a low memory kill when a live config disabling autocapture lands before it's sent")
+            @Test("doesn't report a low memory kill when a live config disabling autocapture lands while it's prepared")
             func skipsKillWhenRemotelyDisabledBeforeReporting() throws {
                 var usesMetricKit = false
                 #if os(iOS) && compiler(>=6.4)

@@ -395,7 +395,7 @@ let maxRetryDelay = 30.0
             #endif
 
             #if (os(iOS) || os(macOS) || os(tvOS)) && (!SWIFT_PACKAGE || CrashReporting)
-                PostHogErrorTrackingAutoCaptureIntegration.removeKillDataIfAutoCaptureIsOff(self)
+                PostHogErrorTrackingAutoCaptureIntegration.removeUnusedKillData(self)
             #endif
 
             if !config.optOut {

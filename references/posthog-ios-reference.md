@@ -554,11 +554,11 @@ Captures an AI observability event, such as `$ai_generation`, `$ai_span`, `$ai_t
 
 #### Return Value
 
-The event’s UUID, or `nil` if the event wasn’t queued: for example, the SDK is opted out or disabled, its name is empty, `beforeSend` dropped it, or it’s over `captureAiMaxEventBytes`.
+The event’s UUID, or `nil` if the event wasn’t queued: for example, the SDK is opted out or disabled, its name is empty, `beforeSend` dropped it, or it’s over `captureAiMaxEventBytes` even without its content.
 
 #### Discussion
 
-Takes the same arguments as `capture(_:distinctId:properties:userProperties:userPropertiesSetOnce:groups:timestamp:options:)` and goes through the same `beforeSend` hooks. The event is queued on disk separately from other events and sent unchanged: the SDK doesn’t redact or truncate prompts, outputs or media. An event over `captureAiMaxEventBytes` (8 MiB plus 64 KiB by default) is dropped. PostHog drops an event sent here whose name doesn’t start with `$ai_`, and the SDK logs a debug message when it’s given one. `capture` never sends events here, even ones named `$ai_*`.
+Takes the same arguments as `capture(_:distinctId:properties:userProperties:userPropertiesSetOnce:groups:timestamp:options:)` and goes through the same `beforeSend` hooks. The event is queued on disk separately from other events and sent unchanged: the SDK doesn’t redact or truncate prompts, outputs or media, unless the event is over the size limit. That limit is `captureAiMaxEventBytes` (12000000 bytes of serialized properties by default, plus 64 KiB for the rest of the event), lowered to your project’s cap once PostHog reports it. An event over it, or one PostHog refuses for its size, loses `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and is sent once more; one that is still too large is dropped. PostHog drops an event sent here whose name doesn’t start with `$ai_`, and the SDK logs a debug message when it’s given one. `capture` never sends events here, even ones named `$ai_*`.
 
 AI events use `flushAt`, `maxBatchSize` and `flushIntervalSeconds` from `PostHogConfig`, like other events, and `captureAiCompression`, `captureAiMaxQueueSize` and `captureAiTimeout` instead of `compression`, `maxQueueSize` and the 10-second timeout. These limits are fixed:
 
@@ -2647,11 +2647,11 @@ Default: `.gzip`.
 @objc var captureAiMaxEventBytes: Int
 ```
 
-Maximum size, in bytes, of a serialized `captureAi` event. The SDK drops a larger event.
+The largest `captureAi` event, in bytes of properties, that you want to send. PostHog may lower it.
 
 ##### Discussion
 
-Use it to lower the limit. PostHog drops AI events whose properties are over 8 MiB, so the default allows 8 MiB plus 64 KiB for the rest of the event. A larger value uses the default and logs a warning when `debug` is on. A value of `0` or less uses the default. Default: `8454144` (8 MiB + 64 KiB).
+Until PostHog reports your project’s cap, the SDK sends events up to this value, or up to `12000000` when it’s unset. Once PostHog reports a cap, the SDK uses the smaller of the two, so a value above your project’s cap is only a hint for the first requests and logs a warning when `debug` is on. An event over the limit, or one PostHog refuses for its size, is sent again without its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), so its metadata survives. The value caps the serialized properties, like PostHog’s own cap, and the SDK allows 64 KiB more for the rest of the event. In earlier 4.x releases the value capped the whole serialized event and defaulted to `8454144`, so a small value now lets up to 64 KiB more through. A value above `48000000` uses `48000000` and logs a warning when `debug` is on. A value of `0` or less leaves it unset. Default: unset (`0`).
 
 #### `PostHogConfig.captureAiMaxQueueSize`
 

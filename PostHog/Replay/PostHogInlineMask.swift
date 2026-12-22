@@ -112,7 +112,7 @@
             private var laterCopies: [ObjectIdentifier: [MirrorNode]] = [:]
             /// In-place copies hidden because a portal that hides its source draws the source instead.
             private var hiddenByPortal: Set<ObjectIdentifier> = []
-            /// Copies whose contents can change in place before `materialize` (live backing stores or written in place).
+            /// Copies whose contents can change in place before capture (live backing stores or written in place).
             private var mutableCopies: [MirrorNode] = []
 
             var count: Int { copies.count }

@@ -718,14 +718,15 @@
         /// without downscaling past `copyPixelScale` (falling back to capture scale if a non-`.resize` store exceeds
         /// `maxPixels` at native density). Returns the bitmap's byte size and whether it was drawn below `contentsScale`,
         /// or nil when it can't be copied within `maxPixels`.
-        func pinBackingStore(captureScale: CGFloat, maxPixels: Int) -> (bytes: Int, resampled: Bool)? {
+        func pinBackingStore(captureScale: CGFloat, maxPixels: Int, toWindow: CGAffineTransform? = nil) -> (bytes: Int, resampled: Bool)? {
             dispatchPrecondition(condition: .onQueue(.main))
             guard let backingStore = liveBackingStore else { return nil }
             let safeContentsScale = contentsScale > 0 && contentsScale.isFinite ? contentsScale : 1
+            let resolvedToWindow = toWindow ?? placement?.toWindow
             let requestedScale = Self.copyPixelScale(
                 contentsScale: safeContentsScale,
                 contentsGravity: contentsGravity,
-                toWindow: placement?.toWindow,
+                toWindow: resolvedToWindow,
                 captureScale: captureScale
             )
             let source = BackingStoreSource(
@@ -754,7 +755,7 @@
                       case let cappedScale = Self.copyPixelScale(
                           contentsScale: safeContentsScale,
                           contentsGravity: .resize,
-                          toWindow: placement?.toWindow,
+                          toWindow: resolvedToWindow,
                           captureScale: captureScale
                       ),
                       cappedScale < requestedScale,

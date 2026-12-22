@@ -630,9 +630,9 @@
         }
 
         /// Main thread. Gives `copy` and each coverable sibling copy sharing a backing store a bitmap of the buffer it
-        /// shows now: a host redraw swaps the store's buffers in place, and `materialize` copies it only later on
-        /// `encodeQueue`, so a redraw before then would show new content under covers placed for the old. Nil when one
-        /// can't be drawn within the budget or has a contents transform; true when one was drawn below its own scale,
+        /// shows now: a host redraw swaps the store's buffers in place, and `prepareBackingStores` copies it only later
+        /// on `encodeQueue`, so a redraw before then would show new content under covers placed for the old. Nil when
+        /// one can't be drawn within the budget or has a contents transform; true when one was drawn below its own scale,
         /// whose coarser pixels can blend across the cover's edge.
         private mutating func pinBackingStore(of copy: MirrorNode, others: [MirrorNode]) -> Bool? {
             pinBackingStores([copy] + others.filter { Self.canCover($0, matching: copy) })
@@ -670,7 +670,7 @@
                 let originalRect = node.contentsRect
                 let originalCenter = node.contentsCenter
                 guard maxPixels > 0,
-                      let pinned = node.pinBackingStore(captureScale: scale, maxPixels: maxPixels)
+                      let pinned = node.pinBackingStore(captureScale: scale, maxPixels: maxPixels, toWindow: resolvedToWindow(for: node))
                 else { return nil }
                 pinnedBytes += pinned.bytes
                 resampled = resampled || pinned.resampled
@@ -684,12 +684,15 @@
             return resampled
         }
 
+        private func resolvedToWindow(for node: MirrorNode) -> CGAffineTransform? {
+            node.placement?.toWindow ?? root.flatMap { node.affineTransform(to: $0) }
+        }
+
         private func requiredPinScale(for node: MirrorNode) -> CGFloat {
-            let toWindow = node.placement?.toWindow ?? root.flatMap { node.affineTransform(to: $0) }
-            return MirrorNode.copyPixelScale(
+            MirrorNode.copyPixelScale(
                 contentsScale: node.contentsScale,
                 contentsGravity: node.contentsGravity,
-                toWindow: toWindow,
+                toWindow: resolvedToWindow(for: node),
                 captureScale: scale
             )
         }

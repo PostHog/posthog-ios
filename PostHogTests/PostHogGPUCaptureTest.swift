@@ -2988,6 +2988,109 @@
             #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
         }
 
+        @Test("A non-overlapping non-.resize portal under a partial reporter pins at capture scale instead of blacking out both copies")
+        func nonOverlappingNonResizePortalUnderPartialReporterPinsAtCaptureScale() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 1450))
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            paint.contentMode = .left
+            paint.contentScaleFactor = 3
+            let portal = try makePortal(showing: paint.layer, frame: CGRect(x: 0, y: 750, width: 700, height: 700),
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let root = try #require(frame.rootCopy)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let portalTransform = try #require(portalCopy.affineTransform(to: root))
+            #expect(portalTransform.a == 1 && portalTransform.b == 0 && portalTransform.c == 0 && portalTransform.d == 1)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            for copy in [sourceCopy, portalCopy] {
+                #expect(copy.liveBackingStore == nil)
+                let pinned = try #require(copy.contents as AnyObject?)
+                #expect(CFGetTypeID(pinned) == CGImage.typeID)
+                #expect(copy.contentsScale == 1)
+                #expect(copy.backgroundColor == nil)
+                #expect(copy.pinnedDownsampled == true)
+            }
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A placementless affine portal passed its resolved window transform pins at capture scale")
+        func placementlessAffinePortalPinBackingStoreUsesResolvedToWindow() async throws {
+            let maxPixels = PostHogInlineMask.maxBitmapBytes / 4
+
+            // 700x700 @ 3x .resize exceeds the 4 MB cap at native 3x, so it only pins if `toWindow` caps it to 1x.
+            let largeMirror = try makeMirror()
+            let largeWindow = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            let largePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            largePaint.contentMode = .scaleToFill
+            largePaint.contentScaleFactor = 3
+            let largePortal = try makePortal(showing: largePaint.layer, frame: CGRect(x: 0, y: 0, width: 700, height: 700),
+                                             matchesPosition: false, matchesTransform: false, hidesSource: true)
+            largeWindow.addSubview(largePaint)
+            largeWindow.layer.addSublayer(largePortal)
+            largeWindow.layoutIfNeeded()
+            largePaint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(largePaint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let largeFrame = try #require(largeMirror.build(window: largeWindow, scale: 1))
+            defer { largeFrame.release() }
+            let largeRoot = try #require(largeFrame.rootCopy)
+            let largePortalCopy = try #require(largeFrame.copies.index().copies(of: largePaint.layer).first { $0.placement == nil })
+            let largePinned = try #require(largePortalCopy.pinBackingStore(
+                captureScale: 1,
+                maxPixels: maxPixels,
+                toWindow: try #require(largePortalCopy.affineTransform(to: largeRoot))
+            ))
+            #expect(largePinned.bytes == 700 * 700 * 4)
+            #expect(largePinned.resampled == true)
+            #expect(largePortalCopy.contentsScale == 1)
+            #expect(CFGetTypeID(try #require(largePortalCopy.contents as AnyObject?)) == CGImage.typeID)
+
+            // 300x300 @ 3x .resize fits under 4 MB at 3x (3_240_000 bytes), so `toWindow` is required to pin at 1x (360_000 bytes).
+            let smallMirror = try makeMirror()
+            let smallWindow = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            let smallPaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+            smallPaint.contentMode = .scaleToFill
+            smallPaint.contentScaleFactor = 3
+            let smallPortal = try makePortal(showing: smallPaint.layer, frame: CGRect(x: 0, y: 0, width: 300, height: 300),
+                                             matchesPosition: false, matchesTransform: false, hidesSource: true)
+            smallWindow.addSubview(smallPaint)
+            smallWindow.layer.addSublayer(smallPortal)
+            smallWindow.layoutIfNeeded()
+            smallPaint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(smallPaint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let smallFrame = try #require(smallMirror.build(window: smallWindow, scale: 1))
+            defer { smallFrame.release() }
+            let smallRoot = try #require(smallFrame.rootCopy)
+            let smallPortalCopy = try #require(smallFrame.copies.index().copies(of: smallPaint.layer).first { $0.placement == nil })
+            let smallPinned = try #require(smallPortalCopy.pinBackingStore(
+                captureScale: 1,
+                maxPixels: maxPixels,
+                toWindow: try #require(smallPortalCopy.affineTransform(to: smallRoot))
+            ))
+            #expect(smallPinned.bytes == 300 * 300 * 4)
+            #expect(smallPinned.resampled == true)
+            #expect(smallPortalCopy.contentsScale == 1)
+            #expect(CFGetTypeID(try #require(smallPortalCopy.contents as AnyObject?)) == CGImage.typeID)
+        }
+
         @Test("A partly covered backing store shown through a portal reuses the pinned bitmap and leaks nothing on redraw")
         func partlyCoveredPortalCopiesReusePinnedStoreAndLeakNothingOnRedraw() async throws {
             let mirror = try makeMirror()

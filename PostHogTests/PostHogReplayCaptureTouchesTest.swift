@@ -719,8 +719,34 @@
         @Test("A network request is sent without the batch delay, with the touches already waiting")
         func networkRecordSendsBatchNow() async throws {
             try await withTouchBatchDelays(idle: 60, max: 60) {
-                let (sut, integration, snapshots) = try makeSut()
+                let config = PostHogConfig(projectToken: UUID().uuidString)
+                config.sessionReplay = true
+                config.sessionReplayConfig.captureNetworkTelemetry = true
+                config.sessionReplayConfig.pluginTypesForTesting = []
+                config.disableReachabilityForTesting = true
+                config.disableQueueTimerForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableRemoteConfigForTesting = true
+                config.preloadFeatureFlags = false
+                config.captureApplicationLifecycleEvents = false
+                config.captureScreenViews = false
+                let snapshots = ReplaySnapshots()
+                config.setBeforeSend { event in
+                    snapshots.record(event)
+                    return nil
+                }
+                PostHogStorage(config).setDictionary(
+                    forKey: .remoteConfig,
+                    contents: [
+                        "sessionRecording": ["endpoint": "/s/"],
+                        "capturePerformance": true,
+                    ]
+                )
+                PostHogReplayIntegration.clearInstalls()
+                let sut = PostHogSDK.with(config)
                 defer { sut.close() }
+                let integration = try #require(sut.getReplayIntegration())
+                #expect(sut.isSessionReplayActive())
                 integration.handleApplicationEvent(event: TouchEvent(), date: Date(), window: UIWindow())
                 await drainReplayQueue()
                 #expect(snapshots.posts.isEmpty)

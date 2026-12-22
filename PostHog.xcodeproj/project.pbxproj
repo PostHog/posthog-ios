@@ -369,7 +369,9 @@
 		E7A1B2C32FA9000100001002 /* PostHogRemoteNetworkPayloadCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA9000100001001 /* PostHogRemoteNetworkPayloadCapture.swift */; };
 		E7A1B2C32FA9000100001004 /* PostHogCapturedNetworkRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA9000100001003 /* PostHogCapturedNetworkRequest.swift */; };
 		E7A1B2C32FA9000100001006 /* PostHogNetworkPayloadCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA9000100001005 /* PostHogNetworkPayloadCleaner.swift */; };
+		E7A1B2C32FA9000100001008 /* PostHogURLSessionDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA9000100001007 /* PostHogURLSessionDelegate.swift */; };
 		E7A1B2C32FA900010000100A /* PostHogNetworkPayloadCleanerTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA9000100001009 /* PostHogNetworkPayloadCleanerTest.swift */; };
+		E7A1B2C32FA900010000100C /* PostHogNetworkPayloadCaptureIntegrationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7A1B2C32FA900010000100B /* PostHogNetworkPayloadCaptureIntegrationTest.swift */; };
 		DA52CACB2F24027500305F3D /* PostHogMulticastCallback.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA52CACA2F24027500305F3D /* PostHogMulticastCallback.swift */; };
 		DA52CAD32F2402E000305F3D /* PostHogMulticastCallbackTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA52CAD22F2402E000305F3D /* PostHogMulticastCallbackTest.swift */; };
 		DA1114A22F9000A100305F3D /* PostHogSetupMainQueueTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA1114A12F9000A100305F3D /* PostHogSetupMainQueueTest.swift */; };
@@ -1279,7 +1281,9 @@
 		E7A1B2C32FA9000100001001 /* PostHogRemoteNetworkPayloadCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogRemoteNetworkPayloadCapture.swift; sourceTree = "<group>"; };
 		E7A1B2C32FA9000100001003 /* PostHogCapturedNetworkRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogCapturedNetworkRequest.swift; sourceTree = "<group>"; };
 		E7A1B2C32FA9000100001005 /* PostHogNetworkPayloadCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogNetworkPayloadCleaner.swift; sourceTree = "<group>"; };
+		E7A1B2C32FA9000100001007 /* PostHogURLSessionDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogURLSessionDelegate.swift; sourceTree = "<group>"; };
 		E7A1B2C32FA9000100001009 /* PostHogNetworkPayloadCleanerTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogNetworkPayloadCleanerTest.swift; sourceTree = "<group>"; };
+		E7A1B2C32FA900010000100B /* PostHogNetworkPayloadCaptureIntegrationTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogNetworkPayloadCaptureIntegrationTest.swift; sourceTree = "<group>"; };
 		DA52CACA2F24027500305F3D /* PostHogMulticastCallback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMulticastCallback.swift; sourceTree = "<group>"; };
 		DA52CAD22F2402E000305F3D /* PostHogMulticastCallbackTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogMulticastCallbackTest.swift; sourceTree = "<group>"; };
 		DA1114A12F9000A100305F3D /* PostHogSetupMainQueueTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSetupMainQueueTest.swift; sourceTree = "<group>"; };
@@ -2086,6 +2090,7 @@
 				DA1114A12F9000A100305F3D /* PostHogSetupMainQueueTest.swift */,
 				DA52CAEE2F24319800305F3D /* PostHogSessionReplayPluginTest.swift */,
 				E7A1B2C32FA9000100001009 /* PostHogNetworkPayloadCleanerTest.swift */,
+				E7A1B2C32FA900010000100B /* PostHogNetworkPayloadCaptureIntegrationTest.swift */,
 				DA52CAEE2F2431980030AA01 /* PostHogConsoleLogInterceptorTest.swift */,
 				DA6A2A5D2F39BE9300BD1B4C /* PostHogPropertiesSerializationTest.swift */,
 				DA697CAA2EF935490019640F /* PostHogCrashReportProcessorTest.swift */,
@@ -2833,6 +2838,7 @@
 				DAB9E2372DE8901D00E62DB9 /* PostHogSessionReplayNetworkPlugin.swift */,
 				E7A1B2C32FA9000100001003 /* PostHogCapturedNetworkRequest.swift */,
 				E7A1B2C32FA9000100001005 /* PostHogNetworkPayloadCleaner.swift */,
+				E7A1B2C32FA9000100001007 /* PostHogURLSessionDelegate.swift */,
 				DAB9E2382DE8901D00E62DB9 /* URLSessionExtension.swift */,
 				DAB9E2392DE8901D00E62DB9 /* URLSessionInterceptor.swift */,
 				DAB9E23A2DE8901D00E62DB9 /* URLSessionSwizzler.swift */,
@@ -3614,6 +3620,7 @@
 				E7A1B2C32FA9000100001002 /* PostHogRemoteNetworkPayloadCapture.swift in Sources */,
 				E7A1B2C32FA9000100001004 /* PostHogCapturedNetworkRequest.swift in Sources */,
 				E7A1B2C32FA9000100001006 /* PostHogNetworkPayloadCleaner.swift in Sources */,
+				E7A1B2C32FA9000100001008 /* PostHogURLSessionDelegate.swift in Sources */,
 				BF5E00000000000000000003 /* PHObjCExceptionCatcher.m in Sources */,
 				E1A0B0013A0B000100000001 /* PHURLSessionTaskSafeAccess.m in Sources */,
 				E1A0B00A3A0B000100000001 /* PHLayerSafeAccess.m in Sources */,
@@ -4046,6 +4053,7 @@
 				DADE7DFE2F7EA90D00C4650C /* PostHogDeepLinkIntegrationTests.swift in Sources */,
 				DA52CAEF2F24319800305F3D /* PostHogSessionReplayPluginTest.swift in Sources */,
 				E7A1B2C32FA900010000100A /* PostHogNetworkPayloadCleanerTest.swift in Sources */,
+				E7A1B2C32FA900010000100C /* PostHogNetworkPayloadCaptureIntegrationTest.swift in Sources */,
 				DA52CAEF2F2431980030AA01 /* PostHogConsoleLogInterceptorTest.swift in Sources */,
 				DA6F24822D4A6CA100CA2777 /* PostHogApiTest.swift in Sources */,
 				AE3C6A5B6DAB01EF554A0270 /* PostHogPushNotificationTest.swift in Sources */,

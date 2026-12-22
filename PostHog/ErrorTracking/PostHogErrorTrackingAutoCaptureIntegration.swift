@@ -280,6 +280,14 @@ import Foundation
                   PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
             else { return true }
 
+            #if TESTING
+                Self.beforeReportingKillForTesting?(postHog)
+            #endif
+            // A live /config may have turned exception autocapture off since `install` checked it.
+            if Self.isRemotelyDisabled(postHog) {
+                hedgeLog("Low memory kill of the previous run not reported: exception autocapture is off in remote config")
+                return true
+            }
             let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
             let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId)
             // Whichever was written last is closest to when the process was killed.
@@ -329,13 +337,14 @@ import Foundation
             }
         }
 
-        /// Without stored config data the remote setting reads as off, which means unknown, not disabled.
         private func removeIfRemotelyDisabled(_ postHog: PostHogSDK) {
-            guard self.postHog === postHog,
-                  postHog.remoteConfig?.getRemoteConfig() != nil,
-                  postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
-            else { return }
+            guard self.postHog === postHog, Self.isRemotelyDisabled(postHog) else { return }
             postHog.removeIntegration(self)
+        }
+
+        /// Without stored config data the remote setting reads as off, which means unknown, not disabled.
+        private static func isRemotelyDisabled(_ postHog: PostHogSDK) -> Bool {
+            postHog.remoteConfig?.getRemoteConfig() != nil && postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
         }
 
         private func processPendingCrashReportIfNeeded(reporter: PHPLCrashReporter) {
@@ -507,6 +516,7 @@ import Foundation
         extension PostHogErrorTrackingAutoCaptureIntegration {
             var crashReporterForTesting: PHPLCrashReporter? { crashReporter }
             nonisolated(unsafe) static var beforeWatchingRemoteConfigForTesting: ((PostHogSDK) -> Void)?
+            nonisolated(unsafe) static var beforeReportingKillForTesting: ((PostHogSDK) -> Void)?
         }
     #endif
 #else

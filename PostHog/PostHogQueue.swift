@@ -677,6 +677,7 @@ class PostHogQueue<Record> {
         var droppedIds: [String] = []
         // Entry ID -> `endpoint.recordId`, for removing all but retried records.
         var recordIds: [String: String] = [:]
+        var droppedRecordIds: [String: String] = [:]
         var batchBytes = 0
         var next = start
         while next < entries.count {
@@ -686,6 +687,7 @@ class PostHogQueue<Record> {
                 // or it's removed right away when it can't fit, so a retried batch doesn't read it again.
                 guard let (record, data) = fittingLimit(decoded, encoded: entry.data) else {
                     droppedIds.append(entry.id)
+                    droppedRecordIds[entry.id] = endpoint.recordId?(decoded)
                     next += 1
                     continue
                 }
@@ -714,6 +716,8 @@ class PostHogQueue<Record> {
         let nextIndex = next
         if !droppedIds.isEmpty {
             fileQueue.remove(ids: droppedIds)
+            // A dropped record's duplicate in this batch is still sent, so it stays in the next attempt.
+            dropFromNextAttempt(Set(droppedRecordIds.values).subtracting(recordIds.values))
         }
 
         let finishFlush: (_ retryIds: [String], _ succeeded: Bool) -> Void = { [weak self] retryIds, succeeded in
@@ -770,14 +774,18 @@ class PostHogQueue<Record> {
                 unstored.insert(recordId)
             }
         }
-        if !unstored.isEmpty {
-            endpoint.dropFromNextAttempt?(unstored)
-        }
+        dropFromNextAttempt(unstored)
         if !delivered.isEmpty {
             fileQueue.remove(ids: delivered)
         }
         hedgeLog("Completed \(delivered.count) of \(selectedIds.count) records, keeping the rest for retry.")
         return selectedIds.filter { !deliveredIds.contains($0) }
+    }
+
+    private func dropFromNextAttempt(_ recordIds: Set<String>) {
+        if !recordIds.isEmpty {
+            endpoint.dropFromNextAttempt?(recordIds)
+        }
     }
 
     /// Called on `dispatchQueue`: sends the `kept` entries as the flush's next request, then goes on

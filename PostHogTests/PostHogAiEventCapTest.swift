@@ -548,6 +548,30 @@ final class PostHogAiEventCapTest {
         #expect(lane.queue.currentRetryCountForTesting == 1)
     }
 
+    @Test("retries the rest of a batch as the next attempt when a learned cap drops one of its events")
+    func droppedEntryKeepsRetryIdentity() async throws {
+        try await withMockedClock { clock in
+            let lane = makeLane()
+            defer { tearDown(lane) }
+            let small = PostHogEvent(event: "$ai_span", distinctId: "user")
+            lane.queue.add(small)
+            lane.queue.add(PostHogEvent(event: "$ai_span", distinctId: "user", properties: ["metadata": String(repeating: "a", count: 4_000_000)]))
+            respond(status: 503, headers: [PostHogAiEventCap.headerName: "3000000"])
+            lane.queue.flush()
+            await waitUntil { lane.queue.currentRetryCountForTesting == 1 && !lane.queue.isFlushingForTesting }
+            respond()
+            clock.date = clock.date.addingTimeInterval(maxRetryDelay + 1)
+            lane.queue.flush()
+            await waitUntil { lane.queue.depth == 0 }
+
+            let sent = requests(lane)
+            try #require(sent.count == 2)
+            #expect(uuids(sent[0]).count == 2)
+            #expect(uuids(sent[1]) == [small.uuid.postHogUuidString])
+            expectNextAttempt(sent)
+        }
+    }
+
     @Test("strips and sends again an event alone in a request refused with a 413")
     func singleEvent413() async throws {
         let lane = makeLane()

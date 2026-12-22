@@ -233,8 +233,9 @@ import Foundation
 
         private static var supportsLowMemoryKillDetection: Bool {
             #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
-                // An extension's process is killed whenever the system no longer needs it.
-                !isExtension()
+                // An extension's process is killed whenever the system no longer needs it. An iPhone or iPad
+                // app on a Mac has no iOS memory limit, so a force quit would look like a kill.
+                !isExtension() && !PostHogContext.isIOSAppOnMac
             #else
                 false
             #endif
@@ -254,7 +255,7 @@ import Foundation
             // An app extension may share its host's storage, so it leaves the host's saved state alone.
             guard Self.supportsLowMemoryKillDetection else {
                 if Self.captureLowMemoryKillsSetting(postHog) {
-                    hedgeLog("captureLowMemoryKills is ignored: low memory kills are not detected in app extensions")
+                    hedgeLog("captureLowMemoryKills is ignored: low memory kills are not detected in app extensions or iOS apps running on a Mac")
                 }
                 return false
             }
@@ -353,9 +354,9 @@ import Foundation
             postHog.removeIntegration(self)
         }
 
-        /// Without stored config data the remote setting reads as off, which means unknown, not disabled.
+        /// Only an explicit "off" counts: before a config is applied the setting reads as off by default.
         private static func isRemotelyDisabled(_ postHog: PostHogSDK) -> Bool {
-            postHog.remoteConfig?.getRemoteConfig() != nil && postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
+            postHog.remoteConfig?.isAutocaptureExceptionsDisabledByConfig() == true
         }
 
         private func processPendingCrashReportIfNeeded(reporter: PHPLCrashReporter) {

@@ -44,6 +44,8 @@ class PostHogRemoteConfig {
     /// app_ids that became registerable on the most recent /config read, drained by the handler.
     private var newlyRegisterablePushAppIds: Set<String> = []
     private var autoCaptureExceptions = false
+    /// Whether `autoCaptureExceptions` came from stored config data, rather than being the default.
+    private var autoCaptureExceptionsFromConfig = false
 
     private var flags: [String: Any]?
     private var featureFlags: [String: Any]?
@@ -868,11 +870,13 @@ class PostHogRemoteConfig {
         if let errorTracking = errorTracking as? Bool {
             errorTrackingLock.withLock {
                 autoCaptureExceptions = errorTracking
+                autoCaptureExceptionsFromConfig = true
             }
         } else if let errorTracking = errorTracking as? [String: Any] {
             let enabled = errorTracking["autocaptureExceptions"] as? Bool ?? false
             errorTrackingLock.withLock {
                 autoCaptureExceptions = enabled
+                autoCaptureExceptionsFromConfig = true
             }
         }
     }
@@ -885,6 +889,7 @@ class PostHogRemoteConfig {
             let enabled = errorTracking["autocaptureExceptions"] as? Bool ?? false
             errorTrackingLock.withLock {
                 autoCaptureExceptions = enabled
+                autoCaptureExceptionsFromConfig = true
             }
         }
     }
@@ -893,6 +898,12 @@ class PostHogRemoteConfig {
     /// The remote config must have `autocaptureExceptions` set to `true` or a dictionary.
     func isAutocaptureExceptionsEnabled() -> Bool {
         errorTrackingLock.withLock { autoCaptureExceptions }
+    }
+
+    /// Whether stored config data has explicitly turned exception autocapture off. False while no config
+    /// has been applied yet, including a live `/config` that's stored but not yet applied.
+    func isAutocaptureExceptionsDisabledByConfig() -> Bool {
+        errorTrackingLock.withLock { autoCaptureExceptionsFromConfig && !autoCaptureExceptions }
     }
 
     /// `nil` reports a failed load. Bootstrap notifications leave the latest load outcome unchanged.
@@ -1459,6 +1470,7 @@ class PostHogRemoteConfig {
 
         errorTrackingLock.withLock {
             autoCaptureExceptions = false
+            autoCaptureExceptionsFromConfig = false
         }
 
         // Clear person and group properties for flags
@@ -1594,6 +1606,15 @@ struct FeatureFlagsLoadResult {
         func setRecordingMinimumDurationForTesting(_ minimumDuration: TimeInterval?) {
             sessionReplayLock.withLock {
                 recordingMinimumDuration = minimumDuration
+            }
+        }
+
+        /// Stores a `/config` response as a live fetch does before applying it, so tests can observe the
+        /// moment between the two.
+        func storeLiveRemoteConfigWithoutApplyingForTesting(_ config: [String: Any]) {
+            remoteConfigLock.withLock {
+                remoteConfig = config
+                storage.setDictionary(forKey: .remoteConfig, contents: config)
             }
         }
 

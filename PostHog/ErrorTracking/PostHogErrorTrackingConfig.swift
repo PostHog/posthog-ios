@@ -60,7 +60,8 @@ import Foundation
         ///
         /// Only works while exception autocapture is on: `autoCapture` must be `true`, and exception
         /// autocapture must not be turned off in your PostHog project settings. There's no separate project
-        /// setting for this option. Only iOS and tvOS apps; it does nothing in app extensions.
+        /// setting for this option. Only iOS and tvOS apps; it does nothing in app extensions or in iPhone
+        /// and iPad apps running on a Mac.
         ///
         /// Default: `false`.
         @available(watchOS, unavailable, message: "Low memory kill detection is not available on watchOS")

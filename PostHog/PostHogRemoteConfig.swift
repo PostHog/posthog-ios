@@ -864,38 +864,31 @@ class PostHogRemoteConfig {
     #endif
 
     private func processErrorTrackingConfig(_ data: [String: Any]?) {
-        // fall back to the cached remote config (survives reset()) so autocapture re-arms; only Bool false disables
-        let cached = remoteConfigLock.withLock { getCachedRemoteConfig() }
-        let errorTracking: Any? = data?["errorTracking"] ?? cached?["errorTracking"]
-        // A config without a recognized setting leaves autocapture off, and that is the project's answer.
-        let resolved = data != nil || cached != nil
-
-        if let errorTracking = errorTracking as? Bool {
-            errorTrackingLock.withLock {
-                autoCaptureExceptions = errorTracking
-                autoCaptureExceptionsResolved = true
-            }
-        } else if let errorTracking = errorTracking as? [String: Any] {
-            let enabled = errorTracking["autocaptureExceptions"] as? Bool ?? false
-            errorTrackingLock.withLock {
-                autoCaptureExceptions = enabled
-                autoCaptureExceptionsResolved = true
-            }
-        } else if resolved {
-            errorTrackingLock.withLock { autoCaptureExceptionsResolved = true }
-        }
+        // fall back to the cached remote config (survives reset()) so autocapture re-arms
+        guard let source = data ?? remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return }
+        applyErrorTrackingConfig(from: source)
     }
 
     private func preloadErrorTrackingConfig() {
         guard let cached = remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return }
-        let errorTracking = cached["errorTracking"] as? [String: Any]
-        let enabled = errorTracking?["autocaptureExceptions"] as? Bool ?? false
+        applyErrorTrackingConfig(from: cached)
+    }
+
+    private func applyErrorTrackingConfig(from config: [String: Any]) {
+        let enabled = Self.isAutocaptureExceptionsEnabled(in: config)
         errorTrackingLock.withLock {
-            if errorTracking != nil {
-                autoCaptureExceptions = enabled
-            }
+            autoCaptureExceptions = enabled
             autoCaptureExceptionsResolved = true
         }
+    }
+
+    /// `errorTracking` is a Bool or a dictionary with `autocaptureExceptions`. Anything else, including
+    /// a config without it, means off.
+    private static func isAutocaptureExceptionsEnabled(in config: [String: Any]) -> Bool {
+        if let enabled = config["errorTracking"] as? Bool {
+            return enabled
+        }
+        return (config["errorTracking"] as? [String: Any])?["autocaptureExceptions"] as? Bool ?? false
     }
 
     /// Returns whether autocapture of exceptions is enabled based on the remote config.
@@ -918,15 +911,8 @@ class PostHogRemoteConfig {
         if errorTrackingLock.withLock({ autoCaptureExceptionsResolved && !autoCaptureExceptions }) {
             return true
         }
-        guard includingUnapplied else { return false }
-        let errorTracking = remoteConfigLock.withLock { getCachedRemoteConfig()?["errorTracking"] }
-        if let enabled = errorTracking as? Bool {
-            return !enabled
-        }
-        if let errorTracking = errorTracking as? [String: Any] {
-            return errorTracking["autocaptureExceptions"] as? Bool != true
-        }
-        return false
+        guard includingUnapplied, let stored = remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return false }
+        return !Self.isAutocaptureExceptionsEnabled(in: stored)
     }
 
     /// `nil` reports a failed load. Bootstrap notifications leave the latest load outcome unchanged.

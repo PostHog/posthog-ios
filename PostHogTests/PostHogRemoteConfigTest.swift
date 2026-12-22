@@ -962,6 +962,39 @@ enum PostHogRemoteConfigTest {
             #expect(sut.isAutocaptureExceptionsEnabled() == false)
         }
 
+        @Test("a cached Bool errorTracking setting is applied at startup")
+        func appliesCachedBoolErrorTracking() {
+            let config = makeIsolatedConfig()
+            let storage = PostHogStorage(config)
+            defer { storage.reset() }
+            storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": true])
+
+            let sut = getSut(storage: storage, config: config)
+
+            #expect(sut.isAutocaptureExceptionsEnabled() == true)
+            #expect(sut.isAutocaptureExceptionsResolved() == true)
+            #expect(sut.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) == false)
+        }
+
+        @Test("a config without an errorTracking setting turns exception autocapture off")
+        func configWithoutErrorTrackingDisablesAutocapture() {
+            let config = makeIsolatedConfig()
+            let storage = PostHogStorage(config)
+            defer { storage.reset() }
+            storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": true]])
+
+            let sut = getSut(storage: storage, config: config)
+            #expect(sut.isAutocaptureExceptionsEnabled() == true)
+
+            // Stored but not applied yet: already counts as off.
+            sut.storeLiveRemoteConfigWithoutApplyingForTesting(["sessionRecording": false])
+            #expect(sut.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) == true)
+
+            sut.applyLiveRemoteConfigWithoutNotifyingForTesting(["sessionRecording": false])
+            #expect(sut.isAutocaptureExceptionsEnabled() == false)
+            #expect(sut.isAutocaptureExceptionsDisabledByConfig() == true)
+        }
+
         @Test("enables autocapture exceptions from remote config dict")
         func enablesAutocaptureExceptionsFromRemoteConfigDict() async {
             let config = makeIsolatedConfig(disableRemoteConfigForTesting: false)

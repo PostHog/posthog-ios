@@ -900,10 +900,24 @@ class PostHogRemoteConfig {
         errorTrackingLock.withLock { autoCaptureExceptions }
     }
 
-    /// Whether stored config data has explicitly turned exception autocapture off. False while no config
-    /// has been applied yet, including a live `/config` that's stored but not yet applied.
-    func isAutocaptureExceptionsDisabledByConfig() -> Bool {
-        errorTrackingLock.withLock { autoCaptureExceptionsFromConfig && !autoCaptureExceptions }
+    /// Whether config data has explicitly turned exception autocapture off. False while no config says so,
+    /// even though the setting reads as off by default.
+    ///
+    /// - Parameter includingUnapplied: Also checks the stored `/config`, which may be newer than the applied
+    ///   setting while a live response is being applied.
+    func isAutocaptureExceptionsDisabledByConfig(includingUnapplied: Bool = false) -> Bool {
+        if errorTrackingLock.withLock({ autoCaptureExceptionsFromConfig && !autoCaptureExceptions }) {
+            return true
+        }
+        guard includingUnapplied else { return false }
+        let errorTracking = remoteConfigLock.withLock { getCachedRemoteConfig()?["errorTracking"] }
+        if let enabled = errorTracking as? Bool {
+            return !enabled
+        }
+        if let errorTracking = errorTracking as? [String: Any] {
+            return errorTracking["autocaptureExceptions"] as? Bool != true
+        }
+        return false
     }
 
     /// `nil` reports a failed load. Bootstrap notifications leave the latest load outcome unchanged.

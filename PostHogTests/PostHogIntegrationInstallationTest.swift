@@ -491,6 +491,57 @@ class PostHogIntegrationInstallationTest {
                 #expect(events.contains { $0.event == "after setup" })
                 #expect(!events.contains { $0.event == "$exception" })
             }
+
+            @Test("doesn't report a low memory kill when a live config disabling autocapture is stored but not yet applied")
+            func skipsKillWhenStoredConfigDisablesBeforeReporting() throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
+
+                let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+                config.disableRemoteConfigForTesting = true
+                config.disableFlushOnBackgroundForTesting = true
+                config.disableReachabilityForTesting = true
+                config.disableQueueTimerForTesting = true
+                config.flushAt = 1
+                config.errorTrackingConfig.autoCapture = true
+                config.errorTrackingConfig.captureLowMemoryKills = true
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+
+                var previous = PostHogRunStateTracker.currentState()
+                previous.launchId = "killed-run"
+                previous.updatedAt = Date().addingTimeInterval(-30)
+                previous.isInForeground = true
+                previous.debuggerAttached = false
+                try JSONSerialization.data(withJSONObject: previous.toJSON())
+                    .write(to: storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName))
+                let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+                try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
+                try JSONSerialization.data(withJSONObject: [
+                    "distinct_id": "killed-user",
+                    "event_properties": ["$session_id": "killed-session"],
+                    PostHogProcessContextStore.launchIdKey: "killed-run",
+                ]).write(to: contexts.appendingPathComponent("\(previous.pid).json"))
+
+                PostHogErrorTrackingAutoCaptureIntegration.beforeReportingKillForTesting = { postHog in
+                    postHog.remoteConfig?.storeLiveRemoteConfigWithoutApplyingForTesting(["errorTracking": ["autocaptureExceptions": false]])
+                }
+                defer { PostHogErrorTrackingAutoCaptureIntegration.beforeReportingKillForTesting = nil }
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                // Any `$exception` would be queued, and flushed, before this event.
+                sut.capture("after setup")
+                let events = getBatchedEvents(server)
+                #expect(events.contains { $0.event == "after setup" })
+                #expect(!events.contains { $0.event == "$exception" })
+            }
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)

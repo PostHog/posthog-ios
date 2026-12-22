@@ -288,7 +288,7 @@ import Foundation
             #endif
             // Checked last, right before sending: a live /config may have turned exception autocapture off since
             // `install` checked it, and the watcher that would remove the integration isn't subscribed yet.
-            if Self.isRemotelyDisabled(postHog) {
+            if postHog.remoteConfig?.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) == true {
                 hedgeLog("Low memory kill of the previous run not reported: exception autocapture is off in remote config")
                 return true
             }

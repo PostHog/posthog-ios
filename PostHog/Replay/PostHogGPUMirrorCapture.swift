@@ -200,13 +200,15 @@
         /// Private contents types safe to share, besides CGImage and IOSurface. Image-queue contents (CAMetalLayer,
         /// video) are excluded: handing them to a second renderer stops the on-screen layer from updating.
         private static let shareablePrivateContentTypes: Set<String> = ["CAIOSurface", backingStoreType]
-        /// What a view or layer draws into. Copied into a `CGImage` during `materialize` so `CARenderer` never receives
-        /// the live store; tracked for a foreground redraw as a safety net if Core Animation discards it while suspended
-        /// (see `redrawSharedBackingStores`).
+        /// What a view or layer draws into. Copied into a `CGImage` off-main in `prepareBackingStores` (before main-thread
+        /// `materialize`) so `CARenderer` never receives the live store; tracked for a foreground redraw as a safety net
+        /// if Core Animation discards it while suspended (see `redrawSharedBackingStores`).
         private static let backingStoreType = "CABackingStore"
         /// Shareable contents whose pixels their owner can write in place: an IOSurface, and Core Animation's wrapper of
         /// one, which hands its surface out. The frame reads them at encode, after the mask walk, so a cover placed over
-        /// part of them can miss what moved there. A backing store is redrawn into a new buffer instead.
+        /// part of them can miss what moved there. A backing store swaps in its redrawn buffer, which
+        /// `prepareBackingStores` would copy if a redraw ran before it, so the mask walk gives a partly covered copy a
+        /// bitmap of it on main instead.
         private static let inPlaceContentTypes: Set<String> = ["CAIOSurface"]
         /// Shareable contents that are Objective-C objects, so they have no CF type of their own: SwiftUI draws text on
         /// Liquid Glass into a tinted image, and hands an `Image` layer its bitmap as a proxy wrapping one CGImage. Both
@@ -675,6 +677,9 @@
                     sharedBackingStoreLayers.add(source)
                     copy.setBackingStoreContents(contents)
                     walk.backingStoreNodes.append(copy)
+                    walk.copies.recordMutable(copy)
+                } else if Self.isWrittenInPlace(contents) {
+                    walk.copies.recordMutable(copy)
                 }
             }
 

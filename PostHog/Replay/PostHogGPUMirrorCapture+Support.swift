@@ -84,7 +84,11 @@
 
             /// Main thread, after the mask walk and in the same turn as `build`. Seals the frame: its nodes hold the values
             /// the walk read, so host changes after this don't reach it. Any live `CABackingStore`s still on the tree are
-            /// copied into immutable `CGImage`s off-main on `encodeQueue` before turn 2 materializes the layers on main.
+            /// copied into immutable `CGImage`s off-main in `prepareBackingStores` on `encodeQueue` (via
+            /// `BackingStoreCopyWorker`) before turn 2 materializes the layers on main; a host redraw before then still
+            /// reaches the frame because a backing store swaps its buffers in place, so the mask walk pins the backing
+            /// store of a copy it covers only in part. An `IOSurface` the host writes in place before the render also
+            /// reaches the frame.
             func freeze() {
                 dispatchPrecondition(condition: .onQueue(.main))
                 let freezeResult: (nodes: [MirrorNode], generation: Int)? = stageLock.withLock {

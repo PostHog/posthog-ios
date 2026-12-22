@@ -237,6 +237,7 @@ class PostHogStorage {
         case replayBufferQueue = "posthog.replayBufferFolder"
         case logsQueue = "posthog.logsFolder"
         case aiQueue = "posthog.aiFolder"
+        case aiMaxEventBytes = "posthog.aiMaxEventBytes" // project-level cap learned from capture, kept across reset()
         case enabledFeatureFlags = "posthog.enabledFeatureFlags"
         case enabledFeatureFlagPayloads = "posthog.enabledFeatureFlagPayloads"
         case flags = "posthog.flags"

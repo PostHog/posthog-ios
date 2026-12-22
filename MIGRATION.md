@@ -174,7 +174,7 @@ In 4.x.x the flag reads like this:
 - **`isFeatureEnabled(_:)`.** It returns `false`, with or without `defaultValue`. In 3.x.x it returned `true`.
 - **`enabled`.** It's `false` in `getFeatureFlagResult(_:)` and `getAllFeatureFlags()`. In 3.x.x it was `true`.
 - **`PostHogFeatureFlagsLoaded`.** It leaves the flag out of `flags` and `variants`.
-- **Captured events.** They leave the flag out of `$active_feature_flags`. In 3.x.x, events listed the flag.
+- **Captured events.** They don't send `$active_feature_flags`, which PostHog doesn't store. In 3.x.x, events listed the flag there.
 - **The variant.** `variant`, `getFeatureFlag(_:)`, and the event's `$feature/<key>` property still return `""`.
 
 ## During your upgrade

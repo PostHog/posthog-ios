@@ -262,7 +262,6 @@ final class PostHogEventSnapshotTests {
 
         var properties = try #require(event["properties"] as? [String: Any])
         try normalizeEnvironmentProperties(&properties)
-        try normalizeFeatureFlagProperties(&properties)
         try normalizeExceptionProperties(&properties)
         event["properties"] = properties
     }
@@ -312,11 +311,6 @@ final class PostHogEventSnapshotTests {
             _ = try #require(properties[key] as? NSNumber)
             properties[key] = "<environment-number>"
         }
-    }
-
-    private func normalizeFeatureFlagProperties(_ properties: inout [String: Any]) throws {
-        guard let flags = properties["$active_feature_flags"] as? [String] else { return }
-        properties["$active_feature_flags"] = flags.sorted()
     }
 
     private func normalizeExceptionProperties(_ properties: inout [String: Any]) throws {

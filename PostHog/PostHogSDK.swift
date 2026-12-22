@@ -654,7 +654,7 @@ let maxRetryDelay = 30.0
         return config.detectAppLanguage ? PostHogContext.detectedAppLanguage : nil
     }
 
-    /// Whether a flag value counts as active, for `$active_feature_flags` and a log's flag keys:
+    /// Whether a flag value counts as active, for a log's flag keys:
     /// a `false` flag or an empty variant is inactive.
     private static func isActiveFlagValue(_ value: Any) -> Bool {
         (value as? Bool ?? true) && (value as? String) != ""
@@ -667,17 +667,8 @@ let maxRetryDelay = 30.0
             return properties
         }
 
-        var keys: [String] = []
         for (key, value) in flags {
             properties["$feature/\(key)"] = value
-
-            if Self.isActiveFlagValue(value) {
-                keys.append(key)
-            }
-        }
-
-        if !keys.isEmpty {
-            properties["$active_feature_flags"] = keys
         }
 
         return properties
@@ -3630,7 +3621,7 @@ let maxRetryDelay = 30.0
     }
 
     /// The strict property allowlist for minimal `$feature_flag_called` events. Everything else —
-    /// other registered super properties, `$active_feature_flags`, the `$feature/<key>` enumeration,
+    /// other registered super properties, the `$feature/<key>` enumeration,
     /// bootstrap enrichment — is stripped. Kept in sync with the cross-SDK minimal
     /// `$feature_flag_called` contract, plus the legacy option properties that capture V1 sends as options.
     private static let minimalFeatureFlagCalledProperties: Set<String> = [
@@ -3781,11 +3772,6 @@ let maxRetryDelay = 30.0
 
             if let bootstrapMetadata = remoteConfig?.getBootstrapCallMetadata(flagKey) {
                 properties["$feature_flag_bootstrapped_response"] = bootstrapMetadata.response
-
-                if let bootstrappedPayload = bootstrapMetadata.payload {
-                    properties["$feature_flag_bootstrapped_payload"] = bootstrappedPayload
-                }
-
                 properties["$used_bootstrap_value"] = bootstrapMetadata.usedBootstrapValue
             }
 

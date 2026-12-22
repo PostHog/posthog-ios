@@ -44,8 +44,9 @@ class PostHogRemoteConfig {
     /// app_ids that became registerable on the most recent /config read, drained by the handler.
     private var newlyRegisterablePushAppIds: Set<String> = []
     private var autoCaptureExceptions = false
-    /// Whether `autoCaptureExceptions` came from stored config data, rather than being the default.
-    private var autoCaptureExceptionsFromConfig = false
+    /// Whether a config (cached or live) has been applied to `autoCaptureExceptions`. Until then its `false`
+    /// is the default, not the project's setting.
+    private var autoCaptureExceptionsResolved = false
 
     private var flags: [String: Any]?
     private var featureFlags: [String: Any]?
@@ -864,33 +865,36 @@ class PostHogRemoteConfig {
 
     private func processErrorTrackingConfig(_ data: [String: Any]?) {
         // fall back to the cached remote config (survives reset()) so autocapture re-arms; only Bool false disables
-        let errorTracking: Any? = data?["errorTracking"]
-            ?? remoteConfigLock.withLock { getCachedRemoteConfig()?["errorTracking"] }
+        let cached = remoteConfigLock.withLock { getCachedRemoteConfig() }
+        let errorTracking: Any? = data?["errorTracking"] ?? cached?["errorTracking"]
+        // A config without a recognized setting leaves autocapture off, and that is the project's answer.
+        let resolved = data != nil || cached != nil
 
         if let errorTracking = errorTracking as? Bool {
             errorTrackingLock.withLock {
                 autoCaptureExceptions = errorTracking
-                autoCaptureExceptionsFromConfig = true
+                autoCaptureExceptionsResolved = true
             }
         } else if let errorTracking = errorTracking as? [String: Any] {
             let enabled = errorTracking["autocaptureExceptions"] as? Bool ?? false
             errorTrackingLock.withLock {
                 autoCaptureExceptions = enabled
-                autoCaptureExceptionsFromConfig = true
+                autoCaptureExceptionsResolved = true
             }
+        } else if resolved {
+            errorTrackingLock.withLock { autoCaptureExceptionsResolved = true }
         }
     }
 
     private func preloadErrorTrackingConfig() {
-        let errorTracking = remoteConfigLock.withLock {
-            getCachedRemoteConfig()?["errorTracking"] as? [String: Any]
-        }
-        if let errorTracking {
-            let enabled = errorTracking["autocaptureExceptions"] as? Bool ?? false
-            errorTrackingLock.withLock {
+        guard let cached = remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return }
+        let errorTracking = cached["errorTracking"] as? [String: Any]
+        let enabled = errorTracking?["autocaptureExceptions"] as? Bool ?? false
+        errorTrackingLock.withLock {
+            if errorTracking != nil {
                 autoCaptureExceptions = enabled
-                autoCaptureExceptionsFromConfig = true
             }
+            autoCaptureExceptionsResolved = true
         }
     }
 
@@ -900,13 +904,18 @@ class PostHogRemoteConfig {
         errorTrackingLock.withLock { autoCaptureExceptions }
     }
 
-    /// Whether config data has explicitly turned exception autocapture off. False while no config says so,
+    /// Whether a config has been applied to the exception autocapture setting, so it reflects the project.
+    func isAutocaptureExceptionsResolved() -> Bool {
+        errorTrackingLock.withLock { autoCaptureExceptionsResolved }
+    }
+
+    /// Whether an applied config has turned exception autocapture off. False while no config has been applied,
     /// even though the setting reads as off by default.
     ///
     /// - Parameter includingUnapplied: Also checks the stored `/config`, which may be newer than the applied
     ///   setting while a live response is being applied.
     func isAutocaptureExceptionsDisabledByConfig(includingUnapplied: Bool = false) -> Bool {
-        if errorTrackingLock.withLock({ autoCaptureExceptionsFromConfig && !autoCaptureExceptions }) {
+        if errorTrackingLock.withLock({ autoCaptureExceptionsResolved && !autoCaptureExceptions }) {
             return true
         }
         guard includingUnapplied else { return false }
@@ -1484,7 +1493,7 @@ class PostHogRemoteConfig {
 
         errorTrackingLock.withLock {
             autoCaptureExceptions = false
-            autoCaptureExceptionsFromConfig = false
+            autoCaptureExceptionsResolved = false
         }
 
         // Clear person and group properties for flags

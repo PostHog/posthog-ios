@@ -69,6 +69,28 @@
         /// Note: When enabled, can be disabled remotely via project settings
         @objc public var captureNetworkTelemetry: Bool = true
 
+        /// Enable capturing HTTP request and response headers in session replay when network telemetry
+        /// is enabled and the project's remote session replay settings also enable header capture.
+        ///
+        /// Sensitive headers are redacted to `"redacted"` before `maskCapturedNetworkRequest` runs.
+        ///
+        /// Default: false
+        @objc public var captureNetworkHeaders: Bool = false
+
+        /// Enable capturing eligible HTTP request and response bodies up to 1,000,000 bytes in session replay
+        /// when network telemetry is enabled and the project's remote session replay settings also enable payload capture.
+        ///
+        /// Default: false
+        @objc public var captureNetworkBodies: Bool = false
+
+        /// Optional callback invoked on a background thread for each captured network request after mandatory cleaning:
+        /// own-ingestion filtering, URL credential stripping, sensitive-header redaction, body eligibility,
+        /// host deny list, and the 1,000,000-byte cap.
+        ///
+        /// Replaces the default body-content scrubber when set. Return the modified request to record it, or `nil`
+        /// to drop it.
+        @objc public var maskCapturedNetworkRequest: (@Sendable (PostHogCapturedNetworkRequest) -> PostHogCapturedNetworkRequest?)?
+
         /// Resolution of screenshots, as a multiplier of the screen's native resolution.
         ///
         /// - `nil`: one pixel per point on every device, so a 402×874 pt screen uploads 402×874 pixels.

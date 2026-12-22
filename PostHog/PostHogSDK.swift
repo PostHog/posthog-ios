@@ -156,8 +156,14 @@ let maxRetryDelay = 30.0
 
         /// Sends replay plugin records as a `$snapshot` now, with any touches still batched. Dropped when replay
         /// isn't installed.
-        func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
+        }
+
+        func sessionReplayNetworkPlugin() -> PostHogSessionReplayNetworkPlugin? {
+            replayIntegration?.networkPlugin()
         }
 
         /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
@@ -4206,6 +4212,26 @@ let maxRetryDelay = 30.0
         /// SPI, not public API: no stability guarantees.
         @_spi(PostHogInternal) public func isSessionReplayNetworkTimingEnabledRemotely() -> Bool {
             PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig?.getRemoteConfig())
+        }
+
+        /// Whether the project's remote config enables network header capture for session replay
+        /// (`sessionRecording.networkPayloadCapture.recordHeaders`). Does not read the local
+        /// `captureNetworkHeaders` flag. Returns `false` when no remote config is cached or the value
+        /// is not the JSON boolean `true`.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkHeadersEnabledRemotely() -> Bool {
+            PostHogRemoteNetworkPayloadCapture.parse(from: remoteConfig?.getRemoteConfig()).recordHeaders
+        }
+
+        /// Whether the project's remote config enables network body capture for session replay
+        /// (`sessionRecording.networkPayloadCapture.recordBody`). Does not read the local
+        /// `captureNetworkBodies` flag. Returns `false` when no remote config is cached or the value
+        /// is not the JSON boolean `true`.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkBodiesEnabledRemotely() -> Bool {
+            PostHogRemoteNetworkPayloadCapture.parse(from: remoteConfig?.getRemoteConfig()).recordBody
         }
 
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers

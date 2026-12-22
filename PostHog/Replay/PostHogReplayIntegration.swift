@@ -2580,6 +2580,12 @@
             }
         }
 
+        func networkPlugin() -> PostHogSessionReplayNetworkPlugin? {
+            installedPluginsLock.withLock {
+                installedPlugins.first { $0 is PostHogSessionReplayNetworkPlugin } as? PostHogSessionReplayNetworkPlugin
+            }
+        }
+
         /// Updates plugin enablement based on remote config.
         private func updatePlugins(from remoteConfig: [String: Any]?) {
             guard let postHog else { return }

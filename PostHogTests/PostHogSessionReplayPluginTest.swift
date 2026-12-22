@@ -146,10 +146,18 @@
 
         // MARK: - Remote network timing SPI
 
-        private func makeSdk(cachedRemoteConfig: [String: Any]?, captureNetworkTelemetry: Bool = true) -> PostHogSDK {
+        private func makeSdk(
+            cachedRemoteConfig: [String: Any]?,
+            sessionReplay: Bool = true,
+            captureNetworkTelemetry: Bool = true,
+            captureNetworkHeaders: Bool = false,
+            captureNetworkBodies: Bool = false
+        ) -> PostHogSDK {
             let config = PostHogConfig(projectToken: UUID().uuidString, host: "http://localhost:9001")
-            config.sessionReplay = true
+            config.sessionReplay = sessionReplay
             config.sessionReplayConfig.captureNetworkTelemetry = captureNetworkTelemetry
+            config.sessionReplayConfig.captureNetworkHeaders = captureNetworkHeaders
+            config.sessionReplayConfig.captureNetworkBodies = captureNetworkBodies
             config.disableReachabilityForTesting = true
             config.disableQueueTimerForTesting = true
             config.preloadFeatureFlags = false
@@ -190,6 +198,87 @@
             defer { sut.close() }
 
             #expect(sut.isSessionReplayNetworkTimingEnabledRemotely() == remoteEnabled)
+        }
+
+        // MARK: - Remote network payload capture SPIs
+
+        @Test("Remote network payload capture SPIs return false with no cached remote config")
+        func remoteNetworkPayloadCaptureFalseWithoutCachedConfig() {
+            let sut = makeSdk(cachedRemoteConfig: nil, captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkHeadersEnabledRemotely() == false)
+            #expect(sut.isSessionReplayNetworkBodiesEnabledRemotely() == false)
+        }
+
+        @Test("Remote network payload capture SPIs read recordHeaders and recordBody independently", arguments: [
+            (true, false),
+            (false, true),
+            (true, true),
+            (false, false),
+        ])
+        func remoteNetworkPayloadCaptureReadsFlagsIndependently(recordHeaders: Bool, recordBody: Bool) {
+            let sut = makeSdk(
+                cachedRemoteConfig: [
+                    "sessionRecording": [
+                        "networkPayloadCapture": [
+                            "recordHeaders": recordHeaders,
+                            "recordBody": recordBody,
+                        ],
+                    ],
+                ],
+                captureNetworkHeaders: !recordHeaders,
+                captureNetworkBodies: !recordBody
+            )
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkHeadersEnabledRemotely() == recordHeaders)
+            #expect(sut.isSessionReplayNetworkBodiesEnabledRemotely() == recordBody)
+        }
+
+        @Test("Remote network payload capture SPIs reject non-boolean values", arguments: [
+            ["sessionRecording": ["networkPayloadCapture": ["recordHeaders": NSNumber(value: 1), "recordBody": NSNumber(value: 1)]]],
+            ["sessionRecording": ["networkPayloadCapture": ["recordHeaders": "true", "recordBody": "true"]]],
+            ["sessionRecording": ["networkPayloadCapture": ["recordHeaders": ["request": true], "recordBody": ["request": true]]]],
+            ["sessionRecording": ["networkPayloadCapture": ["recordHeaders": NSNull(), "recordBody": NSNull()]]],
+            ["sessionRecording": true],
+        ] as [[String: Any]])
+        func remoteNetworkPayloadCaptureRejectsNonBooleans(remoteConfig: [String: Any]) {
+            let sut = makeSdk(
+                cachedRemoteConfig: remoteConfig,
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true
+            )
+            defer { sut.close() }
+
+            #expect(sut.isSessionReplayNetworkHeadersEnabledRemotely() == false)
+            #expect(sut.isSessionReplayNetworkBodiesEnabledRemotely() == false)
+        }
+
+        @Test("Remote network payload capture SPIs survive reset")
+        func remoteNetworkPayloadCaptureSurvivesReset() {
+            let sut = makeSdk(cachedRemoteConfig: [
+                "sessionRecording": [
+                    "networkPayloadCapture": [
+                        "recordHeaders": true,
+                        "recordBody": true,
+                    ],
+                ],
+            ])
+            defer { sut.close() }
+
+            sut.reset()
+
+            #expect(sut.isSessionReplayNetworkHeadersEnabledRemotely() == true)
+            #expect(sut.isSessionReplayNetworkBodiesEnabledRemotely() == true)
+        }
+
+        @Test("captureReplayEvents SPI is accessible and drops records when replay is not installed")
+        func captureReplayEventsSPIDropsWithoutReplay() {
+            let sut = makeSdk(cachedRemoteConfig: nil, sessionReplay: false)
+            defer { sut.close() }
+
+            sut.captureReplayEvents([["type": 5]], sessionId: "session-1", date: Date())
         }
 
         @Test("Network replay capture ignores PostHog ingestion requests", arguments: [

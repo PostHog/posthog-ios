@@ -331,8 +331,10 @@ import Foundation
         /// Removes the integration if the live `/config` disables exception autocapture.
         ///
         /// Subscribes first, then checks the config already stored: a response that landed while `install`
-        /// ran may have been announced before the subscription existed. The check runs on main, after
-        /// `install` returns, since removing the integration from inside `install` would leave it tracked.
+        /// ran may have been announced before the subscription existed. The check is dispatched rather than run
+        /// here, since removing the integration from inside `install` would leave it tracked. Even when setup
+        /// runs off main, `removeIntegration` waits on `setupLock`, which `install` and the registration that
+        /// follows it hold, so the removal always happens after registration.
         private func watchLiveRemoteConfig(_ postHog: PostHogSDK) {
             guard let remoteConfig = postHog.remoteConfig else { return }
             remoteConfigLoadedToken = remoteConfig.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in

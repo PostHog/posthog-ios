@@ -533,6 +533,25 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
+        @Test("error tracking integration uninstalls when a disabling live config landed during an off-main install")
+        func errorTrackingUninstallsWhenRemoteConfigLandedDuringOffMainInstall() async {
+            PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = { postHog in
+                postHog.remoteConfig?.applyLiveRemoteConfigWithoutNotifyingForTesting(["errorTracking": ["autocaptureExceptions": false]])
+            }
+            defer { PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = nil }
+
+            let token = "test_error_tracking_\(UUID().uuidString)"
+            let sut = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(returning: self.getSut(projectToken: token, errorTrackingAutoCapture: true))
+                }
+            }
+            defer { sut.close() }
+
+            await waitUntil(timeout: 5) { sut.getErrorTrackingIntegration() == nil }
+            #expect(sut.getErrorTrackingIntegration() == nil)
+        }
+
         @Test("error tracking integration uninstalls when remote config loads with autocapture disabled")
         func errorTrackingUninstallsWhenRemoteConfigDisables() async {
             // Start with no cached config (hasFetchedRemoteConfig=false) → integration installs.

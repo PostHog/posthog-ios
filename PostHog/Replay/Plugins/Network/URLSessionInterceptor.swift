@@ -11,6 +11,7 @@
     class URLSessionInterceptor {
         private enum DelegateResponseBodyState {
             case buffering(Data?)
+            case backpressureDropped
             case disabled
             case deniedHost
             case declaredTooLarge
@@ -26,7 +27,8 @@
                 _ chunk: Data?,
                 deniedHost: Bool,
                 declaredTooLarge: Bool,
-                streamedTooLarge: Bool
+                streamedTooLarge: Bool,
+                backpressureDropped: Bool = false
             ) {
                 switch self {
                 case .disabled, .deniedHost:
@@ -35,28 +37,67 @@
                     if deniedHost {
                         self = .deniedHost
                     }
-                case var .buffering(buffer):
-                    if deniedHost {
-                        self = .deniedHost
-                    } else if declaredTooLarge {
-                        self = .declaredTooLarge
-                    } else if streamedTooLarge {
-                        self = .overflowed
-                    } else if let chunk {
-                        let existingCount = buffer?.count ?? 0
-                        if existingCount + chunk.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
-                            self = .overflowed
-                        } else {
-                            self = .buffering(nil)
-                            if buffer == nil {
-                                buffer = chunk
-                            } else {
-                                buffer?.append(chunk)
-                            }
-                            self = .buffering(buffer)
-                        }
+                case .backpressureDropped:
+                    applyTerminalOverride(
+                        deniedHost: deniedHost,
+                        declaredTooLarge: declaredTooLarge,
+                        streamedTooLarge: streamedTooLarge
+                    )
+                case let .buffering(buffer):
+                    if !applyTerminalOverride(
+                        deniedHost: deniedHost,
+                        declaredTooLarge: declaredTooLarge,
+                        streamedTooLarge: streamedTooLarge
+                    ) {
+                        appendToBuffer(buffer, chunk: chunk, backpressureDropped: backpressureDropped)
                     }
                 }
+            }
+
+            @discardableResult
+            private mutating func applyTerminalOverride(
+                deniedHost: Bool,
+                declaredTooLarge: Bool,
+                streamedTooLarge: Bool
+            ) -> Bool {
+                if deniedHost {
+                    self = .deniedHost
+                    return true
+                }
+                if declaredTooLarge {
+                    self = .declaredTooLarge
+                    return true
+                }
+                if streamedTooLarge {
+                    self = .overflowed
+                    return true
+                }
+                return false
+            }
+
+            private mutating func appendToBuffer(
+                _ buffer: Data?,
+                chunk: Data?,
+                backpressureDropped: Bool
+            ) {
+                if backpressureDropped {
+                    self = .backpressureDropped
+                    return
+                }
+                guard let chunk else { return }
+                let existingCount = buffer?.count ?? 0
+                guard existingCount + chunk.count <= PostHogNetworkPayloadCleaner.maxBodySizeBytes else {
+                    self = .overflowed
+                    return
+                }
+                var updated = buffer
+                self = .buffering(nil)
+                if updated == nil {
+                    updated = chunk
+                } else {
+                    updated?.append(chunk)
+                }
+                self = .buffering(updated)
             }
         }
 
@@ -101,7 +142,32 @@
             }
         }
 
+        private struct DelegateByteReservation {
+            var bytes = 0
+            var overflowed = false
+            var backpressureDropped = false
+        }
+
+        private struct ChunkReservation {
+            let shouldQueue: Bool
+            let retainChunk: Bool
+            let streamedTooLarge: Bool
+            let backpressureDropped: Bool
+            let reservedBytes: Int
+            let generation: UInt64
+
+            static let skip = ChunkReservation(
+                shouldQueue: false,
+                retainChunk: false,
+                streamedTooLarge: false,
+                backpressureDropped: false,
+                reservedBytes: 0,
+                generation: 0
+            )
+        }
+
         private static let unwrappedCompletionGraceInterval: TimeInterval = 0.5
+        private static let deferredFinishJitterMargin: TimeInterval = 0.02
         private let tasksLock = NSLock()
         private let getStartState: () -> PostHogSessionReplayNetworkCaptureState?
         private let getCurrentState: () -> PostHogSessionReplayNetworkCaptureState?
@@ -110,10 +176,17 @@
         private let shouldCaptureRequest: (URLRequest) -> Bool
         private let enqueuePostCopy: (PostHogPendingNetworkRecord) -> Void
         private let getSessionId: (Date) -> String?
+        private let forwardsDelegateCallbacks: (URLSessionDelegate?) -> Bool
 
         /// An internal queue for synchronising the access to `samplesByTask`.
         private let queue = DispatchQueue(label: "com.posthog.URLSessionInterceptor", target: .global(qos: .utility))
         private var samplesByTask: [URLSessionTask: TrackedSample] = [:]
+        private var pendingDelegateCreationTasks: [URLSessionTask: Int] = [:]
+        private var reservedDelegateBytesByTask: [URLSessionTask: DelegateByteReservation] = [:]
+        private var pendingQueuedChunkBytes = 0
+        private var deferredFinishWorkItem: DispatchWorkItem?
+        private var deferredFinishFireDate: Date?
+        private var deferredFinishToken: UInt64 = 0
         private var generation: UInt64 = 0
 
         init(
@@ -123,7 +196,8 @@
             shouldCaptureBodies: @escaping (PostHogSessionReplayNetworkCaptureState) -> Bool,
             shouldCaptureRequest: @escaping (URLRequest) -> Bool,
             enqueuePostCopy: @escaping (PostHogPendingNetworkRecord) -> Void,
-            getSessionId: @escaping (Date) -> String?
+            getSessionId: @escaping (Date) -> String?,
+            forwardsDelegateCallbacks: @escaping (URLSessionDelegate?) -> Bool = { $0 is PostHogURLSessionDelegate }
         ) {
             self.getStartState = getStartState
             self.getCurrentState = getCurrentState
@@ -132,6 +206,7 @@
             self.shouldCaptureRequest = shouldCaptureRequest
             self.enqueuePostCopy = enqueuePostCopy
             self.getSessionId = getSessionId
+            self.forwardsDelegateCallbacks = forwardsDelegateCallbacks
         }
 
         // MARK: - Body Input & Size Helpers
@@ -276,7 +351,7 @@
                 return (.none, false)
             }
 
-            if (url ?? httpResponse.url)?.host.map(PostHogNetworkPayloadCleaner.isHostDenied) == true {
+            if PostHogNetworkPayloadCleaner.deniedHostMarker(responseURL: httpResponse.url, requestURL: url) != nil {
                 return (.deniedHost, hasBytes)
             }
 
@@ -338,7 +413,12 @@
             }
 
             let resolvedStartState = startState.replayActive ? startState : (getStartState() ?? startState)
-            let expectedGeneration = tasksLock.withLock { generation }
+            let expectedGeneration = tasksLock.withLock { () -> UInt64 in
+                if !hasCompletionHandler {
+                    pendingDelegateCreationTasks[task, default: 0] += 1
+                }
+                return generation
+            }
             let captureHeadersAtStart = resolvedStartState.replayActive && shouldCaptureHeaders(resolvedStartState)
             let captureBodiesAtStart = resolvedStartState.replayActive && shouldCaptureBodies(resolvedStartState)
             let rawRequestHeaders = captureHeadersAtStart ? request.allHTTPHeaderFields : nil
@@ -346,7 +426,7 @@
                 ? PostHogNetworkPayloadCleaner.contentType(from: request.allHTTPHeaderFields)
                 : nil
             let requestBodyLength = Self.knownRequestBodySize(request: request, uploadBody: uploadBody)
-            let expectsDelegateCompletion = !hasCompletionHandler && (session?.delegate is PostHogURLSessionDelegate)
+            let expectsDelegateCompletion = !hasCompletionHandler && forwardsDelegateCallbacks(session?.delegate)
             let requestBodyInput = Self.prepareRequestBodyInput(
                 request: request,
                 uploadBody: uploadBody,
@@ -379,6 +459,14 @@
 
                 self.tasksLock.withLock {
                     guard self.generation == expectedGeneration else { return }
+                    if !hasCompletionHandler {
+                        let remaining = (self.pendingDelegateCreationTasks[task] ?? 1) - 1
+                        if remaining > 0 {
+                            self.pendingDelegateCreationTasks[task] = remaining
+                        } else {
+                            self.pendingDelegateCreationTasks.removeValue(forKey: task)
+                        }
+                    }
                     self.samplesByTask[task] = tracked
                 }
             }
@@ -415,13 +503,14 @@
             queue.async { [weak self] in
                 guard let self else { return }
 
-                let tracked = self.tasksLock.withLock {
-                    self.samplesByTask.removeValue(forKey: task)
+                let tracked = self.tasksLock.withLock { () -> TrackedSample? in
+                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
+                    return self.samplesByTask.removeValue(forKey: task)
                 }
 
                 if let tracked {
                     let resolvedResponse: (input: PostHogNetworkBodyInput, sawBytes: Bool) =
-                        (tracked.startState.replayActive && tracked.startState.remoteRecordBody)
+                        (tracked.startState.replayActive && currentState.allowsBodies(from: tracked.startState))
                             ? preparedResponse
                             : (.none, false)
                     self.finalize(
@@ -484,27 +573,170 @@
                 return
             }
 
-            let effectiveURL = task.originalRequest?.url ?? currentResponse?.url
-            let isDeniedHost = effectiveURL?.host.map(PostHogNetworkPayloadCleaner.isHostDenied) == true
+            let isDeniedHost = PostHogNetworkPayloadCleaner.deniedHostMarker(
+                responseURL: currentResponse?.url,
+                requestURL: task.originalRequest?.url
+            ) != nil
             let declaredTooLarge = !isDeniedHost
                 && PostHogNetworkPayloadCleaner.isResponseBodyTooLarge(
                     declaredLength: declaredLength,
                     expectedLength: httpResponse?.expectedContentLength ?? -1,
                     input: .none
                 )
-            let streamedTooLarge = !isDeniedHost && !declaredTooLarge && data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes
-            let chunk: Data? = (isDeniedHost || declaredTooLarge || streamedTooLarge) ? nil : data
+            let reservation = reserveDelegateChunk(
+                dataSize: data.count,
+                for: task,
+                state: currentState,
+                deniedHost: isDeniedHost,
+                declaredTooLarge: declaredTooLarge
+            )
+            guard reservation.shouldQueue else {
+                return
+            }
+            let chunk: Data? = reservation.retainChunk ? data : nil
 
             queue.async { [weak self] in
-                self?.appendResponseBodyChunk(
+                guard let self else { return }
+                self.releaseQueuedChunkBytes(reservation.reservedBytes, generation: reservation.generation)
+                self.appendResponseBodyChunk(
                     chunk,
                     response: currentResponse,
                     state: currentState,
                     deniedHost: isDeniedHost,
                     declaredTooLarge: declaredTooLarge,
-                    streamedTooLarge: streamedTooLarge,
+                    streamedTooLarge: reservation.streamedTooLarge,
+                    backpressureDropped: reservation.backpressureDropped,
                     for: task
                 )
+            }
+        }
+
+        private func reserveDelegateChunk(
+            dataSize: Int,
+            for task: URLSessionTask,
+            state: PostHogSessionReplayNetworkCaptureState,
+            deniedHost: Bool,
+            declaredTooLarge: Bool
+        ) -> ChunkReservation {
+            tasksLock.withLock {
+                let existing = samplesByTask[task]
+                if existing?.hasCompletionHandler == true {
+                    return .skip
+                }
+                if existing == nil, pendingDelegateCreationTasks[task] == nil {
+                    return .skip
+                }
+                if deniedHost || declaredTooLarge {
+                    return ChunkReservation(
+                        shouldQueue: true,
+                        retainChunk: false,
+                        streamedTooLarge: false,
+                        backpressureDropped: false,
+                        reservedBytes: 0,
+                        generation: generation
+                    )
+                }
+                if let existing, let terminal = existingTaskReservationLocked(existing, state: state) {
+                    return terminal
+                }
+                var byteState = reservedDelegateBytesByTask[task] ?? DelegateByteReservation()
+                if byteState.overflowed {
+                    return ChunkReservation(
+                        shouldQueue: true,
+                        retainChunk: false,
+                        streamedTooLarge: true,
+                        backpressureDropped: false,
+                        reservedBytes: 0,
+                        generation: generation
+                    )
+                }
+                if dataSize > PostHogNetworkPayloadCleaner.maxBodySizeBytes - byteState.bytes {
+                    byteState.overflowed = true
+                    reservedDelegateBytesByTask[task] = byteState
+                    return ChunkReservation(
+                        shouldQueue: true,
+                        retainChunk: false,
+                        streamedTooLarge: true,
+                        backpressureDropped: false,
+                        reservedBytes: 0,
+                        generation: generation
+                    )
+                }
+                byteState.bytes += dataSize
+                if byteState.backpressureDropped
+                    || dataSize > PostHogReplayNetworkLifecycle.maxPendingBodyBytes - pendingQueuedChunkBytes
+                {
+                    byteState.backpressureDropped = true
+                    reservedDelegateBytesByTask[task] = byteState
+                    return ChunkReservation(
+                        shouldQueue: true,
+                        retainChunk: false,
+                        streamedTooLarge: false,
+                        backpressureDropped: true,
+                        reservedBytes: 0,
+                        generation: generation
+                    )
+                }
+                reservedDelegateBytesByTask[task] = byteState
+                pendingQueuedChunkBytes += dataSize
+                return ChunkReservation(
+                    shouldQueue: true,
+                    retainChunk: true,
+                    streamedTooLarge: false,
+                    backpressureDropped: false,
+                    reservedBytes: dataSize,
+                    generation: generation
+                )
+            }
+        }
+
+        private func existingTaskReservationLocked(
+            _ existing: TrackedSample,
+            state: PostHogSessionReplayNetworkCaptureState
+        ) -> ChunkReservation? {
+            if !existing.startState.replayActive
+                || !state.allowsBodies(from: existing.startState)
+                || existing.isDownloadTask
+            {
+                return ChunkReservation(
+                    shouldQueue: true,
+                    retainChunk: false,
+                    streamedTooLarge: false,
+                    backpressureDropped: false,
+                    reservedBytes: 0,
+                    generation: generation
+                )
+            }
+            switch existing.responseBodyState {
+            case .disabled, .deniedHost, .declaredTooLarge:
+                return ChunkReservation(
+                    shouldQueue: true,
+                    retainChunk: false,
+                    streamedTooLarge: false,
+                    backpressureDropped: false,
+                    reservedBytes: 0,
+                    generation: generation
+                )
+            case .overflowed:
+                return ChunkReservation(
+                    shouldQueue: true,
+                    retainChunk: false,
+                    streamedTooLarge: true,
+                    backpressureDropped: false,
+                    reservedBytes: 0,
+                    generation: generation
+                )
+            case .buffering, .backpressureDropped:
+                return nil
+            }
+        }
+
+        private func releaseQueuedChunkBytes(_ reservedBytes: Int, generation reservationGeneration: UInt64) {
+            guard reservedBytes > 0 else { return }
+            tasksLock.withLock {
+                if generation == reservationGeneration {
+                    pendingQueuedChunkBytes = max(0, pendingQueuedChunkBytes - reservedBytes)
+                }
             }
         }
 
@@ -518,6 +750,7 @@
                     guard let existing = self.samplesByTask[task], !existing.hasCompletionHandler else {
                         return nil
                     }
+                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
                     return self.samplesByTask.removeValue(forKey: task)
                 }
 
@@ -541,7 +774,8 @@
                     task: task,
                     tracked: tracked,
                     bodyState: bodyState,
-                    canCaptureBodies: self.shouldCaptureBodies(currentState),
+                    canCaptureBodies: self.shouldCaptureBodies(currentState)
+                        && currentState.allowsBodies(from: tracked.startState),
                     error: error
                 )
 
@@ -604,6 +838,21 @@
                 return (.declaredTooLarge, sawBytes)
             case .overflowed:
                 return error != nil ? (.none, false) : (.streamedTooLarge, true)
+            case .backpressureDropped:
+                let effectiveURL = tracked.requestURL ?? task.originalRequest?.url ?? task.response?.url ?? tracked.observedResponse?.url
+                let fallback = prepareResponseBodyInput(
+                    data: nil,
+                    url: effectiveURL,
+                    httpMethod: task.originalRequest?.httpMethod,
+                    response: task.response ?? tracked.observedResponse,
+                    error: error,
+                    isDownloadTask: tracked.isDownloadTask,
+                    captureBodies: true
+                )
+                if fallback.input == .deniedHost || fallback.input == .declaredTooLarge {
+                    return (fallback.input, sawBytes)
+                }
+                return (.uncapturable, false)
             case let .buffering(bufferedData):
                 guard error == nil else {
                     return (.none, false)
@@ -639,6 +888,7 @@
                 }
                 if shouldEvict(tracked) {
                     tracked.responseBodyState.clearBuffer()
+                    reservedDelegateBytesByTask.removeValue(forKey: task)
                     samplesByTask.removeValue(forKey: task)
                     return
                 }
@@ -675,6 +925,7 @@
             deniedHost: Bool,
             declaredTooLarge: Bool,
             streamedTooLarge: Bool,
+            backpressureDropped: Bool = false,
             for task: URLSessionTask
         ) {
             withDelegateTracked(
@@ -683,9 +934,10 @@
                 shouldEvict: { !state.matchesGeneration(of: $0.startState) },
                 body: { tracked in
                     guard tracked.startState.replayActive,
-                          tracked.startState.remoteRecordBody,
+                          state.allowsBodies(from: tracked.startState),
                           !tracked.isDownloadTask
                     else {
+                        tracked.responseBodyState = .disabled
                         return
                     }
                     if case .disabled = tracked.responseBodyState {
@@ -696,7 +948,8 @@
                         chunk,
                         deniedHost: deniedHost,
                         declaredTooLarge: declaredTooLarge,
-                        streamedTooLarge: streamedTooLarge
+                        streamedTooLarge: streamedTooLarge,
+                        backpressureDropped: backpressureDropped
                     )
                 }
             )
@@ -744,17 +997,19 @@
             )
 
             let effectiveURL = tracked.requestURL ?? request.url ?? effectiveResponse?.url
+            let captureHeaders = resolvedState.allowsHeaders(from: tracked.startState)
+            let captureBodies = resolvedState.allowsBodies(from: tracked.startState)
             enqueuePostCopy(
                 PostHogPendingNetworkRecord(
                     sample: sample,
                     startState: tracked.startState,
                     requestURL: effectiveURL,
-                    rawRequestHeaders: tracked.rawRequestHeaders,
-                    requestContentType: tracked.requestContentType,
-                    requestBodyInput: tracked.requestBodyInput,
+                    rawRequestHeaders: captureHeaders ? tracked.rawRequestHeaders : nil,
+                    requestContentType: captureBodies ? tracked.requestContentType : nil,
+                    requestBodyInput: captureBodies ? tracked.requestBodyInput : .none,
                     response: effectiveResponse,
-                    responseBodyInput: responseBodyInput,
-                    sawResponseBodyBytes: sawResponseBodyBytes,
+                    responseBodyInput: captureBodies ? responseBodyInput : .none,
+                    sawResponseBodyBytes: captureBodies ? sawResponseBodyBytes : false,
                     error: error
                 )
             )
@@ -771,6 +1026,7 @@
             queue.async { [weak self] in
                 guard let self else { return }
                 self.tasksLock.withLock {
+                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
                     if let removed = self.samplesByTask.removeValue(forKey: task) {
                         removed.responseBodyState.clearBuffer()
                     }
@@ -780,8 +1036,11 @@
 
         private func finishAll() {
             let checkDate = now()
+            var workItemToCancel: DispatchWorkItem?
+            var workItemToSchedule: (item: DispatchWorkItem, delay: TimeInterval)?
             let completedTasks: [(URLSessionTask, TrackedSample)] = tasksLock.withLock {
                 var ready: [(URLSessionTask, TrackedSample)] = []
+                var minRemaining: TimeInterval?
                 for (task, tracked) in samplesByTask {
                     guard !tracked.hasCompletionHandler,
                           !tracked.expectsDelegateCompletion,
@@ -791,14 +1050,29 @@
                     }
                     guard let firstSeen = tracked.firstSeenCompletedAt else {
                         tracked.firstSeenCompletedAt = checkDate
+                        minRemaining = min(minRemaining ?? Self.unwrappedCompletionGraceInterval, Self.unwrappedCompletionGraceInterval)
                         continue
                     }
-                    if checkDate.timeIntervalSince(firstSeen) >= Self.unwrappedCompletionGraceInterval {
+                    let elapsed = checkDate.timeIntervalSince(firstSeen)
+                    if elapsed >= Self.unwrappedCompletionGraceInterval {
+                        reservedDelegateBytesByTask.removeValue(forKey: task)
                         samplesByTask.removeValue(forKey: task)
                         ready.append((task, tracked))
+                    } else {
+                        let remaining = Self.unwrappedCompletionGraceInterval - elapsed
+                        minRemaining = min(minRemaining ?? remaining, remaining)
                     }
                 }
+
+                let plan = updateDeferredFinishPlanLocked(minRemaining: minRemaining, checkDate: checkDate)
+                workItemToCancel = plan.toCancel
+                workItemToSchedule = plan.toSchedule
                 return ready
+            }
+
+            workItemToCancel?.cancel()
+            if let workItemToSchedule {
+                queue.asyncAfter(deadline: .now() + workItemToSchedule.delay, execute: workItemToSchedule.item)
             }
 
             for (task, tracked) in completedTasks {
@@ -814,14 +1088,61 @@
             }
         }
 
+        private func updateDeferredFinishPlanLocked(
+            minRemaining: TimeInterval?,
+            checkDate: Date
+        ) -> (toCancel: DispatchWorkItem?, toSchedule: (item: DispatchWorkItem, delay: TimeInterval)?) {
+            guard let minRemaining else {
+                let toCancel = deferredFinishWorkItem
+                deferredFinishWorkItem = nil
+                deferredFinishFireDate = nil
+                return (toCancel, nil)
+            }
+            let delay = max(0, minRemaining) + Self.deferredFinishJitterMargin
+            let fireDate = checkDate.addingTimeInterval(delay)
+            let shouldReschedule = deferredFinishWorkItem == nil
+                || (deferredFinishFireDate.map { fireDate < $0 } ?? true)
+            guard shouldReschedule else {
+                return (nil, nil)
+            }
+            let toCancel = deferredFinishWorkItem
+            deferredFinishToken &+= 1
+            let token = deferredFinishToken
+            let expectedGeneration = generation
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let shouldRun = self.tasksLock.withLock { () -> Bool in
+                    guard self.generation == expectedGeneration, self.deferredFinishToken == token else {
+                        return false
+                    }
+                    self.deferredFinishWorkItem = nil
+                    self.deferredFinishFireDate = nil
+                    return true
+                }
+                guard shouldRun else { return }
+                self.finishAll()
+            }
+            deferredFinishWorkItem = item
+            deferredFinishFireDate = fireDate
+            return (toCancel, (item, delay))
+        }
+
         func handleReplayStopped() {
-            tasksLock.withLock {
+            let workItemToCancel: DispatchWorkItem? = tasksLock.withLock {
                 generation &+= 1
+                let item = deferredFinishWorkItem
+                deferredFinishWorkItem = nil
+                deferredFinishFireDate = nil
                 for tracked in samplesByTask.values {
                     tracked.responseBodyState.clearBuffer()
                 }
                 samplesByTask.removeAll()
+                pendingDelegateCreationTasks.removeAll()
+                reservedDelegateBytesByTask.removeAll()
+                pendingQueuedChunkBytes = 0
+                return item
             }
+            workItemToCancel?.cancel()
         }
 
         func stop() {
@@ -829,6 +1150,10 @@
         }
 
         #if TESTING
+            var hasScheduledDeferredFinishForTesting: Bool {
+                tasksLock.withLock { deferredFinishWorkItem != nil }
+            }
+
             func drainForTesting() async {
                 await withCheckedContinuation { continuation in
                     queue.async { continuation.resume() }

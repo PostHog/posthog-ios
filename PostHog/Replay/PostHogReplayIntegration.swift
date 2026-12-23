@@ -108,6 +108,13 @@
         private var maskingGeneration = 0
         private var hasAppliedLiveMasking = false
 
+        private let networkPayloadLock = NSLock()
+        private var remoteNetworkPayloadCapture = PostHogRemoteNetworkPayloadCapture(recordHeaders: false, recordBody: false)
+        private var hasAppliedLiveNetworkPayloadCapture = false
+        private var bufferedNetworkHeadersEpoch: Int?
+        private var bufferedNetworkBodiesEpoch: Int?
+        private var networkPayloadDisableGenerations = PostHogNetworkPayloadDisableGenerations()
+
         // Minimum duration buffering state
         private let bufferingLock = NSLock()
         private var hasPassedMinimumDuration: Bool = false
@@ -738,6 +745,7 @@
             updatePlugins(from: remoteConfig)
             updateEventTriggers(from: remoteConfig)
             let droppedForMasking = updateMasking(from: remoteConfig)
+            let droppedForNetworkPayload = updateRemoteNetworkPayloadCapture(from: remoteConfig)
             updateCachedMinimumDuration()
 
             // `processSessionRecordingConfig` flipped `sessionReplayFlagActive` before this callback,
@@ -765,7 +773,11 @@
                 && gatedOnLinkedFlag
 
             if !deferToFeatureFlags {
-                resolveFirstRemoteConfigBuffer(flagActive: flagActive, droppedForMasking: droppedForMasking)
+                resolveFirstRemoteConfigBuffer(
+                    flagActive: flagActive,
+                    droppedForMasking: droppedForMasking,
+                    droppedForNetworkPayload: droppedForNetworkPayload
+                )
             }
 
             if !flagActive, !wasFirstRemoteConfig {
@@ -789,7 +801,11 @@
         /// Drops the buffer if recording isn't permitted, else hands it to the minimum-duration gate
         /// (not a force-flush). The `awaitingFirstRemoteConfig` flip is atomic under `bufferingLock`;
         /// the clear/migrate runs after the lock to keep buffer I/O out of the critical section.
-        private func resolveFirstRemoteConfigBuffer(flagActive: Bool, droppedForMasking: Bool) {
+        private func resolveFirstRemoteConfigBuffer(
+            flagActive: Bool,
+            droppedForMasking: Bool,
+            droppedForNetworkPayload: Bool = false
+        ) {
             // Read `isEnabled` in the same acquisition as the awaiting flip: an explicit stop() while
             // buffering must drop the window too, or the first `/config` migrates snapshots the
             // recorder was asked to stop.
@@ -801,8 +817,9 @@
 
             guard wasAwaiting else { return }
 
-            // The dropped window was unmasked. Kept activity starts again from the next masked frame.
-            guard !droppedForMasking else {
+            // The dropped window was unmasked or captured payloads now disabled remotely.
+            // Kept activity starts again from the next frame.
+            guard !droppedForMasking, !droppedForNetworkPayload else {
                 notifyRecordingStatusChanged()
                 return
             }
@@ -847,9 +864,12 @@
         private func migrateBufferIfMinimumDurationMet(_ replayQueue: PostHogReplayQueue) -> Bool {
             let minimumDuration = bufferingLock.withLock { cachedMinimumDuration }
 
+            let migratedEpoch = replayQueue.bufferEpoch
             guard let minimumDuration, minimumDuration > 0 else {
                 bufferingLock.withLock { hasPassedMinimumDuration = true }
-                replayQueue.migrateBufferToQueue()
+                if replayQueue.migrateBufferToQueue() {
+                    clearBufferedNetworkPayloadEpochs(matching: migratedEpoch)
+                }
                 return true
             }
 
@@ -863,6 +883,7 @@
                 bufferingLock.withLock { hasPassedMinimumDuration = false }
                 return false
             }
+            clearBufferedNetworkPayloadEpochs(matching: migratedEpoch)
             return true
         }
 
@@ -902,9 +923,15 @@
 
             // `/config` stores its result before posting `applyRemoteConfig` to main, so a flags reload
             // queued ahead of that post would otherwise resolve the buffer under the old mask.
-            let droppedForMasking = updateMasking(from: postHog?.remoteConfig?.getRemoteConfig())
+            let latestRemoteConfig = postHog?.remoteConfig?.getRemoteConfig()
+            let droppedForMasking = updateMasking(from: latestRemoteConfig)
+            let droppedForNetworkPayload = updateRemoteNetworkPayloadCapture(from: latestRemoteConfig)
             let flagActive = postHog?.remoteConfig?.isSessionReplayFlagActive() ?? false
-            resolveFirstRemoteConfigBuffer(flagActive: flagActive, droppedForMasking: droppedForMasking)
+            resolveFirstRemoteConfigBuffer(
+                flagActive: flagActive,
+                droppedForMasking: droppedForMasking,
+                droppedForNetworkPayload: droppedForNetworkPayload
+            )
         }
 
         /// A lowered minimum releases the held window, a raised one leaves already released snapshots alone.
@@ -1001,11 +1028,34 @@
         /// they belong to. Not batched, so a log line or request doesn't wait in memory for up to the batch delay and
         /// get lost if the app crashes meanwhile. Capture is still asynchronous: a crash immediately after the record,
         /// such as in the request's own completion handler, can still lose it.
-        func captureEvents(_ records: [Any], sessionId: String, date: Date) {
+        func captureEvents(
+            _ records: [Any],
+            sessionId: String,
+            date: Date,
+            transform: (([Any]) -> [Any]?)? = nil,
+            onComplete: (() -> Void)? = nil
+        ) {
             let epoch = postHog?.replayQueue?.bufferEpoch
-            Self.dispatchQueue.async { [weak self] in
+            Self.dispatchQueue.async { [weak self, weak postHog = postHog] in
+                defer { onComplete?() }
                 guard let self, let postHog, postHog.isRecordingReplay(in: sessionId) else { return }
-                bufferEvents(records, sessionId: sessionId, epoch: epoch, date: date, postHog: postHog, sendNow: true)
+                let payloadGenerations = networkPayloadLock.withLock { self.networkPayloadDisableGenerations }
+                let resolvedRecords: [Any]
+                if let transform {
+                    guard let updated = transform(records), !updated.isEmpty else { return }
+                    resolvedRecords = updated
+                } else {
+                    resolvedRecords = records
+                }
+                bufferEvents(
+                    resolvedRecords,
+                    sessionId: sessionId,
+                    epoch: epoch,
+                    date: date,
+                    postHog: postHog,
+                    sendNow: true,
+                    payloadGenerations: payloadGenerations
+                )
             }
         }
 
@@ -1026,7 +1076,8 @@
         /// session changes, their window is discarded, or remote config disallows them are dropped. `sendNow` adds
         /// `records` and sends the batch right away instead of scheduling it. Dispatch queue only.
         private func bufferEvents(_ records: [Any], sessionId: String, epoch: Int?, date: Date, postHog: PostHogSDK,
-                                  sendNow: Bool = false)
+                                  sendNow: Bool = false,
+                                  payloadGenerations: PostHogNetworkPayloadDisableGenerations? = nil)
         {
             if pendingEventsSessionId != sessionId || pendingEventsEpoch != epoch {
                 sendBufferedEvents(postHog: postHog)
@@ -1037,9 +1088,10 @@
                 pendingEventsDate = date
                 pendingEventsDeadline = .now() + Self.batchDelays.max
             }
+            recordBufferedNetworkPayloadFlags(records, epoch: epoch, postHog: postHog)
             pendingEvents.append(contentsOf: records)
             if sendNow || pendingEvents.count >= Self.maxBatchRecords {
-                sendBufferedEvents(postHog: postHog)
+                sendBufferedEvents(postHog: postHog, payloadGenerations: payloadGenerations)
                 return
             }
 
@@ -1103,7 +1155,77 @@
         /// Discards the held replay window, and the pending records recorded in it.
         private func discardReplayBuffer() {
             replayQueue?.clearBuffer()
+            let currentEpoch = replayQueue?.bufferEpoch
+            networkPayloadLock.withLock {
+                if currentEpoch == nil || bufferedNetworkHeadersEpoch != currentEpoch {
+                    bufferedNetworkHeadersEpoch = nil
+                }
+                if currentEpoch == nil || bufferedNetworkBodiesEpoch != currentEpoch {
+                    bufferedNetworkBodiesEpoch = nil
+                }
+            }
             revalidatePendingEvents()
+        }
+
+        private func clearBufferedNetworkPayloadEpochs(matching epoch: Int) {
+            networkPayloadLock.withLock {
+                if bufferedNetworkHeadersEpoch == epoch {
+                    bufferedNetworkHeadersEpoch = nil
+                }
+                if bufferedNetworkBodiesEpoch == epoch {
+                    bufferedNetworkBodiesEpoch = nil
+                }
+            }
+        }
+
+        private func recordBufferedNetworkPayloadFlags(_ records: [Any], epoch: Int?, postHog: PostHogSDK) {
+            guard isBuffering else { return }
+            let presence = Self.networkPayloadPresence(in: records)
+            guard presence.headers || presence.bodies else { return }
+            guard let currentEpoch = postHog.replayQueue?.bufferEpoch,
+                  epoch == nil || epoch == currentEpoch
+            else {
+                return
+            }
+            networkPayloadLock.withLock {
+                if presence.headers {
+                    bufferedNetworkHeadersEpoch = currentEpoch
+                }
+                if presence.bodies {
+                    bufferedNetworkBodiesEpoch = currentEpoch
+                }
+            }
+        }
+
+        private static func networkPayloadPresence(in records: [Any]) -> (headers: Bool, bodies: Bool) {
+            var hasHeaders = false
+            var hasBodies = false
+            for entry in records {
+                guard let record = entry as? [String: Any],
+                      let data = record["data"] as? [String: Any],
+                      (data["plugin"] as? String) == "rrweb/network@1",
+                      let payload = data["payload"] as? [String: Any],
+                      let requests = payload["requests"] as? [[String: Any]]
+                else {
+                    continue
+                }
+                for request in requests {
+                    if !hasHeaders,
+                       !isNullValue(request["requestHeaders"]) || !isNullValue(request["responseHeaders"])
+                    {
+                        hasHeaders = true
+                    }
+                    if !hasBodies,
+                       !isNullValue(request["requestBody"]) || !isNullValue(request["responseBody"])
+                    {
+                        hasBodies = true
+                    }
+                    if hasHeaders, hasBodies {
+                        return (true, true)
+                    }
+                }
+            }
+            return (hasHeaders, hasBodies)
         }
 
         /// Dispatch queue only.
@@ -1114,7 +1236,9 @@
         }
 
         /// Dispatch queue only.
-        private func sendBufferedEvents(postHog: PostHogSDK?) {
+        private func sendBufferedEvents(postHog: PostHogSDK?,
+                                        payloadGenerations: PostHogNetworkPayloadDisableGenerations? = nil)
+        {
             pendingEventsSend?.cancel()
             pendingEventsSend = nil
             let records = pendingEvents
@@ -1130,15 +1254,33 @@
 
             guard let postHog, let sessionId, let date, !records.isEmpty,
                   isSendable(sessionId: sessionId, epoch: epoch, postHog: postHog) else { return }
-            postHog.capture(
-                "$snapshot",
-                properties: [
-                    "$snapshot_source": "mobile",
-                    "$snapshot_data": records,
-                    "$session_id": sessionId,
-                ],
-                timestamp: date
-            )
+            let capture = {
+                postHog.capture(
+                    "$snapshot",
+                    properties: [
+                        "$snapshot_source": "mobile",
+                        "$snapshot_data": records,
+                        "$session_id": sessionId,
+                    ],
+                    timestamp: date
+                )
+            }
+            let presence = Self.networkPayloadPresence(in: records)
+            if presence.headers || presence.bodies {
+                let current = currentNetworkPayloadDisableGenerations
+                let stamp = PostHogCapturedNetworkPayloadStamp(
+                    generations: payloadGenerations ?? current,
+                    hasHeaders: presence.headers,
+                    hasBodies: presence.bodies
+                )
+                guard !stamp.isStale(against: current) else {
+                    hedgeLog("[Session Replay] Skipping network snapshot: payload capture turned off after it was captured")
+                    return
+                }
+                Self.withCaptureNetworkPayloadStamp(stamp, capture)
+            } else {
+                capture()
+            }
         }
 
         /// Sends buffered records without waiting for the batch delay, then optionally flushes the replay queue,
@@ -2420,6 +2562,24 @@
             Thread.current.threadDictionary[Self.captureMaskingGenerationKey] as? Int
         }
 
+        private static let captureNetworkPayloadStampKey = "com.posthog.replay.captureNetworkPayloadStamp"
+
+        /// Runs `body` with `stamp` as the current thread's network payload stamp, which the replay queue reads when it adds the event.
+        static func withCaptureNetworkPayloadStamp<T>(_ stamp: PostHogCapturedNetworkPayloadStamp, _ body: () -> T) -> T {
+            let threadDictionary = Thread.current.threadDictionary
+            threadDictionary[captureNetworkPayloadStampKey] = stamp
+            defer { threadDictionary.removeObject(forKey: captureNetworkPayloadStampKey) }
+            return body()
+        }
+
+        var currentCaptureNetworkPayloadStamp: PostHogCapturedNetworkPayloadStamp? {
+            Thread.current.threadDictionary[Self.captureNetworkPayloadStampKey] as? PostHogCapturedNetworkPayloadStamp
+        }
+
+        var currentNetworkPayloadDisableGenerations: PostHogNetworkPayloadDisableGenerations {
+            networkPayloadLock.withLock { networkPayloadDisableGenerations }
+        }
+
         #if TESTING
             /// Flags already logged as turned on by the project's setting, for tests.
             var loggedMaskFlagsForTesting: Set<String> {
@@ -2442,6 +2602,60 @@
                 self?.applyRemoteConfig(remoteConfig: config)
             }
             updateMasking(from: postHog.remoteConfig?.getRemoteConfig(), isInitial: true)
+            updateRemoteNetworkPayloadCapture(from: postHog.remoteConfig?.getRemoteConfig(), isInitial: true)
+        }
+
+        /// - Parameter isInitial: seeds the stored value from the cached config, which is not a turn-off.
+        /// - Returns: whether a payload capture flag turned off and the opening buffer was dropped.
+        @discardableResult
+        private func updateRemoteNetworkPayloadCapture(from remoteConfig: [String: Any]?, isInitial: Bool = false) -> Bool {
+            let parsed = PostHogRemoteNetworkPayloadCapture.parse(from: remoteConfig)
+            let remoteTimingEnabled = PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig)
+            let remote = PostHogRemoteNetworkPayloadCapture(
+                recordHeaders: remoteTimingEnabled && parsed.recordHeaders,
+                recordBody: remoteTimingEnabled && parsed.recordBody
+            )
+            let localConfig = config?.sessionReplayConfig
+            let local = (
+                headers: (localConfig?.captureNetworkTelemetry ?? false) && (localConfig?.captureNetworkHeaders ?? false),
+                bodies: (localConfig?.captureNetworkTelemetry ?? false) && (localConfig?.captureNetworkBodies ?? false)
+            )
+            let next = PostHogRemoteNetworkPayloadCapture.resolve(local: local, remote: remote)
+
+            let currentEpoch = replayQueue?.bufferEpoch
+            let turnedOff = networkPayloadLock.withLock { () -> Bool in
+                // The seed's cached config is older than any live config already applied.
+                if isInitial, hasAppliedLiveNetworkPayloadCapture { return false }
+                if !isInitial { hasAppliedLiveNetworkPayloadCapture = true }
+                let previousRemote = remoteNetworkPayloadCapture
+                let previous = PostHogRemoteNetworkPayloadCapture.resolve(local: local, remote: previousRemote)
+                let hadBufferedHeaders = currentEpoch != nil && bufferedNetworkHeadersEpoch == currentEpoch
+                let hadBufferedBodies = currentEpoch != nil && bufferedNetworkBodiesEpoch == currentEpoch
+                remoteNetworkPayloadCapture = remote
+                if !isInitial {
+                    if previousRemote.recordHeaders, !remote.recordHeaders {
+                        networkPayloadDisableGenerations.headers += 1
+                    }
+                    if previousRemote.recordBody, !remote.recordBody {
+                        networkPayloadDisableGenerations.bodies += 1
+                    }
+                }
+                let headersTurnedOff = (previous.recordHeaders && !next.recordHeaders)
+                    || (previousRemote.recordHeaders && !remote.recordHeaders && hadBufferedHeaders)
+                let bodiesTurnedOff = (previous.recordBody && !next.recordBody)
+                    || (previousRemote.recordBody && !remote.recordBody && hadBufferedBodies)
+                return headersTurnedOff || bodiesTurnedOff
+            }
+
+            guard turnedOff, !isInitial else { return false }
+            let hasOpeningBuffer = isBuffering || (replayQueue?.bufferDepth ?? 0) > 0
+            guard hasOpeningBuffer else { return false }
+            discardReplayBuffer()
+            // The dropped frames carried the meta event and the last frame hash.
+            resetViews()
+            // An idle backoff must not delay the replacement opening frame.
+            captureBackoff.wake()
+            return true
         }
 
         /// - Parameter isInitial: seeds the stored value from the cached config, which is not a turn-on.

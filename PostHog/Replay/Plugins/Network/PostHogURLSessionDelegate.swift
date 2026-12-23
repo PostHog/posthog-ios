@@ -9,6 +9,7 @@
     /// from an existing delegate or networking monitor.
     @objc(PostHogURLSessionDelegate) open class PostHogURLSessionDelegate: NSObject, URLSessionDataDelegate {
         private weak var postHog: PostHogSDK?
+        private let hasExplicitTarget: Bool
 
         /// Creates a delegate that forwards events to all active session replay network plugins.
         @objc override public convenience init() {
@@ -21,7 +22,12 @@
         /// - Parameter postHog: The SDK instance to notify, or `nil` to notify all active instances.
         @objc public init(postHog: PostHogSDK?) {
             self.postHog = postHog
+            hasExplicitTarget = postHog != nil
             super.init()
+        }
+
+        func targets(_ instance: PostHogSDK?) -> Bool {
+            !hasExplicitTarget || (instance != nil && postHog === instance)
         }
 
         /// Forwards a received response body chunk for a delegate-based `URLSessionTask` to all
@@ -97,7 +103,12 @@
         ///   - dataTask: The data task that received bytes.
         ///   - data: The response body chunk received by the task.
         @objc open func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            Self.didReceive(data: data, for: dataTask, postHog: postHog)
+            if hasExplicitTarget {
+                guard let postHog else { return }
+                Self.didReceive(data: data, for: dataTask, postHog: postHog)
+            } else {
+                Self.didReceive(data: data, for: dataTask, postHog: nil)
+            }
         }
 
         /// Forwards task completion for a delegate-based `URLSessionTask` to session replay.
@@ -107,7 +118,12 @@
         ///   - task: The task that finished executing.
         ///   - error: An error object indicating why the task failed, or `nil` if it succeeded.
         @objc open func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            Self.didComplete(task: task, error: error, postHog: postHog)
+            if hasExplicitTarget {
+                guard let postHog else { return }
+                Self.didComplete(task: task, error: error, postHog: postHog)
+            } else {
+                Self.didComplete(task: task, error: error, postHog: nil)
+            }
         }
     }
 #endif

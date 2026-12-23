@@ -43,7 +43,9 @@
             postHog: PostHogSDK?
         ) async throws -> (Result, URLResponse) {
             #if !SWIFT_PACKAGE || SessionReplay
-                let instance = postHog ?? PostHogSDK.shared
+                guard let instance = postHog else {
+                    return try await action()
+                }
                 if let request,
                    !PostHogNetworkPayloadCleaner.isSupportedHTTPURL(request.url)
                    || PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request)
@@ -141,7 +143,7 @@
         /// - Parameters:
         ///   - request: Request to execute.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(for:)`.
         func postHogData(for request: URLRequest, postHog: PostHogSDK? = nil) async throws -> (Data, URLResponse) {
@@ -153,7 +155,7 @@
         /// - Parameters:
         ///   - url: URL to request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(from:)`.
         func postHogData(from url: URL, postHog: PostHogSDK? = nil) async throws -> (Data, URLResponse) {
@@ -166,7 +168,7 @@
         ///   - request: Upload request to execute.
         ///   - fileURL: File URL to upload.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:fromFile:)`.
         func postHogUpload(
@@ -188,7 +190,7 @@
         ///   - request: Upload request to execute.
         ///   - bodyData: Request body data to upload.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:from:)`.
         func postHogUpload(
@@ -210,7 +212,7 @@
         ///   - request: Request to execute.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(for:delegate:)`.
         func postHogData(
@@ -227,7 +229,7 @@
         ///   - url: URL to request.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(from:delegate:)`.
         func postHogData(
@@ -249,7 +251,7 @@
         ///   - fileURL: File URL to upload.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:fromFile:delegate:)`.
         func postHogUpload(
@@ -273,7 +275,7 @@
         ///   - bodyData: Request body data to upload.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:from:delegate:)`.
         func postHogUpload(
@@ -296,7 +298,7 @@
         ///   - request: Download request to execute.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(for:delegate:)`.
         func postHogDownload(
@@ -318,7 +320,7 @@
         ///   - url: URL to download.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(from:delegate:)`.
         func postHogDownload(
@@ -340,7 +342,7 @@
         ///   - resumeData: Resume data from a previously cancelled download.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Defaults to `PostHogSDK.shared` when `nil`.
+        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(resumeFrom:delegate:)`.
         func postHogDownload(
@@ -405,8 +407,14 @@
                         recordBody: endState.remoteRecordBody
                     )
                 )
+                let canCaptureHeadersAtEnd = context.startState.replayActive
+                    && endState.allowsHeaders(from: context.startState)
+                    && sessionReplayConfig.captureNetworkTelemetry
+                    && context.startState.remoteNetworkTimingEnabled
+                    && endState.remoteNetworkTimingEnabled
+                    && resolvedEndPayloads.recordHeaders
                 let canCaptureBodiesAtEnd = context.startState.replayActive
-                    && context.startState.remoteRecordBody
+                    && endState.allowsBodies(from: context.startState)
                     && sessionReplayConfig.captureNetworkTelemetry
                     && context.startState.remoteNetworkTimingEnabled
                     && endState.remoteNetworkTimingEnabled
@@ -448,9 +456,9 @@
                         sample: sample,
                         startState: context.startState,
                         requestURL: effectiveURL,
-                        rawRequestHeaders: context.rawRequestHeaders,
-                        requestContentType: context.requestContentType,
-                        requestBodyInput: context.requestBodyInput,
+                        rawRequestHeaders: canCaptureHeadersAtEnd ? context.rawRequestHeaders : nil,
+                        requestContentType: canCaptureBodiesAtEnd ? context.requestContentType : nil,
+                        requestBodyInput: canCaptureBodiesAtEnd ? context.requestBodyInput : .none,
                         response: response,
                         responseBodyInput: preparedResponse.input,
                         sawResponseBodyBytes: preparedResponse.sawBytes,

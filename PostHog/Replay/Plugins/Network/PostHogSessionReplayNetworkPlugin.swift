@@ -49,6 +49,14 @@
                 },
                 getSessionId: { [weak self] date in
                     self?.postHog?.sessionManager.getSessionId(at: date)
+                },
+                forwardsDelegateCallbacks: { [weak self] delegate in
+                    guard let postHog = self?.postHog,
+                          let phDelegate = delegate as? PostHogURLSessionDelegate
+                    else {
+                        return false
+                    }
+                    return phDelegate.targets(postHog)
                 }
             )
 
@@ -194,8 +202,13 @@
         }
 
         private static func matchesAPIHost(_ url: URL, apiHost: URL) -> Bool {
-            url.scheme?.lowercased() == apiHost.scheme?.lowercased()
-                && url.host?.lowercased() == apiHost.host?.lowercased()
+            guard let urlHost = PostHogNetworkPayloadCleaner.normalizeHostname(url.host),
+                  let apiHostName = PostHogNetworkPayloadCleaner.normalizeHostname(apiHost.host)
+            else {
+                return false
+            }
+            return url.scheme?.lowercased() == apiHost.scheme?.lowercased()
+                && urlHost == apiHostName
                 && effectivePort(for: url) == effectivePort(for: apiHost)
         }
 

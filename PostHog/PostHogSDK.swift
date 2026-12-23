@@ -162,6 +162,27 @@ let maxRetryDelay = 30.0
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }
 
+        @discardableResult
+        func captureReplayNetworkEvents(
+            _ records: [Any],
+            sessionId: String,
+            date: Date,
+            transform: @escaping ([Any]) -> [Any]?,
+            onComplete: @escaping () -> Void
+        ) -> Bool {
+            guard let replayIntegration else {
+                return false
+            }
+            replayIntegration.captureEvents(
+                records,
+                sessionId: sessionId,
+                date: date,
+                transform: transform,
+                onComplete: onComplete
+            )
+            return true
+        }
+
         private let replayNetworkLifecycle = PostHogReplayNetworkLifecycle()
         private var remoteConfigNetworkLifecycleTokens: [RegistrationToken] = []
 
@@ -4338,6 +4359,10 @@ let maxRetryDelay = 30.0
         /// Validates a wrapper-captured `rrweb/network@1` request entry against current replay state,
         /// generation counters, and remote payload toggles, then emits it as a `$snapshot` event.
         ///
+        /// Pass `startHeadersDisableGeneration` and `startBodyDisableGeneration` from
+        /// `PostHogSessionReplayNetworkCaptureState` when the request started to enforce
+        /// `true -> false -> true` toggle invalidation across the bridge.
+        ///
         /// SPI, not public API: no stability guarantees.
         ///
         /// - Parameters:
@@ -4348,6 +4373,10 @@ let maxRetryDelay = 30.0
         ///   - startReplayActivationGeneration: Wrapper's activation generation when the request started.
         ///   - startStopGeneration: Wrapper's stop generation when the request started.
         ///   - startLifecycleGeneration: Wrapper's lifecycle generation when the request started.
+        ///   - startHeadersDisableGeneration: Optional header disable generation captured when the request started.
+        ///     When provided, headers are stripped if it no longer matches the current state.
+        ///   - startBodyDisableGeneration: Optional body disable generation captured when the request started.
+        ///     When provided, bodies are stripped if it no longer matches the current state.
         /// - Returns: `true` if the record passed the synchronous gate and was handed to replay capture.
         @_spi(PostHogInternal) @discardableResult public func captureWrapperReplayNetworkRecord(
             _ requestItem: [String: Any],
@@ -4356,7 +4385,9 @@ let maxRetryDelay = 30.0
             startMirrorState: PostHogWrapperNetworkStartMirrorState,
             startReplayActivationGeneration: Int? = nil,
             startStopGeneration: Int? = nil,
-            startLifecycleGeneration: Int? = nil
+            startLifecycleGeneration: Int? = nil,
+            startHeadersDisableGeneration: UInt64? = nil,
+            startBodyDisableGeneration: UInt64? = nil
         ) -> Bool {
             replayNetworkLifecycle.validateAndCaptureWrapperRecord(
                 requestItem,
@@ -4366,6 +4397,8 @@ let maxRetryDelay = 30.0
                 startReplayActivationGeneration: startReplayActivationGeneration,
                 startStopGeneration: startStopGeneration,
                 startLifecycleGeneration: startLifecycleGeneration,
+                startHeadersDisableGeneration: startHeadersDisableGeneration,
+                startBodyDisableGeneration: startBodyDisableGeneration,
                 postHog: self
             )
         }

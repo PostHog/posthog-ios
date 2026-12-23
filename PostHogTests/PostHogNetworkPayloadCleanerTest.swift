@@ -1141,5 +1141,143 @@
             #expect(updated.requestHeaders == nil)
             #expect(updated.requestBody == "café")
         }
+
+        @Test("prepareResponseBody checks response URL before request URL for redirect deny-list enforcement")
+        func prepareResponseBodyRedirectDenyListChecksBothURLs() throws {
+            let allowedURL = try #require(URL(string: "https://allowed.example.test/start"))
+            let deniedURL = try #require(URL(string: "https://api.segment.io/v1/collect"))
+            let otherDeniedURL = try #require(URL(string: "https://api.mixpanel.com/track"))
+            let body = Data(#"{"denied_host_payload":true}"#.utf8)
+
+            // Allowed -> denied redirect: denied response URL supplies the marker.
+            let deniedResponse = try makeResponse(url: deniedURL.absoluteString)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(body),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: deniedResponse,
+                    error: nil,
+                    url: allowedURL
+                ) == .marker("api.segment.io is in deny list")
+            )
+
+            // Denied -> allowed redirect: denied request URL still blocks the response body.
+            let allowedResponse = try makeResponse(url: allowedURL.absoluteString)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(body),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: allowedResponse,
+                    error: nil,
+                    url: deniedURL
+                ) == .marker("api.segment.io is in deny list")
+            )
+
+            // Both denied: response URL takes precedence over request URL.
+            let otherDeniedResponse = try makeResponse(url: otherDeniedURL.absoluteString)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(body),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: otherDeniedResponse,
+                    error: nil,
+                    url: deniedURL
+                ) == .marker("api.mixpanel.com is in deny list")
+            )
+        }
+
+        @Test("Trailing DNS root dots are stripped before deny-list and API host matching")
+        func trailingDotHostnameMatchesDenyListAndApiHost() throws {
+            #expect(PostHogNetworkPayloadCleaner.isHostDenied("api.segment.io."))
+            #expect(PostHogNetworkPayloadCleaner.isHostDenied("API.SEGMENT.IO.."))
+            #expect(!PostHogNetworkPayloadCleaner.isHostDenied("."))
+            #expect(!PostHogNetworkPayloadCleaner.isHostDenied("..."))
+            #expect(!PostHogNetworkPayloadCleaner.isHostDenied("   .   "))
+            #expect(PostHogNetworkPayloadCleaner.normalizeHostname(".") == nil)
+            #expect(PostHogNetworkPayloadCleaner.normalizeHostname("API.Segment.IO.") == "api.segment.io")
+
+            let urlWithDot = try #require(URL(string: "https://api.segment.io./v1/collect"))
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .data(Data(#"{"secret":"req"}"#.utf8)),
+                    url: urlWithDot,
+                    rawHeaders: ["Content-Type": "application/json"]
+                ) == .marker("api.segment.io is in deny list")
+            )
+            let resp = try makeResponse(url: urlWithDot.absoluteString)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(Data(#"{"secret":"resp"}"#.utf8)),
+                    sawBodyBytes: true,
+                    httpMethod: "POST",
+                    response: resp,
+                    error: nil,
+                    url: urlWithDot
+                ) == .marker("api.segment.io is in deny list")
+            )
+
+            // Trailing dots also match own-ingestion filtering in matchesAPIHost.
+            let apiHost = try #require(URL(string: "https://us.i.posthog.com"))
+            let apiHostWithDot = try #require(URL(string: "https://us.i.posthog.com."))
+            let ingestWithDot = try #require(URL(string: "https://us.i.posthog.com./s/"))
+            let ingestWithoutDot = try #require(URL(string: "https://us.i.posthog.com/s/"))
+            let dotOnlyHost = try #require(URL(string: "https://./s/"))
+
+            #expect(
+                PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
+                    url: ingestWithDot,
+                    apiHost: apiHost,
+                    snapshotEndpoint: "/s/"
+                )
+            )
+            #expect(
+                PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
+                    url: ingestWithoutDot,
+                    apiHost: apiHostWithDot,
+                    snapshotEndpoint: "/s/"
+                )
+            )
+            #expect(
+                !PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
+                    url: dotOnlyHost,
+                    apiHost: apiHost,
+                    snapshotEndpoint: "/s/"
+                )
+            )
+        }
+
+        @Test("19-digit Visa PANs are redacted while invalid Luhn and timestamps are kept")
+        func nineteenDigitVisaPanIsRedacted() {
+            let valid19Cards = [
+                "4479667352342682672",
+                "4479-6673-5234-2682-672",
+                "4479 6673 5234 2682 672",
+            ]
+            for card in valid19Cards {
+                let body = #"{"pan":"\#(card)"}"#
+                #expect(
+                    PostHogNetworkPayloadCleaner.scrubBody(body, label: "Request") == "[SessionRecording] Request body redacted",
+                    "expected Request redacted for \(card)"
+                )
+                #expect(
+                    PostHogNetworkPayloadCleaner.scrubBody(body, label: "Response") == "[SessionRecording] Response body redacted",
+                    "expected Response redacted for \(card)"
+                )
+            }
+
+            let safe19Bodies = [
+                #"{"pan":"4479667352342682673"}"#, // Luhn-invalid 19-digit Visa
+                #"{"ts":"1735000000000000005"}"#, // non-Visa 19-digit nanosecond timestamp
+            ]
+            for safe in safe19Bodies {
+                #expect(
+                    PostHogNetworkPayloadCleaner.scrubBody(safe, label: "Request") == safe,
+                    "expected kept for \(safe)"
+                )
+            }
+        }
     }
 #endif

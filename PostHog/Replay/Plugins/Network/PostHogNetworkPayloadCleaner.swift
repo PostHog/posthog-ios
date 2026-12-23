@@ -131,7 +131,7 @@
             "token",
         ]
 
-        private static let candidateCardLengths = [16, 15, 14, 13]
+        private static let candidateCardLengths = [19, 16, 15, 14, 13]
 
         static func isSupportedHTTPURL(_ url: URL?) -> Bool {
             guard let scheme = url?.scheme?.lowercased() else {
@@ -253,12 +253,28 @@
             return lower.contains("text/event-stream")
         }
 
+        static func normalizeHostname(_ host: String?) -> String? {
+            guard var normalized = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !normalized.isEmpty
+            else {
+                return nil
+            }
+            while normalized.hasSuffix(".") {
+                normalized.removeLast()
+            }
+            return normalized.isEmpty ? nil : normalized
+        }
+
         static func isHostDenied(_ hostname: String) -> Bool {
             deniedHostMarker(forHost: hostname) != nil
         }
 
         static func deniedHostMarker(for url: URL?) -> String? {
             deniedHostMarker(forHost: url?.host)
+        }
+
+        static func deniedHostMarker(responseURL: URL?, requestURL: URL?) -> String? {
+            deniedHostMarker(for: responseURL) ?? deniedHostMarker(for: requestURL)
         }
 
         static func prepareRequestBody(
@@ -335,7 +351,7 @@
             }
 
             // Step 2: Host deny list applies once response headers arrive, even if a later error occurred.
-            if let deniedMarker = deniedHostMarker(for: url ?? httpResponse.url) {
+            if let deniedMarker = deniedHostMarker(responseURL: httpResponse.url, requestURL: url) {
                 return .marker(deniedMarker)
             }
 
@@ -496,8 +512,7 @@
         }
 
         private static func deniedHostMarker(forHost host: String?) -> String? {
-            guard let normalized = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !normalized.isEmpty,
+            guard let normalized = normalizeHostname(host),
                   hostDenyList.contains(where: { normalized.hasSuffix($0) })
             else {
                 return nil
@@ -799,7 +814,7 @@
             let fourth = digits[start + 3] - 0x30
 
             switch digits.count {
-            case 13:
+            case 13, 19:
                 return first == 4
             case 14:
                 return first == 3 && ((second == 0 && third <= 5) || second == 6 || second == 8)

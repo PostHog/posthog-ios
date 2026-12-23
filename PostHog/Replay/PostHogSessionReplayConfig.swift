@@ -84,7 +84,7 @@
         @objc public var captureNetworkBodies: Bool = false
 
         /// Optional callback invoked on a background thread for each captured network request after mandatory cleaning:
-        /// own-ingestion filtering, URL credential stripping, sensitive-header redaction, body eligibility,
+        /// own-ingestion filtering, URL credential and fragment stripping, sensitive-header redaction, body eligibility,
         /// host deny list, and the 1,000,000-byte cap.
         ///
         /// Replaces the default body-content scrubber when set. Return the modified request to record it, or `nil`

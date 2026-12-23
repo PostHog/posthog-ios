@@ -97,36 +97,113 @@
             return try #require(HTTPURLResponse(url: parsedURL, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers))
         }
 
-        @Test("stripCredentials removes user and password while preserving port, query, and fragment")
-        func stripCredentialsRemovesUserinfo() throws {
-            let withBoth = "https://user:secret@api.example.com:8443/v1/items?a=1&b=2#section"
-            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: withBoth) == "https://api.example.com:8443/v1/items?a=1&b=2#section")
+        private func hexData(_ hex: String) -> Data {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(hex.count / 2)
+            var index = hex.startIndex
+            while index < hex.endIndex {
+                let next = hex.index(index, offsetBy: 2)
+                if let byte = UInt8(hex[index ..< next], radix: 16) {
+                    bytes.append(byte)
+                }
+                index = next
+            }
+            return Data(bytes)
+        }
+
+        @Test("stripCredentials removes user, password, and fragment while preserving port and query")
+        func stripCredentialsRemovesUserinfoAndFragment() throws {
+            let withAll = "https://ada:pw123@api.example.com/v1/items?page=2#frag-secret"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: withAll) == "https://api.example.com/v1/items?page=2")
             #expect(
-                PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: withBoth)))
-                    == "https://api.example.com:8443/v1/items?a=1&b=2#section"
+                PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: withAll)))
+                    == "https://api.example.com/v1/items?page=2"
+            )
+
+            let withPort = "https://user:secret@api.example.com:8443/v1/items?a=1&b=2#section"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: withPort) == "https://api.example.com:8443/v1/items?a=1&b=2")
+            #expect(
+                PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: withPort)))
+                    == "https://api.example.com:8443/v1/items?a=1&b=2"
             )
 
             let userOnly = "https://alice@api.example.com/profile"
             #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: userOnly) == "https://api.example.com/profile")
+
+            let fragmentOnly = "https://api.example.com/v1/items?page=2#frag-secret"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: fragmentOnly) == "https://api.example.com/v1/items?page=2")
+            #expect(
+                PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: fragmentOnly)))
+                    == "https://api.example.com/v1/items?page=2"
+            )
+
+            let trailingHash = "https://api.example.com/items#"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: trailingHash) == "https://api.example.com/items")
+            #expect(
+                PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: trailingHash)))
+                    == "https://api.example.com/items"
+            )
         }
 
-        @Test("stripCredentials leaves URLs without credentials untouched including percent-encoding")
+        @Test("stripCredentials leaves URLs without credentials or fragment untouched including percent-encoding")
         func stripCredentialsPreservesCleanURL() throws {
-            let clean = "https://api.example.com/search?q=hello%20world&path=%2Fv1%2Ffoo&literal=a%2Bb#top"
+            let clean = "https://api.example.com/search?q=hello%20world&path=%2Fv1%2Ffoo&literal=a%2Bb"
             #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: clean) == clean)
             #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: try #require(URL(string: clean))) == clean)
         }
 
-        @Test("stripCredentials falls back when URLComponents cannot parse a URL with userinfo")
+        @Test("stripCredentials falls back when URLComponents cannot parse a URL with userinfo or fragment")
         func stripCredentialsMalformedFallback() {
             let malformed = "https://user:s3cr3t@bad host/path?a=1"
             #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: malformed) == "https://bad host/path?a=1")
+
+            let malformedWithFragment = "https://user:s3cr3t@bad host/path?a=1#frag-secret"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: malformedWithFragment) == "https://bad host/path?a=1")
+
+            let malformedFragmentOnly = "https://bad host/path?a=1#frag-secret"
+            #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: malformedFragmentOnly) == "https://bad host/path?a=1")
 
             let atInPassword = "https://user:p@ss@example.com/path"
             #expect(PostHogNetworkPayloadCleaner.stripCredentials(from: atInPassword) == "https://example.com/path")
         }
 
-        @Test("cleanHeaders lowercases keys, joins duplicate case variants, and redacts all 12 exact sensitive names")
+        @Test("isSupportedHTTPURL allows only http and https schemes case-insensitively")
+        func supportedHTTPURLSchemes() {
+            for allowed in ["http://example.com", "https://example.com", "HTTPS://EXAMPLE.COM/path"] {
+                #expect(PostHogNetworkPayloadCleaner.isSupportedHTTPURL(URL(string: allowed)), "expected allowed: \(allowed)")
+            }
+
+            for rejected in ["data:text/plain;base64,SGVsbG8=", "file:///tmp/test.json", "ws://example.com/ws", "wss://example.com/ws"] {
+                #expect(!PostHogNetworkPayloadCleaner.isSupportedHTTPURL(URL(string: rejected)), "expected rejected: \(rejected)")
+            }
+            #expect(!PostHogNetworkPayloadCleaner.isSupportedHTTPURL(nil))
+        }
+
+        @Test("isWebSocketUpgradeRequest detects Upgrade header containing websocket case-insensitively")
+        func webSocketUpgradeDetection() throws {
+            let url = try #require(URL(string: "https://api.example.com/socket"))
+            var wsRequest = URLRequest(url: url)
+            wsRequest.setValue("websocket", forHTTPHeaderField: "Upgrade")
+            #expect(PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(wsRequest))
+
+            var mixedCaseRequest = URLRequest(url: url)
+            mixedCaseRequest.setValue("WebSocket", forHTTPHeaderField: "upgrade")
+            #expect(PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(mixedCaseRequest))
+
+            var multiValueRequest = URLRequest(url: url)
+            multiValueRequest.setValue("h2c, WebSocket", forHTTPHeaderField: "Upgrade")
+            #expect(PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(multiValueRequest))
+
+            var h2cRequest = URLRequest(url: url)
+            h2cRequest.setValue("h2c", forHTTPHeaderField: "Upgrade")
+            #expect(!PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(h2cRequest))
+
+            let plainRequest = URLRequest(url: url)
+            #expect(!PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(plainRequest))
+            #expect(!PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(nil))
+        }
+
+        @Test("cleanHeaders lowercases keys, joins duplicate case variants, and redacts all 13 exact sensitive names")
         func cleanHeadersRedactsExactNames() {
             let exactNames = [
                 "Authorization",
@@ -141,12 +218,24 @@
                 "X-Csrf-Token",
                 "X-Csrftoken",
                 "X-Xsrf-Token",
+                "Location",
             ]
 
             for name in exactNames {
                 #expect(PostHogNetworkPayloadCleaner.isSensitiveHeader(name), "expected sensitive: \(name)")
                 let cleaned = PostHogNetworkPayloadCleaner.cleanHeaders([name: "top-secret-value"])
                 #expect(cleaned[name.lowercased()] == "redacted")
+            }
+
+            let nonSensitiveLocationHeaders = [
+                "Content-Location": "/v1/items/42",
+                "X-Geo-Location": "37.77,-122.41",
+                "X-User-Location": "London",
+            ]
+            let cleanedLocations = PostHogNetworkPayloadCleaner.cleanHeaders(nonSensitiveLocationHeaders)
+            for (name, value) in nonSensitiveLocationHeaders {
+                #expect(!PostHogNetworkPayloadCleaner.isSensitiveHeader(name), "expected non-sensitive: \(name)")
+                #expect(cleanedLocations[name.lowercased()] == value, "expected unredacted: \(name)")
             }
 
             let mixed = PostHogNetworkPayloadCleaner.cleanHeaders([
@@ -160,7 +249,7 @@
             #expect(mixed["x-custom"] == "first, second")
         }
 
-        @Test("cleanHeaders redacts all 13 sensitive substrings")
+        @Test("cleanHeaders redacts all 15 sensitive substrings")
         func cleanHeadersRedactsSubstrings() {
             let headers = [
                 "X-Gist-Encoded-User-Token": "tok",
@@ -176,6 +265,9 @@
                 "X-Tracking-Cookie-Id": "c",
                 "X-Custom-Csrf": "csrf",
                 "X-Xsrf-Header": "xsrf",
+                "X-Firebase-AppCheck": "appcheck-tok",
+                "X-JWT": "jwt-val",
+                "X-JWT-Assertion": "jwt-assertion-val",
             ]
 
             let cleaned = PostHogNetworkPayloadCleaner.cleanHeaders(headers)
@@ -185,7 +277,7 @@
             }
         }
 
-        @Test("binary content types and SSE responses skip bodies")
+        @Test("binary, protobuf, ConnectRPC, gRPC content types and SSE responses skip bodies")
         func binaryAndSSESkipBodies() throws {
             let binaryTypes = [
                 "image/png",
@@ -196,6 +288,15 @@
                 "application/pdf",
                 "application/zip",
                 "application/wasm; charset=binary",
+                "application/proto",
+                "application/connect+proto",
+                "application/grpc+proto",
+                "application/grpc-web",
+                "application/grpc",
+                "application/x-protobuf",
+                "application/protobuf",
+                "application/x-google-protobuf",
+                "application/vnd.google.protobuf; charset=binary",
             ]
             let payload = Data("not-actually-binary".utf8)
             let url = try #require(URL(string: "https://api.example.com/upload"))
@@ -233,13 +334,182 @@
             #expect(sseBody == .none)
         }
 
-        @Test("uncapturable, HEAD, 204, 304, and errored responses skip bodies")
+        @Test("request Content-Encoding skips non-identity in Step 1 while identity and decompressed responses are kept")
+        func contentEncodingRules() throws {
+            let url = try #require(URL(string: "https://api.example.com/events"))
+            let deniedURL = try #require(URL(string: "https://api.segment.io/v1/t"))
+            let body = Data(#"{"ok":true}"#.utf8)
+
+            for encoding in ["gzip", "br", "deflate", "zstd", "identity, gzip"] {
+                #expect(PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding(["Content-Encoding": encoding]))
+                #expect(
+                    PostHogNetworkPayloadCleaner.prepareRequestBody(
+                        input: .data(body),
+                        url: deniedURL,
+                        rawHeaders: ["Content-Type": "application/json", "Content-Encoding": encoding]
+                    ) == .none,
+                    "expected request omitted for \(encoding)"
+                )
+            }
+
+            // Multiple case-variant Content-Encoding headers must all be inspected.
+            #expect(
+                PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding([
+                    "Content-Encoding": "identity",
+                    "content-encoding": "gzip",
+                ])
+            )
+            #expect(!PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding(["Content-Encoding": "identity"]))
+            #expect(!PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding(["Content-Encoding": "   ,  "]))
+            #expect(!PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding(nil))
+
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .data(body),
+                    url: url,
+                    rawHeaders: ["Content-Type": "application/json", "Content-Encoding": "identity"]
+                ) == .decoded(#"{"ok":true}"#)
+            )
+
+            // URLSession transparently decompresses response bodies while keeping Content-Encoding in allHeaderFields.
+            let gzipResponse = try makeResponse(headers: [
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                "Content-Length": "67",
+            ])
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(body),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: gzipResponse,
+                    error: nil,
+                    url: url
+                ) == .decoded(#"{"ok":true}"#)
+            )
+        }
+
+        @Test("strict decoding rejects invalid UTF-8 and disallowed ASCII control characters while allowing declared charset and JSON whitespace")
+        func strictDecodingAndControlCharacters() throws {
+            let url = try #require(URL(string: "https://api.example.com/resource"))
+            let invalidUTF8 = Data([0xFF, 0xFE, 0x80])
+
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .data(invalidUTF8),
+                    url: url,
+                    rawHeaders: ["Content-Type": "application/json"]
+                ) == .none
+            )
+
+            // No Content-Type header: must not fall back to HTTPURLResponse.textEncodingName / Latin-1 mojibake.
+            let headerlessResponse = try makeResponse(headers: nil)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(invalidUTF8),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: headerlessResponse,
+                    error: nil,
+                    url: url
+                ) == .none
+            )
+
+            let latin1Bytes = Data([0x63, 0x61, 0x66, 0xE9]) // "café" in ISO-8859-1
+            let latin1Response = try makeResponse(headers: ["Content-Type": "text/plain; charset=iso-8859-1"])
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(latin1Bytes),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: latin1Response,
+                    error: nil,
+                    url: url
+                ) == .decoded("café")
+            )
+
+            let unlabelledProtobuf = hexData("0a0f616461406578616d706c652e636f6d121568756e746572322d636f72726563742d686f727365")
+            let okResponse = try makeResponse()
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .data(unlabelledProtobuf),
+                    url: url,
+                    rawHeaders: ["Content-Type": "text/plain"]
+                ) == .none
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(unlabelledProtobuf),
+                    sawBodyBytes: true,
+                    httpMethod: "POST",
+                    response: okResponse,
+                    error: nil,
+                    url: url
+                ) == .none
+            )
+
+            // No Content-Type header on a .png URL: must not rely on HTTPURLResponse.mimeType extension guessing.
+            let pngURL = try #require(URL(string: "https://api.example.com/photo.png"))
+            let pngHeaderlessResponse = try makeResponse(url: pngURL.absoluteString, headers: nil)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(Data(#"{"ok":true}"#.utf8)),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: pngHeaderlessResponse,
+                    error: nil,
+                    url: pngURL
+                ) == .decoded(#"{"ok":true}"#)
+            )
+
+            for controlByte: UInt8 in [0x00, 0x07, 0x0B, 0x0C, 0x1B, 0x7F] {
+                let sample = Data([0x61, controlByte, 0x62])
+                #expect(
+                    PostHogNetworkPayloadCleaner.prepareRequestBody(
+                        input: .data(sample),
+                        url: url,
+                        rawHeaders: ["Content-Type": "text/plain"]
+                    ) == .none,
+                    "expected control byte 0x\(String(controlByte, radix: 16)) rejected"
+                )
+            }
+
+            let validJSON = "{\r\n\t\"note\": \"café\"\n}"
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(Data(validJSON.utf8)),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: okResponse,
+                    error: nil,
+                    url: url
+                ) == .decoded(validJSON)
+            )
+        }
+
+        @Test("Step 1 bodyless, 1xx, 204, 304, HEAD, and Content-Length: 0 precede Step 2 deny list")
         func ineligibleBodiesReturnNone() throws {
             let url = try #require(URL(string: "https://api.example.com/resource"))
+            let deniedURL = try #require(URL(string: "https://api.segment.io/v1/t"))
             let data = Data(#"{"ok":true}"#.utf8)
             let okResponse = try makeResponse(statusCode: 200)
 
             #expect(PostHogNetworkPayloadCleaner.prepareRequestBody(input: .uncapturable, url: url, rawHeaders: ["Content-Type": "application/json"]) == .none)
+            #expect(PostHogNetworkPayloadCleaner.prepareRequestBody(input: .data(Data()), url: deniedURL, rawHeaders: ["Content-Type": "application/json"]) == .none)
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .data(data),
+                    url: deniedURL,
+                    rawHeaders: ["Content-Type": "application/json", "Content-Length": "0"]
+                ) == .none
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .deniedHost,
+                    url: deniedURL,
+                    rawHeaders: ["Content-Type": "application/json", "Content-Length": "0"]
+                ) == .none
+            )
             #expect(
                 PostHogNetworkPayloadCleaner.prepareResponseBody(
                     input: .uncapturable,
@@ -255,14 +525,15 @@
                     input: .data(data),
                     sawBodyBytes: true,
                     httpMethod: "HEAD",
-                    response: okResponse,
+                    response: try makeResponse(url: deniedURL.absoluteString, statusCode: 200),
                     error: nil,
-                    url: url
+                    url: deniedURL
                 ) == .none
             )
 
-            for status in [204, 304] {
-                let response = try makeResponse(statusCode: status)
+            for status in [100, 101, 103, 204, 304] {
+                #expect(PostHogNetworkPayloadCleaner.isResponseStatusBodyless(status))
+                let response = try makeResponse(url: deniedURL.absoluteString, statusCode: status)
                 #expect(
                     PostHogNetworkPayloadCleaner.prepareResponseBody(
                         input: .data(data),
@@ -270,11 +541,27 @@
                         httpMethod: "GET",
                         response: response,
                         error: nil,
-                        url: url
-                    ) == .none
+                        url: deniedURL
+                    ) == .none,
+                    "expected status \(status) omitted before deny list"
                 )
             }
 
+            let zeroLengthDeniedResponse = try makeResponse(
+                url: deniedURL.absoluteString,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "Content-Length": "0"]
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .deniedHost,
+                    sawBodyBytes: false,
+                    httpMethod: "POST",
+                    response: zeroLengthDeniedResponse,
+                    error: nil,
+                    url: deniedURL
+                ) == .none
+            )
             #expect(
                 PostHogNetworkPayloadCleaner.prepareResponseBody(
                     input: .data(data),
@@ -282,6 +569,98 @@
                     httpMethod: "GET",
                     response: okResponse,
                     error: URLError(.timedOut),
+                    url: url
+                ) == .none
+            )
+        }
+
+        @Test("Step 2 deny list and Step 3 declaredTooLarge survive post-header errors while Step 4 and pre-header failures return none")
+        func errorPrecedenceAcrossSteps() throws {
+            let url = try #require(URL(string: "https://api.example.com/resource"))
+            let deniedURL = try #require(URL(string: "https://api.segment.io/v1/t"))
+            let deniedResponse = try makeResponse(url: deniedURL.absoluteString, statusCode: 200)
+            let largeResponse = try makeResponse(
+                url: url.absoluteString,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "Content-Length": "5000000"]
+            )
+            let okResponse = try makeResponse(url: url.absoluteString, statusCode: 200)
+            let timeout = URLError(.timedOut)
+
+            // Step 1: failure before HTTP response headers arrived -> .none even for denied host.
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .deniedHost,
+                    sawBodyBytes: false,
+                    httpMethod: "POST",
+                    response: nil,
+                    error: timeout,
+                    url: deniedURL
+                ) == .none
+            )
+
+            // Step 2: denied host placeholder kept after headers arrived despite later error.
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .deniedHost,
+                    sawBodyBytes: false,
+                    httpMethod: "POST",
+                    response: deniedResponse,
+                    error: timeout,
+                    url: deniedURL
+                ) == .marker("api.segment.io is in deny list")
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .none,
+                    sawBodyBytes: false,
+                    httpMethod: "POST",
+                    response: deniedResponse,
+                    error: timeout,
+                    url: deniedURL
+                ) == .marker("api.segment.io is in deny list")
+            )
+
+            // Step 3: declaredTooLarge placeholder kept after headers arrived despite later error.
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .declaredTooLarge,
+                    sawBodyBytes: false,
+                    httpMethod: "GET",
+                    response: largeResponse,
+                    error: timeout,
+                    url: url
+                ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .none,
+                    sawBodyBytes: false,
+                    httpMethod: "GET",
+                    response: largeResponse,
+                    error: timeout,
+                    url: url
+                ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+            )
+
+            // Step 4: streamedTooLarge and decoded data are omitted when error != nil.
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .streamedTooLarge,
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: okResponse,
+                    error: timeout,
+                    url: url
+                ) == .none
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .data(Data(#"{"partial":true}"#.utf8)),
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: okResponse,
+                    error: timeout,
                     url: url
                 ) == .none
             )
@@ -382,7 +761,14 @@
             )
             #expect(
                 PostHogNetworkPayloadCleaner.prepareRequestBody(
-                    input: .tooLarge,
+                    input: .declaredTooLarge,
+                    url: url,
+                    rawHeaders: ["Content-Type": "text/plain"]
+                ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareRequestBody(
+                    input: .streamedTooLarge,
                     url: url,
                     rawHeaders: ["Content-Type": "text/plain"]
                 ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
@@ -394,6 +780,30 @@
                     rawHeaders: ["Content-Length": "5000000"]
                 ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
             )
+
+            // Step 2 deny list beats Step 3 Content-Length > 1,000,000.
+            let deniedURL = try #require(URL(string: "https://auth.segment.io/v1/t"))
+            let deniedSample = makeSample(url: deniedURL.absoluteString)
+            let deniedOverCap = try #require(
+                PostHogNetworkPayloadCleaner.apply(
+                    to: deniedSample,
+                    requestURL: deniedURL,
+                    rawRequestHeaders: ["Content-Type": "application/json", "Content-Length": "5000000"],
+                    requestBodyInput: .declaredTooLarge,
+                    response: makeResponse(
+                        url: deniedURL.absoluteString,
+                        headers: ["Content-Type": "application/json", "Content-Length": "5000000"]
+                    ),
+                    responseBodyInput: .declaredTooLarge,
+                    sawResponseBodyBytes: false,
+                    error: nil,
+                    captureHeaders: false,
+                    captureBodies: true,
+                    maskCallback: nil
+                )
+            )
+            #expect(deniedOverCap.requestBody == "auth.segment.io is in deny list")
+            #expect(deniedOverCap.responseBody == "auth.segment.io is in deny list")
 
             let largeResponse = try makeResponse(headers: ["Content-Type": "application/json", "Content-Length": "1000001"])
             #expect(
@@ -408,6 +818,16 @@
             )
             #expect(
                 PostHogNetworkPayloadCleaner.prepareResponseBody(
+                    input: .streamedTooLarge,
+                    sawBodyBytes: true,
+                    httpMethod: "GET",
+                    response: okResponse,
+                    error: nil,
+                    url: url
+                ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.prepareResponseBody(
                     input: .data(overData),
                     sawBodyBytes: true,
                     httpMethod: "GET",
@@ -416,6 +836,33 @@
                     url: url
                 ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
             )
+
+            // Verify copiedByteCount only counts .data payloads.
+            #expect(PostHogNetworkBodyInput.none.copiedByteCount == 0)
+            #expect(PostHogNetworkBodyInput.deniedHost.copiedByteCount == 0)
+            #expect(PostHogNetworkBodyInput.declaredTooLarge.copiedByteCount == 0)
+            #expect(PostHogNetworkBodyInput.streamedTooLarge.copiedByteCount == 0)
+            #expect(PostHogNetworkBodyInput.uncapturable.copiedByteCount == 0)
+            #expect(PostHogNetworkBodyInput.data(Data("abc".utf8)).copiedByteCount == 3)
+
+            // Verify bodyTooLargeMarker survives default scrubbing without callback.
+            let overCapUpdated = try #require(
+                PostHogNetworkPayloadCleaner.apply(
+                    to: makeSample(url: url.absoluteString),
+                    requestURL: url,
+                    rawRequestHeaders: ["Content-Type": "application/json", "Content-Length": "5000000"],
+                    requestBodyInput: .declaredTooLarge,
+                    response: largeResponse,
+                    responseBodyInput: .declaredTooLarge,
+                    sawResponseBodyBytes: false,
+                    error: nil,
+                    captureHeaders: false,
+                    captureBodies: true,
+                    maskCallback: nil
+                )
+            )
+            #expect(overCapUpdated.requestBody == PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+            #expect(overCapUpdated.responseBody == PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
         }
 
         @Test("default scrubber redacts all 11 keywords case-insensitively with request and response labels")
@@ -451,7 +898,11 @@
             let validCards = [
                 "4111111111119", // Visa 13
                 "4111 1111 1111 1111", // Visa 16
-                "5500-0000-0000-0004", // MasterCard 16
+                "5500-0000-0000-0004", // MasterCard 16 (5-series)
+                "2223003122003222", // MasterCard 16 (2-series)
+                "2223 0031 2200 3222", // MasterCard 16 (2-series spaced)
+                "2221000000000009", // MasterCard 2-series lower boundary (2221)
+                "2720000000000005", // MasterCard 2-series upper boundary (2720)
                 "3782 822463 10005", // Amex 15
                 "6011-1111-1111-1117", // Discover 16 (6011)
                 "6500 0000 0000 0002", // Discover 16 (65)
@@ -471,6 +922,8 @@
 
             let safeBodies = [
                 #"{"card":"4111111111111112"}"#, // invalid Luhn
+                #"{"card":"2220000000000000"}"#, // just below MasterCard 2-series (2220)
+                #"{"card":"2721000000000004"}"#, // just above MasterCard 2-series (2721)
                 #"{"version":"1785400913428"}"#, // 13-digit timestamp
                 #"{"id":"abc4111111111111111def"}"#, // embedded inside identifier
             ]

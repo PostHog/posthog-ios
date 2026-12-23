@@ -11,7 +11,7 @@
     import Foundation
     internal import PostHogObjCExceptionSupport
 
-    enum URLSessionUploadBodySource {
+    enum URLSessionUploadBodySource: Equatable {
         case none
         case data(Data)
         case uncapturable // fromFile:, withStreamedRequest:

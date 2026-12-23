@@ -5,7 +5,7 @@
     ///
     /// Mutate and return this object to customize what is recorded, or return `nil` to drop the request from replay.
     @objc(PostHogCapturedNetworkRequest) public class PostHogCapturedNetworkRequest: NSObject {
-        /// The request URL string with any embedded userinfo credentials already stripped.
+        /// The request URL string with any embedded userinfo credentials and URL fragment already stripped.
         @objc public var url: String
 
         /// The HTTP method (for example, `"GET"` or `"POST"`), if available.
@@ -20,10 +20,10 @@
         /// The lowercased response headers with sensitive values redacted, or `nil` when header capture is disabled or no HTTP response was received.
         @objc public var responseHeaders: [String: String]?
 
-        /// The captured request body string (or a redaction, size, or deny-list marker), or `nil` when body capture is disabled or no body was captured.
+        /// The captured request body string (or a size or deny-list marker), or `nil` when body capture is disabled or no body was captured.
         @objc public var requestBody: String?
 
-        /// The captured response body string (or a redaction, size, or deny-list marker), or `nil` when body capture is disabled or no body was captured.
+        /// The captured response body string (or a size or deny-list marker), or `nil` when body capture is disabled or no body was captured.
         @objc public var responseBody: String?
 
         /// Creates a captured network request snapshot for inspection or modification before recording.

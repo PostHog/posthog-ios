@@ -1,26 +1,6 @@
 #if os(iOS)
     import Foundation
 
-    #if !SWIFT_PACKAGE || SessionReplay
-        private final class URLSessionExtensionMaskFailureLogger {
-            private let lock = NSLock()
-            private var hasLogged = false
-
-            func logOnce(_ exception: NSException) {
-                let shouldLog = lock.withLock {
-                    guard !hasLogged else { return false }
-                    hasLogged = true
-                    return true
-                }
-                if shouldLog {
-                    hedgeLog("[Session Replay] maskCapturedNetworkRequest failed (\(exception.name.rawValue)); dropping network record.")
-                }
-            }
-        }
-
-        private let urlSessionExtensionMaskFailureLogger = URLSessionExtensionMaskFailureLogger()
-    #endif
-
     /// Convenience URLSession APIs that capture session replay network telemetry for manual requests.
     public extension URLSession {
         private func getMonotonicTimeInMilliseconds() -> UInt64 {
@@ -47,17 +27,28 @@
             postHog: PostHogSDK?
         ) async throws -> (Result, URLResponse) {
             #if !SWIFT_PACKAGE || SessionReplay
+                if let request,
+                   !PostHogNetworkPayloadCleaner.isSupportedHTTPURL(request.url)
+                   || PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request)
+                {
+                    return try await action()
+                }
+
                 let instance = postHog ?? PostHogSDK.shared
                 let timestamp = Date()
                 let startMillis = getMonotonicTimeInMilliseconds()
-                let startedEligible = instance.isSetUp && !instance.isOptOut()
-                let startEpoch = instance.replayQueue?.bufferEpoch
-                let sessionId = startedEligible ? instance.sessionManager.getSessionId(at: timestamp) : nil
-                let initialPayloadCapture = Self.resolvedPayloadCapture(
-                    instance: instance,
-                    startedEligible: startedEligible
-                )
-                let rawRequestHeaders = (initialPayloadCapture?.recordHeaders ?? false)
+                let startState = instance.sessionReplayNetworkCaptureState()
+                let startedTimingEligible = instance.isSetUp
+                    && !instance.isOptOut()
+                    && instance.config.sessionReplayConfig.captureNetworkTelemetry
+                    && !startState.explicitlyStopped
+                let sessionId = startedTimingEligible ? instance.sessionManager.getSessionId(at: timestamp) : nil
+                let canCapturePayloadsAtStart = startedTimingEligible
+                    && startState.remoteNetworkTimingEnabled
+                    && startState.replayActive
+                let rawRequestHeaders = (canCapturePayloadsAtStart
+                    && instance.config.sessionReplayConfig.captureNetworkHeaders
+                    && startState.remoteRecordHeaders)
                     ? request?.allHTTPHeaderFields
                     : nil
                 let uploadBody: URLSessionUploadBodySource
@@ -72,9 +63,14 @@
                     request: request,
                     uploadBody: uploadBody,
                     url: request?.url,
-                    captureBodies: initialPayloadCapture?.recordBody ?? false
+                    captureBodies: canCapturePayloadsAtStart
+                        && instance.config.sessionReplayConfig.captureNetworkBodies
+                        && startState.remoteRecordBody
                 )
-                let requestBodyLength = uploadBodyData?.count ?? request?.httpBody?.count ?? 0
+                let requestBodyLength = URLSessionInterceptor.knownRequestBodySize(
+                    request: request,
+                    uploadBody: uploadBody
+                )
 
                 do {
                     let (result, response) = try await action()
@@ -89,8 +85,8 @@
                         isDownload: isDownload,
                         error: nil,
                         sessionId: sessionId,
-                        startedEligible: startedEligible,
-                        startEpoch: startEpoch,
+                        startedTimingEligible: startedTimingEligible,
+                        startState: startState,
                         timestamp: timestamp,
                         start: startMillis,
                         end: endMillis,
@@ -109,8 +105,8 @@
                         isDownload: isDownload,
                         error: error,
                         sessionId: sessionId,
-                        startedEligible: startedEligible,
-                        startEpoch: startEpoch,
+                        startedTimingEligible: startedTimingEligible,
+                        startState: startState,
                         timestamp: timestamp,
                         start: startMillis,
                         end: endMillis,
@@ -128,7 +124,7 @@
         /// - Parameters:
         ///   - request: Request to execute.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(for:)`.
         func postHogData(for request: URLRequest, postHog: PostHogSDK? = nil) async throws -> (Data, URLResponse) {
@@ -140,7 +136,7 @@
         /// - Parameters:
         ///   - url: URL to request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(from:)`.
         func postHogData(from url: URL, postHog: PostHogSDK? = nil) async throws -> (Data, URLResponse) {
@@ -153,7 +149,7 @@
         ///   - request: Upload request to execute.
         ///   - fileURL: File URL to upload.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:fromFile:)`.
         func postHogUpload(
@@ -175,7 +171,7 @@
         ///   - request: Upload request to execute.
         ///   - bodyData: Request body data to upload.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:from:)`.
         func postHogUpload(
@@ -197,7 +193,7 @@
         ///   - request: Request to execute.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(for:delegate:)`.
         func postHogData(
@@ -214,7 +210,7 @@
         ///   - url: URL to request.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.data(from:delegate:)`.
         func postHogData(
@@ -236,7 +232,7 @@
         ///   - fileURL: File URL to upload.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:fromFile:delegate:)`.
         func postHogUpload(
@@ -260,7 +256,7 @@
         ///   - bodyData: Request body data to upload.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The data and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.upload(for:from:delegate:)`.
         func postHogUpload(
@@ -283,7 +279,7 @@
         ///   - request: Download request to execute.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(for:delegate:)`.
         func postHogDownload(
@@ -305,7 +301,7 @@
         ///   - url: URL to download.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(from:delegate:)`.
         func postHogDownload(
@@ -327,7 +323,7 @@
         ///   - resumeData: Resume data from a previously cancelled download.
         ///   - delegate: Task delegate for the request.
         ///   - postHog: SDK instance used to read the session ID and emit telemetry.
-        ///     Pass an initialized instance; `nil` performs the request without capturing replay telemetry.
+        ///     Defaults to `PostHogSDK.shared` when `nil`.
         /// - Returns: The downloaded file URL and URL response returned by `URLSession`.
         /// - Throws: Any error thrown by `URLSession.download(resumeFrom:delegate:)`.
         func postHogDownload(
@@ -345,140 +341,104 @@
         // MARK: Private methods
 
         #if !SWIFT_PACKAGE || SessionReplay
-            private static func resolvedPayloadCapture(
-                instance: PostHogSDK,
-                startedEligible: Bool
-            ) -> PostHogRemoteNetworkPayloadCapture? {
-                guard startedEligible,
-                      instance.isSetUp,
-                      !instance.isOptOut(),
-                      instance.config.sessionReplayConfig.captureNetworkTelemetry,
-                      instance.isSessionReplayNetworkTimingEnabledRemotely(),
-                      instance.isSessionReplayActive()
-                else {
-                    return nil
-                }
-
-                let config = instance.config.sessionReplayConfig
-                let remote = PostHogRemoteNetworkPayloadCapture.parse(from: instance.remoteConfig?.getRemoteConfig())
-                return PostHogRemoteNetworkPayloadCapture.resolve(
-                    local: (headers: config.captureNetworkHeaders, bodies: config.captureNetworkBodies),
-                    remote: remote
-                )
-            }
-
             // swiftlint:disable:next function_parameter_count
             private func captureData(
                 request: URLRequest?,
                 rawRequestHeaders: [AnyHashable: Any]?,
                 requestBodyInput: PostHogNetworkBodyInput,
-                requestBodyLength: Int,
+                requestBodyLength: Int64?,
                 response: URLResponse?,
                 responseData: Data?,
                 isDownload: Bool,
                 error: Error?,
                 sessionId: String?,
-                startedEligible: Bool,
-                startEpoch: Int?,
+                startedTimingEligible: Bool,
+                startState: PostHogSessionReplayNetworkCaptureState,
                 timestamp: Date,
                 start: UInt64,
                 end: UInt64,
                 postHog instance: PostHogSDK
             ) {
-                guard startedEligible,
+                guard startedTimingEligible,
                       let sessionId,
                       instance.isSetUp,
                       !instance.isOptOut(),
-                      instance.replayQueue?.bufferEpoch == startEpoch
+                      instance.config.sessionReplayConfig.captureNetworkTelemetry
                 else {
                     return
                 }
 
-                guard instance.config.sessionReplayConfig.captureNetworkTelemetry,
-                      PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: instance.remoteConfig?.getRemoteConfig()),
-                      instance.isSessionReplayActive()
+                let endState = instance.sessionReplayNetworkCaptureState()
+                let activationMatches = !startState.replayActive || endState.replayActivationGeneration == startState.replayActivationGeneration
+                guard endState.remoteNetworkTimingEnabled,
+                      endState.replayActive,
+                      !endState.explicitlyStopped,
+                      endState.lifecycleGeneration == startState.lifecycleGeneration,
+                      endState.stopGeneration == startState.stopGeneration,
+                      activationMatches
                 else {
                     return
                 }
 
                 let effectiveURL = request?.url ?? response?.url
-                guard !PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
-                    url: effectiveURL,
-                    apiHost: instance.config.host,
-                    snapshotEndpoint: instance.config.snapshotEndpoint
-                ) else {
+                guard PostHogNetworkPayloadCleaner.isSupportedHTTPURL(effectiveURL),
+                      !PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request),
+                      !PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
+                          url: effectiveURL,
+                          apiHost: instance.config.host,
+                          snapshotEndpoint: instance.config.snapshotEndpoint
+                      )
+                else {
                     return
                 }
 
-                let remote = PostHogRemoteNetworkPayloadCapture.parse(from: instance.remoteConfig?.getRemoteConfig())
-                let payloadCapture = PostHogRemoteNetworkPayloadCapture.resolve(
-                    local: (
-                        headers: instance.config.sessionReplayConfig.captureNetworkHeaders,
-                        bodies: instance.config.sessionReplayConfig.captureNetworkBodies
-                    ),
-                    remote: remote
-                )
-
+                let httpMethod = request?.httpMethod ?? "GET"
                 let preparedResponse = URLSessionInterceptor.prepareResponseBodyInput(
                     data: responseData,
                     url: effectiveURL,
+                    httpMethod: httpMethod,
                     response: response,
                     error: error,
                     isDownloadTask: isDownload,
-                    captureBodies: payloadCapture.recordBody
+                    captureBodies: startState.replayActive
+                        && instance.config.sessionReplayConfig.captureNetworkBodies
+                        && endState.remoteRecordBody
                 )
-                let maskCallback = instance.config.sessionReplayConfig.maskCapturedNetworkRequest
                 let duration = end >= start ? Int64(end - start) : 0
-                let httpMethod = request?.httpMethod ?? "GET"
                 let urlString = effectiveURL?.absoluteString ?? ""
 
-                PostHogReplayIntegration.dispatchQueue.async {
-                    var sample = NetworkSample(
-                        sessionId: sessionId,
-                        timeOrigin: timestamp,
-                        url: urlString
-                    )
-                    sample.httpMethod = httpMethod
-                    sample.initiatorType = "fetch"
-                    sample.duration = duration
+                var sample = NetworkSample(
+                    sessionId: sessionId,
+                    timeOrigin: timestamp,
+                    url: urlString
+                )
+                sample.httpMethod = httpMethod
+                sample.initiatorType = "fetch"
+                sample.duration = duration
+                sample.decodedBodySize = URLSessionInterceptor.computeTransferSize(
+                    requestBodyLength: requestBodyLength,
+                    httpMethod: httpMethod,
+                    response: response,
+                    error: error
+                )
 
-                    // The UI treats transferSize 0 as coming from cache; omit it on errors.
-                    if error == nil {
-                        let transferSize = Int64(requestBodyLength) + max(0, response?.expectedContentLength ?? 0)
-                        if transferSize > 0 {
-                            sample.decodedBodySize = transferSize
-                        }
-                    }
+                if let urlResponse = response as? HTTPURLResponse {
+                    sample.responseStatus = urlResponse.statusCode
+                }
 
-                    if let urlResponse = response as? HTTPURLResponse {
-                        sample.responseStatus = urlResponse.statusCode
-                    }
-
-                    guard let cleanedSample = PostHogNetworkPayloadCleaner.apply(
-                        to: sample,
+                instance.enqueueNetworkPostCopyRecord(
+                    PostHogPendingNetworkRecord(
+                        sample: sample,
+                        startState: startState,
                         requestURL: effectiveURL,
                         rawRequestHeaders: rawRequestHeaders,
                         requestBodyInput: requestBodyInput,
                         response: response,
                         responseBodyInput: preparedResponse.input,
                         sawResponseBodyBytes: preparedResponse.sawBytes,
-                        error: error,
-                        captureHeaders: payloadCapture.recordHeaders,
-                        captureBodies: payloadCapture.recordBody,
-                        maskCallback: maskCallback,
-                        onMaskException: { exception in
-                            urlSessionExtensionMaskFailureLogger.logOnce(exception)
-                        }
-                    ) else {
-                        return
-                    }
-
-                    let payloadData: [String: Any] = ["requests": [cleanedSample.toDict()]]
-                    let pluginData: [String: Any] = ["plugin": "rrweb/network@1", "payload": payloadData]
-                    let recordingData: [String: Any] = ["type": 6, "data": pluginData, "timestamp": timestamp.toMillis()]
-
-                    instance.captureReplayEvents([recordingData], sessionId: sessionId, date: timestamp)
-                }
+                        error: error
+                    )
+                )
             }
         #endif
     }

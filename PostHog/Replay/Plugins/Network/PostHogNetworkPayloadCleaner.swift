@@ -5,8 +5,17 @@
     enum PostHogNetworkBodyInput: Equatable {
         case none
         case data(Data)
-        case tooLarge
+        case deniedHost
+        case declaredTooLarge
+        case streamedTooLarge
         case uncapturable
+
+        var copiedByteCount: Int {
+            if case let .data(data) = self {
+                return data.count
+            }
+            return 0
+        }
     }
 
     enum PostHogPreparedBody: Equatable {
@@ -50,6 +59,7 @@
             "x-csrf-token",
             "x-csrftoken",
             "x-xsrf-token",
+            "location",
         ]
 
         private static let sensitiveHeaderSubstrings = [
@@ -66,6 +76,8 @@
             "cookie",
             "csrf",
             "xsrf",
+            "appcheck",
+            "jwt",
         ]
 
         private static let binaryContentTypeSubstrings = [
@@ -77,6 +89,13 @@
             "application/pdf",
             "application/zip",
             "application/wasm",
+            "application/proto",
+            "+proto",
+            "application/x-protobuf",
+            "application/protobuf",
+            "application/x-google-protobuf",
+            "application/vnd.google.protobuf",
+            "application/grpc",
         ]
 
         private static let hostDenyList = [
@@ -114,28 +133,67 @@
 
         private static let candidateCardLengths = [16, 15, 14, 13]
 
+        static func isSupportedHTTPURL(_ url: URL?) -> Bool {
+            guard let scheme = url?.scheme?.lowercased() else {
+                return false
+            }
+            return scheme == "http" || scheme == "https"
+        }
+
+        static func isWebSocketUpgradeRequest(_ request: URLRequest?) -> Bool {
+            guard let request else {
+                return false
+            }
+            if let upgrade = request.value(forHTTPHeaderField: "Upgrade"),
+               upgrade.lowercased().contains("websocket")
+            {
+                return true
+            }
+            return headerValues(named: "upgrade", in: request.allHTTPHeaderFields)
+                .contains { $0.lowercased().contains("websocket") }
+        }
+
+        static func hasNonIdentityContentEncoding(_ rawHeaders: [AnyHashable: Any]?) -> Bool {
+            for rawValue in headerValues(named: "content-encoding", in: rawHeaders) {
+                for token in rawValue.split(separator: ",") {
+                    let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !normalized.isEmpty, normalized != "identity" {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        static func isResponseStatusBodyless(_ statusCode: Int) -> Bool {
+            (100 ... 199).contains(statusCode) || statusCode == 204 || statusCode == 304
+        }
+
         static func stripCredentials(from urlString: String) -> String {
             guard var components = URLComponents(string: urlString) else {
                 return stripCredentialsFallback(urlString)
             }
-            guard components.user != nil || components.password != nil else {
+            guard components.user != nil || components.password != nil || components.fragment != nil || urlString.contains("#") else {
                 return urlString
             }
             components.user = nil
             components.password = nil
+            components.fragment = nil
             return components.string ?? stripCredentialsFallback(urlString)
         }
 
         static func stripCredentials(from url: URL) -> String {
+            let rawString = url.absoluteString
             guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-                return stripCredentialsFallback(url.absoluteString)
+                return stripCredentialsFallback(rawString)
             }
-            guard components.user != nil || components.password != nil else {
-                return url.absoluteString
+            guard components.user != nil || components.password != nil || components.fragment != nil || rawString.contains("#") else {
+                return rawString
             }
             components.user = nil
             components.password = nil
-            return components.string ?? stripCredentialsFallback(url.absoluteString)
+            components.fragment = nil
+            return components.string ?? stripCredentialsFallback(rawString)
         }
 
         static func isSensitiveHeader(_ headerName: String) -> Bool {
@@ -232,47 +290,40 @@
             url: URL?,
             rawHeaders: [AnyHashable: Any]?
         ) -> PostHogPreparedBody {
+            // Step 1: Absent, empty, or excluded bodies are omitted before the deny list.
             if input == .uncapturable {
                 return .none
             }
 
             let declaredLength = declaredContentLength(from: rawHeaders)
-            let hasBody: Bool
-            switch input {
-            case .tooLarge:
-                hasBody = true
-            case let .data(data):
-                hasBody = !data.isEmpty || (declaredLength ?? 0) > 0
-            case .none, .uncapturable:
-                hasBody = (declaredLength ?? 0) > 0
+            if declaredLength == 0 {
+                return .none
             }
 
-            guard hasBody else {
+            guard requestHasBody(input: input, declaredLength: declaredLength) else {
                 return .none
             }
 
             let requestContentType = contentType(from: rawHeaders)
-            if isBinaryContentType(requestContentType) {
+            if isExcludedRequestContent(contentType: requestContentType, rawHeaders: rawHeaders) {
                 return .none
             }
 
+            // Step 2: Host deny list takes precedence over size markers.
             if let deniedMarker = deniedHostMarker(for: url) {
                 return .marker(deniedMarker)
             }
-
-            if (declaredLength ?? 0) > Int64(maxBodySizeBytes) || input == .tooLarge {
-                return .marker(bodyTooLargeMarker)
-            }
-
-            guard case let .data(data) = input else {
+            if input == .deniedHost {
                 return .none
             }
 
-            if data.count > maxBodySizeBytes {
+            // Step 3: Declared Content-Length over 1,000,000 bytes.
+            if isRequestBodyTooLarge(declaredLength: declaredLength, input: input) {
                 return .marker(bodyTooLargeMarker)
             }
 
-            return .decoded(decodeBody(data, contentType: requestContentType))
+            // Step 4: Bounded copy, strict text decoding, and ASCII control-character check.
+            return finalizeStep4Body(input: input, contentType: requestContentType)
         }
 
         // swiftlint:disable:next function_parameter_count
@@ -284,43 +335,47 @@
             error: Error?,
             url: URL?
         ) -> PostHogPreparedBody {
-            if error != nil || input == .uncapturable {
+            // Step 1: Absent, bodyless, or excluded responses are omitted before the deny list.
+            if input == .uncapturable {
                 return .none
             }
 
-            guard let httpResponse = response as? HTTPURLResponse,
-                  isResponseBodyEligible(httpMethod: httpMethod, statusCode: httpResponse.statusCode)
-            else {
+            guard let httpResponse = response as? HTTPURLResponse else {
                 return .none
             }
 
             let rawHeaders = httpResponse.allHeaderFields
-            let responseContentType = contentType(from: rawHeaders) ?? httpResponse.mimeType
-            if isBinaryContentType(responseContentType) || isEventStreamContentType(responseContentType) {
+            let declaredLength = declaredContentLength(from: rawHeaders)
+            if isBodylessResponse(httpMethod: httpMethod, statusCode: httpResponse.statusCode, declaredLength: declaredLength) {
                 return .none
             }
 
-            let declaredLength = declaredContentLength(from: rawHeaders)
+            // Inspect only the actual Content-Type header; httpResponse.mimeType guesses from URL extensions.
+            let responseContentType = contentType(from: rawHeaders)
+            if isExcludedResponseContentType(responseContentType) {
+                return .none
+            }
+
+            if isEmptyCompletedResponse(error: error, declaredLength: declaredLength, input: input, sawBodyBytes: sawBodyBytes) {
+                return .none
+            }
+
+            // Step 2: Host deny list applies once response headers arrive, even if a later error occurred.
             if let deniedMarker = deniedHostMarker(for: url ?? httpResponse.url) {
-                if declaredLength == 0, !hasResponseBodyBytes(input: input, sawBodyBytes: sawBodyBytes) {
-                    return .none
-                }
                 return .marker(deniedMarker)
             }
 
+            // Step 3: Declared Content-Length over 1,000,000 bytes (kept even on later errors).
             if isResponseBodyTooLarge(declaredLength: declaredLength, expectedLength: httpResponse.expectedContentLength, input: input) {
                 return .marker(bodyTooLargeMarker)
             }
 
-            guard case let .data(data) = input, !data.isEmpty else {
+            // Step 4: Omit errored/cancelled bodies, then enforce cap, strict decoding, and control-char checks.
+            if error != nil {
                 return .none
             }
 
-            if data.count > maxBodySizeBytes {
-                return .marker(bodyTooLargeMarker)
-            }
-
-            return .decoded(decodeBody(data, contentType: responseContentType, textEncodingName: httpResponse.textEncodingName))
+            return finalizeStep4Body(input: input, contentType: responseContentType)
         }
 
         static func scrubBody(_ body: String, label: String) -> String {
@@ -457,16 +512,19 @@
         }
 
         private static func stripCredentialsFallback(_ urlString: String) -> String {
-            guard let schemeRange = urlString.range(of: "://") else {
-                return urlString
+            var result = urlString
+            if let schemeRange = result.range(of: "://") {
+                let afterScheme = result[schemeRange.upperBound...]
+                let authorityEnd = afterScheme.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? afterScheme.endIndex
+                let authority = afterScheme[..<authorityEnd]
+                if let atIndex = authority.lastIndex(of: "@") {
+                    result = String(result[..<schemeRange.upperBound]) + String(afterScheme[afterScheme.index(after: atIndex)...])
+                }
             }
-            let afterScheme = urlString[schemeRange.upperBound...]
-            let authorityEnd = afterScheme.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? afterScheme.endIndex
-            let authority = afterScheme[..<authorityEnd]
-            guard let atIndex = authority.lastIndex(of: "@") else {
-                return urlString
+            if let hashIndex = result.firstIndex(of: "#") {
+                result = String(result[..<hashIndex])
             }
-            return String(urlString[..<schemeRange.upperBound]) + String(afterScheme[afterScheme.index(after: atIndex)...])
+            return result
         }
 
         private static func headerValue(named targetLowercaseName: String, in rawHeaders: [AnyHashable: Any]?) -> Any? {
@@ -492,8 +550,74 @@
             return bestValue
         }
 
-        private static func isResponseBodyEligible(httpMethod: String?, statusCode: Int) -> Bool {
-            httpMethod?.uppercased() != "HEAD" && statusCode != 204 && statusCode != 304
+        private static func headerValues(named targetLowercaseName: String, in rawHeaders: [AnyHashable: Any]?) -> [String] {
+            guard let rawHeaders, !rawHeaders.isEmpty else {
+                return []
+            }
+
+            var values: [String] = []
+            for (rawKey, rawValue) in rawHeaders where String(describing: rawKey).lowercased() == targetLowercaseName {
+                values.append(String(describing: rawValue))
+            }
+            return values
+        }
+
+        private static func requestHasBody(input: PostHogNetworkBodyInput, declaredLength: Int64?) -> Bool {
+            switch input {
+            case .deniedHost, .declaredTooLarge, .streamedTooLarge:
+                return true
+            case let .data(data):
+                return !data.isEmpty
+            case .none:
+                return (declaredLength ?? 0) > 0
+            case .uncapturable:
+                return false
+            }
+        }
+
+        private static func isExcludedRequestContent(contentType: String?, rawHeaders: [AnyHashable: Any]?) -> Bool {
+            isBinaryContentType(contentType) || hasNonIdentityContentEncoding(rawHeaders)
+        }
+
+        private static func isExcludedResponseContentType(_ contentType: String?) -> Bool {
+            isBinaryContentType(contentType) || isEventStreamContentType(contentType)
+        }
+
+        private static func isBodylessResponse(httpMethod: String?, statusCode: Int, declaredLength: Int64?) -> Bool {
+            httpMethod?.uppercased() == "HEAD" || isResponseStatusBodyless(statusCode) || declaredLength == 0
+        }
+
+        private static func isEmptyCompletedResponse(
+            error: Error?,
+            declaredLength: Int64?,
+            input: PostHogNetworkBodyInput,
+            sawBodyBytes: Bool
+        ) -> Bool {
+            error == nil && (declaredLength ?? 0) <= 0 && !hasResponseBodyBytes(input: input, sawBodyBytes: sawBodyBytes)
+        }
+
+        private static func isRequestBodyTooLarge(declaredLength: Int64?, input: PostHogNetworkBodyInput) -> Bool {
+            (declaredLength ?? 0) > Int64(maxBodySizeBytes) || input == .declaredTooLarge
+        }
+
+        private static func finalizeStep4Body(input: PostHogNetworkBodyInput, contentType: String?) -> PostHogPreparedBody {
+            if input == .streamedTooLarge {
+                return .marker(bodyTooLargeMarker)
+            }
+
+            guard case let .data(data) = input, !data.isEmpty else {
+                return .none
+            }
+
+            if data.count > maxBodySizeBytes {
+                return .marker(bodyTooLargeMarker)
+            }
+
+            guard let decoded = decodeStrictTextBody(data, contentType: contentType) else {
+                return .none
+            }
+
+            return .decoded(decoded)
         }
 
         private static func hasResponseBodyBytes(input: PostHogNetworkBodyInput, sawBodyBytes: Bool) -> Bool {
@@ -501,7 +625,7 @@
                 return true
             }
             switch input {
-            case .tooLarge:
+            case .deniedHost, .declaredTooLarge, .streamedTooLarge:
                 return true
             case let .data(data):
                 return !data.isEmpty
@@ -512,19 +636,30 @@
 
         private static func isResponseBodyTooLarge(declaredLength: Int64?, expectedLength: Int64, input: PostHogNetworkBodyInput) -> Bool {
             (declaredLength ?? -1) > Int64(maxBodySizeBytes)
-                || expectedLength > Int64(maxBodySizeBytes)
-                || input == .tooLarge
+                || (declaredLength == nil && expectedLength > Int64(maxBodySizeBytes))
+                || input == .declaredTooLarge
         }
 
-        private static func decodeBody(_ data: Data, contentType: String?, textEncodingName: String? = nil) -> String {
-            if let encoding = stringEncoding(fromIANACharsetName: textEncodingName)
-                ?? stringEncoding(fromIANACharsetName: charset(fromContentType: contentType)),
-                let decoded = String(data: data, encoding: encoding)
-            {
-                return decoded
+        private static func decodeStrictTextBody(_ data: Data, contentType: String?) -> String? {
+            let decoded: String
+            if let encoding = stringEncoding(fromIANACharsetName: charset(fromContentType: contentType)) {
+                guard let text = String(data: data, encoding: encoding) else {
+                    return nil
+                }
+                decoded = text
+            } else {
+                guard let text = String(bytes: data, encoding: .utf8) else {
+                    return nil
+                }
+                decoded = text
             }
-            // swiftlint:disable:next optional_data_string_conversion
-            return String(decoding: data, as: UTF8.self)
+
+            for byte in decoded.utf8 {
+                if (byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D) || byte == 0x7F {
+                    return nil
+                }
+            }
+            return decoded
         }
 
         private static func stringEncoding(fromIANACharsetName name: String?) -> String.Encoding? {
@@ -681,6 +816,10 @@
             }
             if first == 5, (1 ... 5).contains(second) {
                 return true
+            }
+            if first == 2 {
+                let prefix4 = Int(first) * 1000 + Int(second) * 100 + Int(third) * 10 + Int(fourth)
+                return (2221 ... 2720).contains(prefix4)
             }
             if first == 6 {
                 return second == 5 || (second == 0 && third == 1 && fourth == 1)

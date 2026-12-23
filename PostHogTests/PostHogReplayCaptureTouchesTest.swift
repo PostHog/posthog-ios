@@ -1,5 +1,7 @@
 #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
+    import OHHTTPStubs
+    import OHHTTPStubsSwift
     @_spi(PostHogInternal) @testable import PostHog
     import Testing
     import UIKit
@@ -751,7 +753,11 @@
                 await drainReplayQueue()
                 #expect(snapshots.posts.isEmpty)
 
-                let url = try #require(URL(string: "data:,ok"))
+                let stubDescriptor = stub(condition: isHost("example.com") && isPath("/ok")) { _ in
+                    HTTPStubsResponse(data: Data("ok".utf8), statusCode: 200, headers: ["Content-Type": "text/plain"])
+                }
+                defer { HTTPStubs.removeStub(stubDescriptor) }
+                let url = try #require(URL(string: "https://example.com/ok"))
                 _ = try await URLSession.shared.postHogData(from: url, postHog: sut)
 
                 await waitUntil(timeout: 5) { !snapshots.posts.isEmpty }

@@ -476,6 +476,7 @@
         /// holding `bufferingLock`: it re-enters `debugProperties()`.
         private func notifyRecordingStatusChanged() {
             guard let postHog else { return }
+            postHog.reconcileReplayNetworkLifecycle()
             // Every recording-state change comes through here: a stop, a remote disable or a released hold.
             revalidatePendingEvents()
 
@@ -535,6 +536,7 @@
         private func stopRecording() {
             guard isEnabled else { return }
             bufferingLock.withLock { isEnabled = false }
+            postHog?.reconcileReplayNetworkLifecycle()
             tearDownRecording()
         }
 

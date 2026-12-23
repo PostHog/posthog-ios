@@ -46,6 +46,7 @@
             var chunked: Bool = false
             var declaredContentLength: Int?
             var disconnectAfterFirstChunk: Bool = false
+            var dropConnectionBeforeResponse: Bool = false
             var waitBeforeSecondChunk: DispatchSemaphore?
         }
 
@@ -275,6 +276,9 @@
             }
 
             private static func writeResponse(_ plan: ServerResponsePlan, to fd: Int32) {
+                if plan.dropConnectionBeforeResponse {
+                    return
+                }
                 var headerLines = ["HTTP/1.1 \(plan.statusCode) \(plan.reason)"]
                 var headers = plan.headers
                 headers["Connection"] = "close"
@@ -406,6 +410,18 @@
             }
         }
 
+        private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(
+                _: URLSession,
+                task _: URLSessionTask,
+                willPerformHTTPRedirection _: HTTPURLResponse,
+                newRequest _: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                completionHandler(nil)
+            }
+        }
+
         private final class Counter: @unchecked Sendable {
             private let lock = NSLock()
             private var storage = 0
@@ -414,8 +430,33 @@
                 lock.withLock { storage += 1 }
             }
 
+            func incrementAndGet() -> Int {
+                lock.withLock {
+                    storage += 1
+                    return storage
+                }
+            }
+
             var value: Int {
                 lock.withLock { storage }
+            }
+        }
+
+        private final class CallbackGate: @unchecked Sendable {
+            private let enteredBox = ValueBox(false)
+            private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+            var didEnter: Bool {
+                enteredBox.value
+            }
+
+            func waitWhileHeld() {
+                enteredBox.value = true
+                _ = releaseSemaphore.wait(timeout: .now() + 10)
+            }
+
+            func release() {
+                releaseSemaphore.signal()
             }
         }
 
@@ -439,6 +480,7 @@
             captureNetworkTelemetry: Bool = true,
             captureNetworkHeaders: Bool = false,
             captureNetworkBodies: Bool = false,
+            expectActive: Bool = true,
             maskCallback: (@Sendable (PostHogCapturedNetworkRequest) -> PostHogCapturedNetworkRequest?)? = nil
         ) throws -> (PostHogSDK, ReplaySnapshots) {
             let config = PostHogConfig(projectToken: UUID().uuidString, host: host)
@@ -465,7 +507,7 @@
             )
             PostHogReplayIntegration.clearInstalls()
             let sut = PostHogSDK.with(config)
-            #expect(sut.isSessionReplayActive())
+            #expect(sut.isSessionReplayActive() == expectActive)
             return (sut, snapshots)
         }
 
@@ -558,8 +600,38 @@
         private func settleAsyncCapture(_ sut: PostHogSDK? = nil) async {
             if let sut {
                 await sut.sessionReplayNetworkPlugin()?.drainForTesting()
+                await sut.drainNetworkPostCopyQueueForTesting()
             }
             await drainReplayQueue()
+        }
+
+        private func reloadRemoteConfigAndSettle(_ sut: PostHogSDK) async {
+            guard let remoteConfig = sut.remoteConfig else { return }
+            await withCheckedContinuation { continuation in
+                remoteConfig.reloadRemoteConfig { _ in
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+
+        private func serializedSnapshots(_ snapshots: ReplaySnapshots) -> String {
+            snapshots.posts.map { String(describing: $0.data) }.joined(separator: "\n")
+        }
+
+        private func data(fromHex hex: String) -> Data {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(hex.count / 2)
+            var index = hex.startIndex
+            while index < hex.endIndex {
+                let nextIndex = hex.index(index, offsetBy: 2)
+                if let byte = UInt8(hex[index ..< nextIndex], radix: 16) {
+                    bytes.append(byte)
+                }
+                index = nextIndex
+            }
+            return Data(bytes)
         }
 
         // MARK: - 1. Opt-in Gating
@@ -1359,9 +1431,10 @@
             #expect(records[0]["responseBody"] as? String == "{\"custom\":\"masked\"}")
         }
 
-        @Test("URL credentials are stripped on timing-only and callback paths while outgoing request keeps them")
+        @Test("URL credentials and fragments are stripped on timing-only and callback paths while outgoing request keeps them")
         func urlCredentialsStrippedInTelemetryOnly() async throws {
-            let targetURL = URL(string: "https://ada:pw123@api.example.com/v1/items?page=2")!
+            let targetURL = URL(string: "https://ada:pw123@api.example.com/v1/items?page=2#frag-secret")!
+            let expectedCleanURL = "https://api.example.com/v1/items?page=2"
             let observedOutgoingURL = ValueBox<String?>(nil)
             stub(condition: isHost("api.example.com")) { req in
                 observedOutgoingURL.value = req.url?.absoluteString
@@ -1378,7 +1451,9 @@
             _ = try await performDataTask(URLRequest(url: targetURL))
             await waitUntil(timeout: 5) { !self.networkRequests(from: timingSnapshots).isEmpty }
             #expect(observedOutgoingURL.value == targetURL.absoluteString)
-            #expect(networkRequests(from: timingSnapshots).first?["name"] as? String == "https://api.example.com/v1/items?page=2")
+            #expect(networkRequests(from: timingSnapshots).first?["name"] as? String == expectedCleanURL)
+            #expect(!serializedSnapshots(timingSnapshots).contains("pw123"))
+            #expect(!serializedSnapshots(timingSnapshots).contains("frag-secret"))
             timingSut.close()
 
             // Callback path
@@ -1394,8 +1469,10 @@
             defer { callbackSut.close() }
             _ = try await performDataTask(URLRequest(url: targetURL))
             await waitUntil(timeout: 5) { !self.networkRequests(from: callbackSnapshots).isEmpty }
-            #expect(observedCallbackURL.value == "https://api.example.com/v1/items?page=2")
-            #expect(networkRequests(from: callbackSnapshots).first?["name"] as? String == "https://api.example.com/v1/items?page=2")
+            #expect(observedCallbackURL.value == expectedCleanURL)
+            #expect(networkRequests(from: callbackSnapshots).first?["name"] as? String == expectedCleanURL)
+            #expect(!serializedSnapshots(callbackSnapshots).contains("pw123"))
+            #expect(!serializedSnapshots(callbackSnapshots).contains("frag-secret"))
         }
 
         @Test("Raising NSException in maskCapturedNetworkRequest drops only that record and continues recording")
@@ -1491,6 +1568,820 @@
                 .compactMap { ($0["name"] as? String).flatMap(URL.init(string:))?.path }
                 .filter { $0 != "/flags" }
             #expect(appPaths == ["/after-reset", "/after-optin"])
+        }
+
+        // MARK: - 6. Scheme, WebSocket, Extended Header & Body Rules
+
+        @Test("Non-http(s) and WebSocket upgrade requests are excluded without invoking mask callback")
+        func nonHTTPAndWebSocketExcluded() async throws {
+            let server = try LoopbackHTTPServer()
+            defer { server.stop() }
+            let callbackCalls = Counter()
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    callbackCalls.increment()
+                    return request
+                }
+            )
+            defer { sut.close() }
+
+            let dataURL = try #require(URL(string: "data:text/plain;base64,c2VjcmV0"))
+            _ = try await performDataTask(dataURL)
+            _ = try await URLSession.shared.postHogData(from: dataURL, postHog: sut)
+
+            var wsRequest = URLRequest(url: server.url("/ws"))
+            wsRequest.setValue("websocket", forHTTPHeaderField: "Upgrade")
+            wsRequest.setValue("Upgrade", forHTTPHeaderField: "Connection")
+            _ = try await performDataTask(wsRequest)
+            _ = try await URLSession.shared.postHogData(for: wsRequest, postHog: sut)
+
+            await settleAsyncCapture(sut)
+            #expect(networkRequests(from: snapshots).isEmpty)
+            #expect(callbackCalls.value == 0)
+        }
+
+        @Test("Extended mobile sensitive headers are redacted while non-sensitive location variants remain")
+        func extendedMobileSensitiveHeaders() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    statusCode: 302,
+                    reason: "Found",
+                    headers: [
+                        "Location": "myapp://callback?code=abc#access_token=xyz",
+                        "Content-Location": "/v1/item",
+                        "X-Geo-Location": "EU",
+                    ],
+                    chunks: []
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let noRedirectDelegate = NoRedirectDelegate()
+            let session = URLSession(configuration: .ephemeral, delegate: noRedirectDelegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            var request = URLRequest(url: server.url("/oauth"))
+            request.setValue("appcheck-tok", forHTTPHeaderField: "X-Firebase-AppCheck")
+            request.setValue("jwt-tok", forHTTPHeaderField: "X-JWT")
+            request.setValue("jwt-assert", forHTTPHeaderField: "X-JWT-Assertion")
+            request.setValue("home", forHTTPHeaderField: "X-User-Location")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            _ = try await performDataTask(request, session: session)
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+
+            let recorded = try #require(networkRequests(from: snapshots).first)
+            let reqHeaders = try #require(recorded["requestHeaders"] as? [String: String])
+            let respHeaders = try #require(recorded["responseHeaders"] as? [String: String])
+            #expect(reqHeaders["x-firebase-appcheck"] == "redacted")
+            #expect(reqHeaders["x-jwt"] == "redacted")
+            #expect(reqHeaders["x-jwt-assertion"] == "redacted")
+            #expect(reqHeaders["x-user-location"] == "home")
+            #expect(reqHeaders["content-type"] == "application/json")
+            #expect(respHeaders["location"] == "redacted")
+            #expect(respHeaders["content-location"] == "/v1/item")
+            #expect(respHeaders["x-geo-location"] == "EU")
+        }
+
+        @Test("Step 1-4 precedence: binary before deny list, deny list before size limit, empty omitted")
+        func bodyStepPrecedenceAndEmptyOmission() async throws {
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            stub(condition: isHost("www.google-analytics.com")) { _ in
+                HTTPStubsResponse(
+                    data: Data([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]),
+                    statusCode: 200,
+                    headers: ["Content-Type": "image/gif"]
+                )
+            }
+            stub(condition: isHost("api.segment.io")) { _ in
+                HTTPStubsResponse(
+                    data: Data("{\"ok\":true}".utf8),
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            _ = try await performDataTask(URLRequest(url: URL(string: "https://www.google-analytics.com/g/collect")!))
+
+            var largeDenied = URLRequest(url: URL(string: "https://API.SEGMENT.IO/v1/batch")!)
+            largeDenied.httpMethod = "POST"
+            largeDenied.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            largeDenied.setValue("5000000", forHTTPHeaderField: "Content-Length")
+            largeDenied.httpBody = Data("{\"a\":1}".utf8)
+            _ = try await performDataTask(largeDenied)
+
+            var emptyDenied = URLRequest(url: URL(string: "https://api.segment.io/v1/batch-empty")!)
+            emptyDenied.httpMethod = "POST"
+            emptyDenied.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            emptyDenied.setValue("0", forHTTPHeaderField: "Content-Length")
+            _ = try await performDataTask(emptyDenied)
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 3 }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            #expect(byPath["/g/collect"]?["requestBody"] == nil)
+            #expect(byPath["/g/collect"]?["responseBody"] == nil)
+            #expect(byPath["/v1/batch"]?["requestBody"] as? String == "api.segment.io is in deny list")
+            #expect(byPath["/v1/batch"]?["responseBody"] as? String == "api.segment.io is in deny list")
+            #expect(byPath["/v1/batch-empty"]?["requestBody"] == nil)
+            #expect(byPath["/v1/batch-empty"]?["responseBody"] as? String == "api.segment.io is in deny list")
+        }
+
+        @Test("Compressed request bodies and invalid UTF-8 response bodies are omitted")
+        func compressedRequestAndInvalidUTF8ResponseOmitted() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "text/plain"],
+                    chunks: [Data([0xFF, 0xFE, 0x80])]
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            var request = URLRequest(url: server.url("/raw"))
+            request.httpMethod = "POST"
+            request.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try Data("{\"password\":\"secret\"}".utf8).gzipped()
+
+            _ = try await performDataTask(request)
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+
+            let recorded = try #require(networkRequests(from: snapshots).first)
+            #expect(recorded["requestBody"] == nil)
+            #expect(recorded["responseBody"] == nil)
+            #expect(!serializedSnapshots(snapshots).contains("\u{FFFD}"))
+        }
+
+        @Test("Protobuf, ConnectRPC, gRPC, and control-char bodies are omitted while normal UTF-8 JSON is kept verbatim")
+        func protobufAndControlCharacterBodies() async throws {
+            let validJSON = "{\r\n\t\"note\": \"café\"\n}"
+            let connectBytes = Data("\n+dGhpc2lzYXJlZnJlc2h0b2tlbnZhbHVlZm9yYWRh-_Q".utf8)
+            let server = try LoopbackHTTPServer { req in
+                switch req.target {
+                case "/proto":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/grpc+proto"], chunks: [Data("hello-proto".utf8)])
+                case "/grpc-web":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/grpc-web"], chunks: [Data("hello-proto".utf8)])
+                case "/vnd-proto":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/grpc"], chunks: [Data("hello-proto".utf8)])
+                case "/connect-proto":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/connect+proto"], chunks: [connectBytes])
+                case "/legacy-proto":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/x-google-protobuf"], chunks: [Data("hello-proto".utf8)])
+                case "/login-proto":
+                    return ServerResponsePlan(headers: ["Content-Type": "application/json"], chunks: [Data(validJSON.utf8)])
+                default:
+                    return ServerResponsePlan()
+                }
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let cases: [(String, String?, Data)] = [
+                ("/proto", "application/x-protobuf", Data("hello-proto".utf8)),
+                ("/grpc-web", "application/protobuf", Data("hello-proto".utf8)),
+                ("/vnd-proto", "application/vnd.google.protobuf", Data("hello-proto".utf8)),
+                ("/connect-proto", "application/proto", connectBytes),
+                ("/legacy-proto", "application/x-google-protobuf", Data("hello-proto".utf8)),
+                ("/login-proto", nil, data(fromHex: "0a0f616461406578616d706c652e636f6d121568756e746572322d636f72726563742d686f727365")),
+            ]
+
+            for (path, contentType, body) in cases {
+                var request = URLRequest(url: server.url(path))
+                request.httpMethod = "POST"
+                if let contentType {
+                    request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+                }
+                request.httpBody = body
+                _ = try await performDataTask(request)
+            }
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == cases.count }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            for (path, _, _) in cases {
+                #expect(byPath[path]?["requestBody"] == nil)
+                if path != "/login-proto" {
+                    #expect(byPath[path]?["responseBody"] == nil)
+                }
+            }
+            #expect(byPath["/login-proto"]?["responseBody"] as? String == validJSON)
+            let serialized = serializedSnapshots(snapshots)
+            #expect(!serialized.contains("hello-proto"))
+            #expect(!serialized.contains("dGhpc2lzYXJlZnJlc2h0b2tlbnZhbHVlZm9yYWRh-_Q"))
+        }
+
+        @Test("Transparently decompressed gzip response reads past compressed Content-Length and scrubs body")
+        func transparentlyDecompressedResponseWaitsForEOF() async throws {
+            let chunk1 = "{\"items\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],"
+            let chunk2 = "\"password\":\"secret\"}"
+            let decompressed = Data((chunk1 + chunk2).utf8)
+            let compressed = try decompressed.gzipped()
+            #expect(compressed.count < chunk1.utf8.count)
+
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Content-Encoding": "gzip",
+                    ],
+                    chunks: [compressed],
+                    declaredContentLength: compressed.count
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let delegate = CapturingSessionDelegate(postHog: sut)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            session.dataTask(with: URLRequest(url: server.url("/gzip-json"))).resume()
+            #expect(await delegate.waitForCompletion())
+            #expect(delegate.receivedData == decompressed)
+
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+            let recorded = try #require(networkRequests(from: snapshots).first)
+            #expect(recorded["responseBody"] as? String == "[SessionRecording] Response body redacted as might contain: password")
+        }
+
+        @Test("postHogData rethrows transport error unchanged and records timing without status, transferSize, or body")
+        func postHogDataRethrowsTransportErrorUnchanged() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(dropConnectionBeforeResponse: true)
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            var caughtError: URLError?
+            do {
+                _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/drop")), postHog: sut)
+            } catch let error as URLError {
+                caughtError = error
+            }
+            #expect(caughtError != nil)
+
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+            let recorded = try #require(networkRequests(from: snapshots).first)
+            #expect(recorded["duration"] != nil)
+            #expect(recorded["responseStatus"] == nil)
+            #expect(recorded["transferSize"] == nil)
+            #expect(recorded["responseBody"] == nil)
+        }
+
+        @Test("Default scrubber redacts Mastercard 2-series and preserves deny-list and size markers without callback")
+        func mastercardTwoSeriesAndMarkersWithoutCallback() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/mc2" {
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data("{\"pan\":\"2223 0031 2200 3222\"}".utf8)]
+                    )
+                }
+                return ServerResponsePlan()
+            }
+            defer { server.stop() }
+            stub(condition: isHost("auth.segment.io")) { _ in
+                HTTPStubsResponse(
+                    data: Data("{\"ok\":true}".utf8),
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            stub(condition: isHost("large-no-cb.example.test")) { _ in
+                HTTPStubsResponse(
+                    data: Data("{\"small\":true}".utf8),
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json", "Content-Length": "5000000"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true, maskCallback: nil)
+            defer { sut.close() }
+
+            var mc2Request = URLRequest(url: server.url("/mc2"))
+            mc2Request.httpMethod = "POST"
+            mc2Request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            mc2Request.httpBody = Data("{\"pan\":\"2223003122003222\"}".utf8)
+            _ = try await performDataTask(mc2Request)
+
+            var denyRequest = URLRequest(url: URL(string: "https://auth.segment.io/v1/batch")!)
+            denyRequest.httpMethod = "POST"
+            denyRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            denyRequest.httpBody = Data("{\"event\":\"track\"}".utf8)
+            _ = try await performDataTask(denyRequest)
+
+            _ = try await performDataTask(URLRequest(url: URL(string: "https://large-no-cb.example.test/ssn")!))
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 3 }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            #expect(byPath["/mc2"]?["requestBody"] as? String == "[SessionRecording] Request body redacted")
+            #expect(byPath["/mc2"]?["responseBody"] as? String == "[SessionRecording] Response body redacted")
+            #expect(byPath["/v1/batch"]?["requestBody"] as? String == "auth.segment.io is in deny list")
+            #expect(byPath["/v1/batch"]?["responseBody"] as? String == "auth.segment.io is in deny list")
+            #expect(byPath["/ssn"]?["responseBody"] as? String == PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
+        }
+
+        // MARK: - 7. Continuous Replay-Active Gating & Mid-Stream Transitions
+
+        @Test("Mid-stream /flags payload flags are ignored while /config disabling recordBody drops responseBody")
+        func midStreamFlagsIgnoredAndConfigDisablesBody() async throws {
+            let releaseSecondChunk = DispatchSemaphore(value: 0)
+            defer { releaseSecondChunk.signal() }
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data("{\"part\":1,".utf8), Data("\"done\":true}".utf8)],
+                    chunked: true,
+                    waitBeforeSecondChunk: releaseSecondChunk
+                )
+            }
+            defer { server.stop() }
+
+            stub(condition: isHost("ph.example.test") && pathStartsWith("/flags")) { _ in
+                HTTPStubsResponse(
+                    jsonObject: [
+                        "flags": [:],
+                        "errorsWhileComputingFlags": false,
+                        "sessionRecording": [
+                            "networkPayloadCapture": [
+                                "recordHeaders": false,
+                                "recordBody": false,
+                            ],
+                        ],
+                    ],
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            stub(condition: isHost("ph.example.test") && pathStartsWith("/array/")) { _ in
+                HTTPStubsResponse(
+                    jsonObject: [
+                        "sessionRecording": [
+                            "endpoint": "/s/",
+                            "networkPayloadCapture": [
+                                "recordHeaders": true,
+                                "recordBody": false,
+                            ],
+                        ],
+                        "capturePerformance": ["network_timing": true],
+                    ],
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let (sut, snapshots) = try makeSut(
+                host: "https://ph.example.test",
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true
+            )
+            defer { sut.close() }
+
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in continuation.resume() }
+            }
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordHeaders == true)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordBody == true)
+
+            let delegate = CapturingSessionDelegate(postHog: sut)
+            delegate.onFirstChunk = {
+                sut.remoteConfig?.reloadRemoteConfig { _ in
+                    DispatchQueue.main.async {
+                        releaseSecondChunk.signal()
+                    }
+                }
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            var request = URLRequest(url: server.url("/stream"))
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            session.dataTask(with: request).resume()
+            #expect(await delegate.waitForCompletion())
+
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/stream") == true }
+            }
+            let streamRecord = try #require(networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/stream") == true })
+            #expect((streamRecord["requestHeaders"] as? [String: String])?["accept"] == "application/json")
+            #expect(streamRecord["responseBody"] == nil)
+        }
+
+        @Test("Pre-activation request emits timing-only when linked flag activates before completion")
+        func preActivationRequestOmitsHeadersAndBodies() async throws {
+            let arrived = ValueBox(false)
+            let releasePreActivation = DispatchSemaphore(value: 0)
+            defer { releasePreActivation.signal() }
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/pre-activation" {
+                    arrived.value = true
+                    _ = releasePreActivation.wait(timeout: .now() + 5)
+                    return ServerResponsePlan(chunks: [Data("{\"ready\":true}".utf8)])
+                }
+                return ServerResponsePlan(chunks: [Data("{\"ok\":true}".utf8)])
+            }
+            defer { server.stop() }
+
+            let linkedFlagRemoteConfig: [String: Any] = [
+                "sessionRecording": [
+                    "endpoint": "/s/",
+                    "linkedFlag": "replay-gate",
+                    "networkPayloadCapture": [
+                        "recordHeaders": true,
+                        "recordBody": true,
+                    ],
+                ],
+                "capturePerformance": ["network_timing": true],
+            ]
+            let (sut, snapshots) = try makeSut(
+                remoteConfig: linkedFlagRemoteConfig,
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                expectActive: false
+            )
+            defer { sut.close() }
+            #expect(!sut.sessionReplayNetworkCaptureState().explicitlyStopped)
+
+            var preReq = URLRequest(url: server.url("/pre-activation"))
+            preReq.httpMethod = "POST"
+            preReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            preReq.httpBody = Data("{\"pre\":true}".utf8)
+            let preTask = Task {
+                try await URLSession.shared.postHogData(for: preReq, postHog: sut)
+            }
+
+            await waitUntil(timeout: 5) { arrived.value }
+            sut.remoteConfig?.setSessionReplayFlagActiveForTesting(true)
+            sut.getReplayIntegration()?.applyRemoteConfig(remoteConfig: sut.remoteConfig?.getRemoteConfig())
+            await waitUntil(timeout: 5) { sut.isSessionReplayActive() }
+            releasePreActivation.signal()
+            _ = try await preTask.value
+
+            var afterReq = URLRequest(url: server.url("/after-activation"))
+            afterReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            _ = try await URLSession.shared.postHogData(for: afterReq, postHog: sut)
+
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/after-activation") == true }
+            }
+            await settleAsyncCapture(sut)
+
+            let records = networkRequests(from: snapshots)
+            if let preRecord = records.first(where: { ($0["name"] as? String)?.hasSuffix("/pre-activation") == true }) {
+                #expect(preRecord["requestHeaders"] == nil)
+                #expect(preRecord["responseHeaders"] == nil)
+                #expect(preRecord["requestBody"] == nil)
+                #expect(preRecord["responseBody"] == nil)
+            }
+            let afterRecord = try #require(records.first { ($0["name"] as? String)?.hasSuffix("/after-activation") == true })
+            #expect((afterRecord["requestHeaders"] as? [String: String])?["accept"] == "application/json")
+            #expect(afterRecord["responseBody"] as? String == "{\"ok\":true}")
+        }
+
+        @Test("Explicit stop before start, mid-stream explicit stop, and mid-stream remote disable drop requests")
+        func stopAndRemoteDisableTransitionsDropRequests() async throws {
+            let arrivedDuringStop = Counter()
+            let releaseDuringStop = DispatchSemaphore(value: 0)
+            let releaseDuringStopAsync = DispatchSemaphore(value: 0)
+            let releaseMidStopChunk = DispatchSemaphore(value: 0)
+            let releaseRemoteStopChunk = DispatchSemaphore(value: 0)
+            defer {
+                releaseDuringStop.signal()
+                releaseDuringStopAsync.signal()
+                releaseMidStopChunk.signal()
+                releaseRemoteStopChunk.signal()
+            }
+
+            let server = try LoopbackHTTPServer { req in
+                switch req.target {
+                case "/during-stop":
+                    arrivedDuringStop.increment()
+                    _ = releaseDuringStop.wait(timeout: .now() + 5)
+                    return ServerResponsePlan(chunks: [Data("{\"session\":\"tok\"}".utf8)])
+                case "/during-stop-async":
+                    arrivedDuringStop.increment()
+                    _ = releaseDuringStopAsync.wait(timeout: .now() + 5)
+                    return ServerResponsePlan(chunks: [Data("{\"session\":\"tok\"}".utf8)])
+                case "/mid-stop":
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data("{\"part\":1,".utf8), Data("\"secret\":2}".utf8)],
+                        chunked: true,
+                        waitBeforeSecondChunk: releaseMidStopChunk
+                    )
+                case "/remote-stop":
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data("{\"r\":1,".utf8), Data("\"secret\":3}".utf8)],
+                        chunked: true,
+                        waitBeforeSecondChunk: releaseRemoteStopChunk
+                    )
+                default:
+                    return ServerResponsePlan(chunks: [Data("{\"ok\":true}".utf8)])
+                }
+            }
+            defer { server.stop() }
+
+            let (sut, snapshots) = try makeSut(
+                host: "https://ph.example.test",
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true
+            )
+            defer { sut.close() }
+
+            // 1. Started during explicit stop (dataTask + postHogData).
+            sut.stopSessionRecording()
+            var stopReq = URLRequest(url: server.url("/during-stop"))
+            stopReq.httpMethod = "POST"
+            stopReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            stopReq.httpBody = Data("{\"pw\":\"secret\"}".utf8)
+            var stopAsyncReq = URLRequest(url: server.url("/during-stop-async"))
+            stopAsyncReq.httpMethod = "POST"
+            stopAsyncReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            stopAsyncReq.httpBody = Data("{\"pw\":\"secret\"}".utf8)
+            let stopDataTask = Task { try await self.performDataTask(stopReq) }
+            let stopAsyncTask = Task { try await URLSession.shared.postHogData(for: stopAsyncReq, postHog: sut) }
+            await waitUntil(timeout: 5) { arrivedDuringStop.value == 2 }
+            sut.startSessionRecording()
+            await waitUntil(timeout: 5) { sut.isSessionReplayActive() }
+            releaseDuringStop.signal()
+            releaseDuringStopAsync.signal()
+            _ = try await stopDataTask.value
+            _ = try await stopAsyncTask.value
+
+            // 2. Mid-stream explicit stop + restart.
+            let midDelegate = CapturingSessionDelegate(postHog: sut)
+            midDelegate.onFirstChunk = {
+                sut.stopSessionRecording()
+                sut.startSessionRecording()
+                releaseMidStopChunk.signal()
+            }
+            let midSession = URLSession(configuration: .ephemeral, delegate: midDelegate, delegateQueue: nil)
+            defer { midSession.finishTasksAndInvalidate() }
+            var midReq = URLRequest(url: server.url("/mid-stop"))
+            midReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            midSession.dataTask(with: midReq).resume()
+            #expect(await midDelegate.waitForCompletion())
+
+            // 3. Mid-stream remote sessionRecording: false -> true.
+            let remoteDisableBox = ValueBox<Bool>(true)
+            stub(condition: isHost("ph.example.test") && pathStartsWith("/array/")) { _ in
+                if remoteDisableBox.value {
+                    return HTTPStubsResponse(
+                        jsonObject: [
+                            "sessionRecording": false,
+                            "capturePerformance": ["network_timing": true],
+                        ],
+                        statusCode: 200,
+                        headers: ["Content-Type": "application/json"]
+                    )
+                }
+                return HTTPStubsResponse(
+                    jsonObject: self.fullRemoteConfig,
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let remoteDelegate = CapturingSessionDelegate(postHog: sut)
+            remoteDelegate.onFirstChunk = {
+                Task {
+                    remoteDisableBox.value = true
+                    await self.reloadRemoteConfigAndSettle(sut)
+                    await waitUntil(timeout: 5) { !sut.isSessionReplayActive() }
+                    remoteDisableBox.value = false
+                    await self.reloadRemoteConfigAndSettle(sut)
+                    await waitUntil(timeout: 5) { sut.isSessionReplayActive() }
+                    releaseRemoteStopChunk.signal()
+                }
+            }
+            let remoteSession = URLSession(configuration: .ephemeral, delegate: remoteDelegate, delegateQueue: nil)
+            defer { remoteSession.finishTasksAndInvalidate() }
+            var remoteReq = URLRequest(url: server.url("/remote-stop"))
+            remoteReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            remoteSession.dataTask(with: remoteReq).resume()
+            #expect(await remoteDelegate.waitForCompletion())
+
+            // 4. Subsequent request after restart records headers & body.
+            var afterReq = URLRequest(url: server.url("/after-restart"))
+            afterReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            _ = try await performDataTask(afterReq)
+
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/after-restart") == true }
+            }
+            await settleAsyncCapture(sut)
+
+            let serialized = serializedSnapshots(snapshots)
+            #expect(!serialized.contains("/during-stop"))
+            #expect(!serialized.contains("/during-stop-async"))
+            #expect(!serialized.contains("/mid-stop"))
+            #expect(!serialized.contains("/remote-stop"))
+            let afterRecord = try #require(networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/after-restart") == true })
+            #expect((afterRecord["requestHeaders"] as? [String: String])?["accept"] == "application/json")
+            #expect(afterRecord["responseBody"] as? String == "{\"ok\":true}")
+        }
+
+        // MARK: - 8. Off-Path Background Queue & Bounded Caps
+
+        @Test("Slow maskCapturedNetworkRequest does not block app calls and re-checks gates on return")
+        func slowMaskCallbackOffPathAndRechecksGates() async throws {
+            let oneMBBody = Data("{\"pad\":\"".utf8) + Data(repeating: 0x61, count: 999_990) + Data("\"}".utf8)
+            #expect(oneMBBody.count == PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/slow-ok" {
+                    return ServerResponsePlan(headers: ["Content-Type": "application/json"], chunks: [oneMBBody])
+                }
+                return ServerResponsePlan()
+            }
+            defer { server.stop() }
+
+            let recordBodyFlag = ValueBox(true)
+            stub(condition: isHost("ph.example.test") && pathStartsWith("/array/")) { _ in
+                HTTPStubsResponse(
+                    jsonObject: [
+                        "sessionRecording": [
+                            "endpoint": "/s/",
+                            "networkPayloadCapture": [
+                                "recordHeaders": true,
+                                "recordBody": recordBodyFlag.value,
+                            ],
+                        ],
+                        "capturePerformance": ["network_timing": true],
+                    ],
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let gates: [String: CallbackGate] = [
+                "/slow-ok": CallbackGate(),
+                "/slow-payload-off": CallbackGate(),
+                "/slow-stopped": CallbackGate(),
+                "/slow-restarted": CallbackGate(),
+            ]
+            defer { gates.values.forEach { $0.release() } }
+
+            let (sut, snapshots) = try makeSut(
+                host: "https://ph.example.test",
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    if let path = URL(string: request.url)?.path, let gate = gates[path] {
+                        gate.waitWhileHeld()
+                    }
+                    return request
+                }
+            )
+            defer { sut.close() }
+
+            // Gate 1: app request returns immediately while callback blocks; delivered after release.
+            let gate1 = try #require(gates["/slow-ok"])
+            let (slowOkData, _) = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/slow-ok")), postHog: sut)
+            #expect(slowOkData.count == PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+            await waitUntil(timeout: 5) { gate1.didEnter }
+            await drainReplayQueue()
+            #expect(!networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/slow-ok") == true })
+            gate1.release()
+            await settleAsyncCapture(sut)
+            let slowOkRecord = try #require(networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/slow-ok") == true })
+            #expect((slowOkRecord["responseBody"] as? String)?.utf8.count == PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+
+            // Gate 2: remote recordBody flips false while blocked inside callback.
+            let gate2 = try #require(gates["/slow-payload-off"])
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/slow-payload-off")), postHog: sut)
+            await waitUntil(timeout: 5) { gate2.didEnter }
+            recordBodyFlag.value = false
+            await reloadRemoteConfigAndSettle(sut)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordBody == false)
+            gate2.release()
+            await settleAsyncCapture(sut)
+            let slowPayloadOffRecord = try #require(
+                networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/slow-payload-off") == true }
+            )
+            #expect(slowPayloadOffRecord["responseBody"] == nil)
+
+            // Gate 3: stopSessionRecording() while blocked inside callback drops record.
+            recordBodyFlag.value = true
+            await reloadRemoteConfigAndSettle(sut)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordBody == true)
+            let gate3 = try #require(gates["/slow-stopped"])
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/slow-stopped")), postHog: sut)
+            await waitUntil(timeout: 5) { gate3.didEnter }
+            sut.stopSessionRecording()
+            gate3.release()
+            await settleAsyncCapture(sut)
+            #expect(!serializedSnapshots(snapshots).contains("/slow-stopped"))
+
+            // Gate 4: stopSessionRecording() + startSessionRecording() while blocked drops record.
+            sut.startSessionRecording()
+            await waitUntil(timeout: 5) { sut.isSessionReplayActive() }
+            let gate4 = try #require(gates["/slow-restarted"])
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/slow-restarted")), postHog: sut)
+            await waitUntil(timeout: 5) { gate4.didEnter }
+            sut.stopSessionRecording()
+            sut.startSessionRecording()
+            gate4.release()
+            await settleAsyncCapture(sut)
+            #expect(!serializedSnapshots(snapshots).contains("/slow-restarted"))
+        }
+
+        @Test("Pending post-copy queue enforces 32-record cap without blocking app requests")
+        func postCopyQueueRecordCountCap() async throws {
+            let server = try LoopbackHTTPServer()
+            defer { server.stop() }
+            let firstGate = CallbackGate()
+            defer { firstGate.release() }
+            let entered = Counter()
+
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    if entered.incrementAndGet() == 1 {
+                        firstGate.waitWhileHeld()
+                    }
+                    return request
+                }
+            )
+            defer { sut.close() }
+
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/cap-1")), postHog: sut)
+            await waitUntil(timeout: 5) { firstGate.didEnter }
+
+            for index in 2 ... 33 {
+                _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/cap-\(index)")), postHog: sut)
+            }
+
+            firstGate.release()
+            await settleAsyncCapture(sut)
+            #expect(networkRequests(from: snapshots).count == 32)
+        }
+
+        @Test("Pending post-copy queue enforces 16,000,000-byte cap without blocking app requests")
+        func postCopyQueueByteCap() async throws {
+            let oneMBBody = Data("{\"a\":\"".utf8) + Data(repeating: 0x61, count: 999_992) + Data("\"}".utf8)
+            #expect(oneMBBody.count == PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(headers: ["Content-Type": "application/json"], chunks: [oneMBBody])
+            }
+            defer { server.stop() }
+            let firstGate = CallbackGate()
+            defer { firstGate.release() }
+            let entered = Counter()
+
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    if entered.incrementAndGet() == 1 {
+                        firstGate.waitWhileHeld()
+                    }
+                    return request
+                }
+            )
+            defer { sut.close() }
+
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/bytes-1")), postHog: sut)
+            await waitUntil(timeout: 5) { firstGate.didEnter }
+
+            for index in 2 ... 17 {
+                let (data, _) = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/bytes-\(index)")), postHog: sut)
+                #expect(data.count == PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+            }
+
+            firstGate.release()
+            await settleAsyncCapture(sut)
+            #expect(networkRequests(from: snapshots).count == 16)
         }
     }
 #endif

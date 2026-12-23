@@ -4484,34 +4484,19 @@
             interceptor.didComplete(task: taskA, error: nil)
             await waitUntil(timeout: 5) { queueBlockedGate.didEnter }
 
-            let freedCount = Counter()
             let chunkSize = 400_000
             for _ in 0 ..< 5 {
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x61, count: chunkSize)
-                let tracked = Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    freedCount.increment()
-                })
-                interceptor.didReceive(data: tracked, for: taskB)
+                interceptor.didReceive(data: Data(repeating: 0x61, count: chunkSize), for: taskB)
             }
 
-            let freedWhileBlocked = freedCount.value
-            let retainedBytesWhileBlocked = (5 - freedWhileBlocked) * chunkSize
+            let retainedBytesWhileBlocked = interceptor.activeDelegateBodyBytesForTesting
+            #expect(retainedBytesWhileBlocked == 800_000)
+            #expect(retainedBytesWhileBlocked <= PostHogNetworkPayloadCleaner.maxBodySizeBytes)
 
-            // Verify untracked task chunk is also dropped immediately without retaining data.
-            let untrackedFreed = Counter()
-            do {
-                let untrackedTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/untracked-7")))
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: 1024, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x62, count: 1024)
-                let untrackedData = Data(bytesNoCopy: raw, count: 1024, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    untrackedFreed.increment()
-                })
-                interceptor.didReceive(data: untrackedData, for: untrackedTask)
-            }
-            #expect(untrackedFreed.value == 1)
+            // Verify untracked task chunk is also dropped immediately without consuming budget.
+            let untrackedTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/untracked-7")))
+            interceptor.didReceive(data: Data(repeating: 0x62, count: 1024), for: untrackedTask)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 800_000)
 
             queueBlockedGate.release()
             await interceptor.drainForTesting()
@@ -4519,9 +4504,7 @@
             await interceptor.drainForTesting()
 
             let taskBRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/stream-7" })
-            #expect(freedWhileBlocked == 3)
-            #expect(retainedBytesWhileBlocked <= PostHogNetworkPayloadCleaner.maxBodySizeBytes)
-            #expect(freedCount.value == 5)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 0)
             #expect(taskBRecord.responseBodyInput == .streamedTooLarge)
         }
 
@@ -4581,19 +4564,11 @@
             interceptor.didComplete(task: blocker, error: nil)
             await waitUntil(timeout: 5) { queueBlockedGate.didEnter }
 
-            let freedCount = Counter()
             for task in tasks {
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x63, count: chunkSize)
-                let tracked = Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    freedCount.increment()
-                })
-                interceptor.didReceive(data: tracked, for: task)
+                interceptor.didReceive(data: Data(repeating: 0x63, count: chunkSize), for: task)
             }
 
-            let freedWhileBlocked = freedCount.value
-            let retainedWhileBlocked = (taskCount - freedWhileBlocked) * chunkSize
+            #expect(interceptor.activeDelegateBodyBytesForTesting == PostHogReplayNetworkLifecycle.maxPendingBodyBytes)
 
             queueBlockedGate.release()
             await interceptor.drainForTesting()
@@ -4603,11 +4578,8 @@
             await interceptor.drainForTesting()
 
             let overflowRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/g-21" })
-            #expect(freedWhileBlocked == 1)
-            #expect(retainedWhileBlocked == PostHogReplayNetworkLifecycle.maxPendingBodyBytes)
             #expect(overflowRecord.responseBodyInput == .uncapturable)
-            enqueuedRecords.value = []
-            #expect(freedCount.value == taskCount)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 0)
         }
 
         @Test("Open delegate task buffers retain global 16 MB cap after queue drains until tasks complete")
@@ -4648,40 +4620,32 @@
             )
 
             let chunkSize = 800_000
-            let freedCount = Counter()
-            func makeTrackedChunk(_ byte: UInt8) -> Data {
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: byte, count: chunkSize)
-                return Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    freedCount.increment()
-                })
-            }
 
             let openTasks = (1 ... 20).map {
                 URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-\($0)")))
             }
             for task in openTasks {
                 interceptor.taskCreated(task: task, hasCompletionHandler: false)
-                interceptor.didReceive(data: makeTrackedChunk(0x61), for: task)
+                interceptor.didReceive(data: Data(repeating: 0x61, count: chunkSize), for: task)
             }
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 0)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             let task21 = URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-21")))
             interceptor.taskCreated(task: task21, hasCompletionHandler: false)
-            interceptor.didReceive(data: makeTrackedChunk(0x62), for: task21)
+            interceptor.didReceive(data: Data(repeating: 0x62, count: chunkSize), for: task21)
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 1)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             interceptor.didComplete(task: openTasks[0], error: nil)
             await interceptor.drainForTesting()
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 15_200_000)
 
             let task22 = URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-22")))
             interceptor.taskCreated(task: task22, hasCompletionHandler: false)
-            interceptor.didReceive(data: makeTrackedChunk(0x63), for: task22)
+            interceptor.didReceive(data: Data(repeating: 0x63, count: chunkSize), for: task22)
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 1)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             for task in openTasks.dropFirst() {
                 interceptor.didComplete(task: task, error: nil)
@@ -4690,16 +4654,13 @@
             interceptor.didComplete(task: task22, error: nil)
             await interceptor.drainForTesting()
 
-            do {
-                let record1 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-1" })
-                let record21 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-21" })
-                let record22 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-22" })
-                #expect(record1.responseBodyInput.copiedByteCount == chunkSize)
-                #expect(record21.responseBodyInput == .uncapturable)
-                #expect(record22.responseBodyInput.copiedByteCount == chunkSize)
-            }
-            enqueuedRecords.value = []
-            #expect(freedCount.value == 22)
+            let record1 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-1" })
+            let record21 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-21" })
+            let record22 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-22" })
+            #expect(record1.responseBodyInput.copiedByteCount == chunkSize)
+            #expect(record21.responseBodyInput == .uncapturable)
+            #expect(record22.responseBodyInput.copiedByteCount == chunkSize)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 0)
         }
 
         @Test("Non-completion delegate transitions (overflow, disable, chunk-2 backpressure) release global budget")
@@ -4741,40 +4702,33 @@
             )
 
             let chunkSize = 800_000
-            let freedCount = Counter()
-            func makeTrackedChunk(_ byte: UInt8) -> Data {
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: byte, count: chunkSize)
-                return Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    freedCount.increment()
-                })
-            }
 
             let openTasks = (1 ... 20).map {
                 URLSession.shared.dataTask(with: URLRequest(url: server.url("/nc-open-\($0)")))
             }
             for task in openTasks {
                 interceptor.taskCreated(task: task, hasCompletionHandler: false)
-                interceptor.didReceive(data: makeTrackedChunk(0x61), for: task)
+                interceptor.didReceive(data: Data(repeating: 0x61, count: chunkSize), for: task)
             }
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 0)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             // 1. Overflow openTasks[0] (> 1 MB) while still open frees its 800 KB budget.
             interceptor.didReceive(data: Data(repeating: 0x62, count: 300_000), for: openTasks[0])
             await interceptor.drainForTesting()
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 15_200_000)
 
             let afterOverflowTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/after-overflow")))
             interceptor.taskCreated(task: afterOverflowTask, hasCompletionHandler: false)
-            interceptor.didReceive(data: makeTrackedChunk(0x63), for: afterOverflowTask)
+            interceptor.didReceive(data: Data(repeating: 0x63, count: chunkSize), for: afterOverflowTask)
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 1)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             // 2. Disable body buffering on openTasks[1] while still open frees its 800 KB budget.
             shouldCaptureBodiesBox.value = false
             interceptor.didReceive(data: Data(repeating: 0x64, count: 16), for: openTasks[1])
             await interceptor.drainForTesting()
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 15_200_000)
             shouldCaptureBodiesBox.value = true
 
             // 3. Chunk-2 backpressure (500 KB fits, then 400 KB exceeds 800 KB free) frees its 500 KB budget.
@@ -4783,12 +4737,13 @@
             interceptor.didReceive(data: Data(repeating: 0x65, count: 500_000), for: bpChunk2Task)
             interceptor.didReceive(data: Data(repeating: 0x66, count: 400_000), for: bpChunk2Task)
             await interceptor.drainForTesting()
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 15_200_000)
 
             let afterDisableBPTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/after-disable-bp")))
             interceptor.taskCreated(task: afterDisableBPTask, hasCompletionHandler: false)
-            interceptor.didReceive(data: makeTrackedChunk(0x67), for: afterDisableBPTask)
+            interceptor.didReceive(data: Data(repeating: 0x67, count: chunkSize), for: afterDisableBPTask)
             await interceptor.drainForTesting()
-            #expect(freedCount.value == 2)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 16_000_000)
 
             for task in openTasks {
                 interceptor.didComplete(task: task, error: nil)
@@ -4798,16 +4753,13 @@
             interceptor.didComplete(task: afterDisableBPTask, error: nil)
             await interceptor.drainForTesting()
 
-            do {
-                let afterOverflowRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-overflow" })
-                let bpChunk2Record = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/bp-chunk2" })
-                let afterDisableBPRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-disable-bp" })
-                #expect(afterOverflowRecord.responseBodyInput.copiedByteCount == chunkSize)
-                #expect(bpChunk2Record.responseBodyInput == .uncapturable)
-                #expect(afterDisableBPRecord.responseBodyInput.copiedByteCount == chunkSize)
-            }
-            enqueuedRecords.value = []
-            #expect(freedCount.value == 22)
+            let afterOverflowRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-overflow" })
+            let bpChunk2Record = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/bp-chunk2" })
+            let afterDisableBPRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-disable-bp" })
+            #expect(afterOverflowRecord.responseBodyInput.copiedByteCount == chunkSize)
+            #expect(bpChunk2Record.responseBodyInput == .uncapturable)
+            #expect(afterDisableBPRecord.responseBodyInput.copiedByteCount == chunkSize)
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 0)
         }
 
         @Test("Ineligible delegate tasks do not consume global chunk budget needed by eligible streams")
@@ -4890,22 +4842,15 @@
             interceptor.didComplete(task: blocker, error: nil)
             await waitUntil(timeout: 5) { queueBlockedGate.didEnter }
 
-            let ineligibleFreed = Counter()
             let staleChunkSize = 1_000_000
             for task in ineligibleTasks {
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: staleChunkSize, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x64, count: staleChunkSize)
-                let tracked = Data(bytesNoCopy: raw, count: staleChunkSize, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    ineligibleFreed.increment()
-                })
-                interceptor.didReceive(data: tracked, for: task)
+                interceptor.didReceive(data: Data(repeating: 0x64, count: staleChunkSize), for: task)
             }
 
             let eligiblePayload = Data("eligible-body".utf8)
             interceptor.didReceive(data: eligiblePayload, for: eligibleTask)
 
-            let freedWhileBlocked = ineligibleFreed.value
+            #expect(interceptor.activeDelegateBodyBytesForTesting == eligiblePayload.count)
 
             queueBlockedGate.release()
             await interceptor.drainForTesting()
@@ -4916,8 +4861,8 @@
             await interceptor.drainForTesting()
 
             let eligibleRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/eligible" })
-            #expect(freedWhileBlocked == 16)
             #expect(eligibleRecord.responseBodyInput == .data(eligiblePayload))
+            #expect(interceptor.activeDelegateBodyBytesForTesting == 0)
         }
 
         @Test("Delegate targeting sut1 leaves sut2 unblocked to finalize via grace interval")
@@ -4963,7 +4908,7 @@
             await settleAsyncCapture(sut2)
             #expect(networkRequests(from: snapshots2).contains { ($0["name"] as? String)?.hasSuffix("/shared-del-1") == true })
 
-            // Direct interceptor check verifying target-scoped delegate does not pin the task body.
+            // Direct interceptor check verifying target-scoped delegate does not retain the tracked task.
             let startState = PostHogSessionReplayNetworkCaptureState(
                 replayActive: true,
                 optedOut: false,
@@ -4985,35 +4930,31 @@
                 getSessionId: { _ in "s-8" },
                 forwardsDelegateCallbacks: { ($0 as? PostHogURLSessionDelegate)?.targets(sut2) == true }
             )
-            let weakBodyFreed = Counter()
             let directDelegate = CapturingSessionDelegate(postHog: sut1)
             let directSession = URLSession(configuration: .ephemeral, delegate: directDelegate, delegateQueue: nil)
             defer { directSession.finishTasksAndInvalidate() }
-            let directTask: URLSessionDataTask
-            do {
-                directTask = directSession.dataTask(with: URLRequest(url: server.url("/retained-check")))
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: 1024, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x42, count: 1024)
-                let body = Data(bytesNoCopy: raw, count: 1024, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    weakBodyFreed.increment()
-                })
-                interceptor2.taskCreated(task: directTask, session: directSession, uploadBody: .data(body), hasCompletionHandler: false)
-                await interceptor2.drainForTesting()
-            }
+            let directTask = directSession.dataTask(with: URLRequest(url: server.url("/retained-check")))
+            interceptor2.taskCreated(
+                task: directTask,
+                session: directSession,
+                uploadBody: .data(Data(repeating: 0x42, count: 1024)),
+                hasCompletionHandler: false
+            )
+            await interceptor2.drainForTesting()
+            #expect(interceptor2.trackedTaskCountForTesting == 1)
             directTask.resume()
             #expect(await directDelegate.waitForCompletion())
             let bumpTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/bump-c")))
             interceptor2.taskCompleted(task: bumpTask, responseData: nil, error: nil, isDownloadTask: false)
             await interceptor2.drainForTesting()
-            await waitUntil(timeout: 5) { weakBodyFreed.value == 1 }
+            await waitUntil(timeout: 5) { interceptor2.trackedTaskCountForTesting == 0 }
             await interceptor2.drainForTesting()
 
             let names1 = networkRequests(from: snapshots1).compactMap { $0["name"] as? String }
             let names2 = networkRequests(from: snapshots2).compactMap { $0["name"] as? String }
             #expect(names1.contains { $0.hasSuffix("/shared-del-1") })
             #expect(names2.contains { $0.hasSuffix("/shared-del-1") })
-            #expect(weakBodyFreed.value == 1)
+            #expect(interceptor2.trackedTaskCountForTesting == 0)
         }
 
         @Test("Delegate scoped to released sut1 does not broadcast to sut2 while nil-target delegate still broadcasts")
@@ -5525,8 +5466,7 @@
             let records = networkRequests(from: snapshots).filter { ($0["name"] as? String)?.hasSuffix("/task-delegate-override") == true }
             #expect(records.count == 1)
 
-            // Verify the request body Data is released directly (without handing the Data to URLSession.uploadTask,
-            // which retains its own upload buffer past task completion).
+            // Verify direct interceptor eviction removes the tracked task and its copied request body even after didReceive.
             let activeState = PostHogSessionReplayNetworkCaptureState(
                 replayActive: true,
                 explicitlyStopped: false,
@@ -5548,31 +5488,27 @@
                 getSessionId: { _ in "s-task-del" },
                 forwardsDelegateCallbacks: { ($0 as? PostHogURLSessionDelegate)?.targets(sut) == true }
             )
-            let bodyFreed = Counter()
             let directTaskDelegate = NonForwardingTaskDelegate()
-            let directTask: URLSessionDataTask = autoreleasepool {
-                let task = session.dataTask(with: URLRequest(url: server.url("/task-delegate-body")))
-                task.delegate = directTaskDelegate
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x41, count: 2048)
-                let body = Data(bytesNoCopy: raw, count: 2048, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    bodyFreed.increment()
-                })
-                bodyInterceptor.taskCreated(task: task, session: session, uploadBody: .data(body), hasCompletionHandler: false)
-                bodyInterceptor.taskResumed(task: task)
-                // didReceive on session.delegate must not re-enable expectsDelegateCompletion.
-                bodyInterceptor.didReceive(data: Data(#"{"chunk":true}"#.utf8), for: task)
-                return task
-            }
+            let directTask = session.dataTask(with: URLRequest(url: server.url("/task-delegate-body")))
+            directTask.delegate = directTaskDelegate
+            bodyInterceptor.taskCreated(
+                task: directTask,
+                session: session,
+                uploadBody: .data(Data(repeating: 0x41, count: 2048)),
+                hasCompletionHandler: false
+            )
+            bodyInterceptor.taskResumed(task: directTask)
+            // didReceive on session.delegate must not re-enable expectsDelegateCompletion.
+            bodyInterceptor.didReceive(data: Data(#"{"chunk":true}"#.utf8), for: directTask)
+            await bodyInterceptor.drainForTesting()
+            #expect(bodyInterceptor.trackedTaskCountForTesting == 1)
             directTask.resume()
             #expect(await directTaskDelegate.waitForCompletion())
             let bumpTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/bump-task-del")))
             bodyInterceptor.taskCompleted(task: bumpTask, responseData: nil, error: nil, isDownloadTask: false)
-            await waitUntil(timeout: 5) { bodyFreed.value == 1 }
+            await waitUntil(timeout: 5) { bodyInterceptor.trackedTaskCountForTesting == 0 }
             await bodyInterceptor.drainForTesting()
 
-            #expect(bodyFreed.value == 1)
             #expect(enqueuedCount.value == 1)
             #expect(bodyInterceptor.trackedTaskCountForTesting == 0)
         }
@@ -5617,7 +5553,7 @@
             let records = networkRequests(from: snapshots)
             #expect(records.allSatisfy { ($0["responseBody"] as? String)?.contains("must-not-capture") != true })
 
-            // Verify orphaned eviction releases the request body Data without calling finalize/enqueuePostCopy.
+            // Verify orphaned eviction removes the tracked task and its copied request body without calling finalize/enqueuePostCopy.
             let activeState = PostHogSessionReplayNetworkCaptureState(
                 replayActive: true,
                 explicitlyStopped: false,
@@ -5639,32 +5575,309 @@
                 getSessionId: { _ in "s-become-dl" },
                 forwardsDelegateCallbacks: { _ in true }
             )
-            let bodyFreed = Counter()
             let directDelegate = BecomeDownloadSessionDelegate(postHog: sut)
             let directSession = URLSession(configuration: .ephemeral, delegate: directDelegate, delegateQueue: nil)
             defer { directSession.finishTasksAndInvalidate() }
-            let directTask: URLSessionDataTask = autoreleasepool {
-                let task = directSession.dataTask(with: URLRequest(url: server.url("/become-download-body")))
-                let raw = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 1)
-                raw.initializeMemory(as: UInt8.self, repeating: 0x42, count: 2048)
-                let body = Data(bytesNoCopy: raw, count: 2048, deallocator: .custom { ptr, _ in
-                    ptr.deallocate()
-                    bodyFreed.increment()
-                })
-                bodyInterceptor.taskCreated(task: task, session: directSession, uploadBody: .data(body), hasCompletionHandler: false)
-                return task
-            }
+            let directTask = directSession.dataTask(with: URLRequest(url: server.url("/become-download-body")))
+            bodyInterceptor.taskCreated(
+                task: directTask,
+                session: directSession,
+                uploadBody: .data(Data(repeating: 0x42, count: 2048)),
+                hasCompletionHandler: false
+            )
+            await bodyInterceptor.drainForTesting()
+            #expect(bodyInterceptor.trackedTaskCountForTesting == 1)
             directTask.resume()
             #expect(await directDelegate.waitForDownloadAndCompletion())
             // Simulate the replacement download task completing (untracked key) triggering finishAll().
             let untrackedDownloadTask = directSession.downloadTask(with: URLRequest(url: server.url("/untracked-dl")))
             bodyInterceptor.didComplete(task: untrackedDownloadTask, error: nil)
-            await waitUntil(timeout: 3.5) { bodyFreed.value == 1 }
+            await waitUntil(timeout: 3.5) { bodyInterceptor.trackedTaskCountForTesting == 0 }
             await bodyInterceptor.drainForTesting()
 
-            #expect(bodyFreed.value == 1)
             #expect(enqueuedCount.value == 0)
             #expect(bodyInterceptor.trackedTaskCountForTesting == 0)
+        }
+
+        @Test("uploadTask with unowned bytesNoCopy freed in completion handler captures owned copy")
+        func uploadWithUnownedBytesNoCopyFreedInCompletionHandlerCapturesOwnedCopy() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/unowned-upload" {
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data(#"{"uploaded":true}"#.utf8)]
+                    )
+                }
+                return ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data(#"{"blocker":true}"#.utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let gate = CallbackGate()
+            defer { gate.release() }
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { req in
+                    if req.url.hasSuffix("/gate-blocker") {
+                        gate.waitWhileHeld()
+                    }
+                    return req
+                }
+            )
+            defer { sut.close() }
+
+            // Hold postCopyQueue on /gate-blocker so /unowned-upload is guaranteed to be
+            // cleaned/decoded only after the upload completion handler poisons and frees raw.
+            _ = try await performDataTask(URLRequest(url: server.url("/gate-blocker")))
+            await waitUntil(timeout: 5) { gate.didEnter }
+
+            let byteCount = 65_536
+            let reqPrefix = #"{"kind":"unowned-upload","pad":""#
+            let reqSuffix = #""}"#
+            let expectedPayload = reqPrefix + String(repeating: "a", count: byteCount - reqPrefix.utf8.count - reqSuffix.utf8.count) + reqSuffix
+            let expectedData = Data(expectedPayload.utf8)
+            #expect(expectedData.count == byteCount)
+
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 1)
+            expectedData.withUnsafeBytes { buffer in
+                if let base = buffer.baseAddress {
+                    raw.copyMemory(from: base, byteCount: byteCount)
+                }
+            }
+            let rawBox = ValueBox<UnsafeMutableRawPointer?>(raw)
+            defer {
+                if let ptr = rawBox.value {
+                    rawBox.value = nil
+                    ptr.deallocate()
+                }
+            }
+
+            let unownedBody = Data(bytesNoCopy: raw, count: byteCount, deallocator: .none)
+            var uploadRequest = URLRequest(url: server.url("/unowned-upload"))
+            uploadRequest.httpMethod = "POST"
+            uploadRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            let freedInCompletion = Counter()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let task = URLSession.shared.uploadTask(with: uploadRequest, from: unownedBody) { _, _, error in
+                    if let ptr = rawBox.value {
+                        rawBox.value = nil
+                        ptr.initializeMemory(as: UInt8.self, repeating: 0xFF, count: byteCount)
+                        ptr.deallocate()
+                        freedInCompletion.increment()
+                    }
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
+                }
+                task.resume()
+            }
+
+            #expect(freedInCompletion.value == 1)
+            // Ensure taskCompleted has enqueued the upload record onto postCopyQueue while gate is still held.
+            let interceptor = try #require(sut.sessionReplayNetworkPlugin().flatMap {
+                Mirror(reflecting: $0).descendant("_interceptor") as? URLSessionInterceptor
+            })
+            await interceptor.drainForTesting()
+
+            gate.release()
+            await settleAsyncCapture(sut)
+
+            let serverUpload = try #require(server.requests.first { $0.target == "/unowned-upload" })
+            #expect(serverUpload.body == expectedData)
+
+            let capturedUpload = try #require(
+                networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/unowned-upload") == true }
+            )
+            #expect(capturedUpload["requestBody"] as? String == expectedPayload)
+            #expect(capturedUpload["responseBody"] as? String == #"{"uploaded":true}"#)
+
+            // Direct prepareRequestBodyInput check: poison + deallocate immediately after hook returns.
+            let directReqRaw = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 1)
+            expectedData.withUnsafeBytes { buffer in
+                if let base = buffer.baseAddress {
+                    directReqRaw.copyMemory(from: base, byteCount: byteCount)
+                }
+            }
+            let unownedReq = Data(bytesNoCopy: directReqRaw, count: byteCount, deallocator: .none)
+            let preparedReq = URLSessionInterceptor.prepareRequestBodyInput(
+                request: uploadRequest,
+                uploadBody: .data(unownedReq),
+                url: uploadRequest.url,
+                captureBodies: true
+            )
+            directReqRaw.initializeMemory(as: UInt8.self, repeating: 0x00, count: byteCount)
+            directReqRaw.deallocate()
+
+            guard case let .data(copiedReq) = preparedReq else {
+                Issue.record("Expected .data from prepareRequestBodyInput, got \(preparedReq)")
+                return
+            }
+            #expect(copiedReq == expectedData)
+            #expect(String(data: copiedReq, encoding: .utf8) == expectedPayload)
+
+            // Direct prepareResponseBodyInput check: poison + deallocate immediately after hook returns.
+            let respPrefix = #"{"kind":"unowned-response","pad":""#
+            let respSuffix = #""}"#
+            let expectedRespPayload = respPrefix + String(repeating: "b", count: byteCount - respPrefix.utf8.count - respSuffix.utf8.count) + respSuffix
+            let expectedRespData = Data(expectedRespPayload.utf8)
+            #expect(expectedRespData.count == byteCount)
+
+            let directRespRaw = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 1)
+            expectedRespData.withUnsafeBytes { buffer in
+                if let base = buffer.baseAddress {
+                    directRespRaw.copyMemory(from: base, byteCount: byteCount)
+                }
+            }
+            let unownedResp = Data(bytesNoCopy: directRespRaw, count: byteCount, deallocator: .none)
+            let httpResponse = try #require(
+                HTTPURLResponse(
+                    url: server.url("/unowned-upload"),
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )
+            )
+            let preparedResp = URLSessionInterceptor.prepareResponseBodyInput(
+                data: unownedResp,
+                url: uploadRequest.url,
+                httpMethod: "POST",
+                response: httpResponse,
+                error: nil,
+                isDownloadTask: false,
+                captureBodies: true
+            )
+            directRespRaw.initializeMemory(as: UInt8.self, repeating: 0xFF, count: byteCount)
+            directRespRaw.deallocate()
+
+            #expect(preparedResp.sawBytes == true)
+            guard case let .data(copiedResp) = preparedResp.input else {
+                Issue.record("Expected .data from prepareResponseBodyInput, got \(preparedResp.input)")
+                return
+            }
+            #expect(copiedResp == expectedRespData)
+            #expect(String(data: copiedResp, encoding: .utf8) == expectedRespPayload)
+        }
+
+        private final class UnownedChunkForwardingDelegate: PostHogURLSessionDelegate {
+            private let targetPostHog: PostHogSDK
+            private let payload: Data
+            private let lock = NSLock()
+            private var forwarded = false
+            private var isCompleted = false
+            let poisonedAndFreedCount = Counter()
+
+            init(postHog: PostHogSDK, payload: Data) {
+                targetPostHog = postHog
+                self.payload = payload
+                super.init(postHog: postHog)
+            }
+
+            override func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive _: Data) {
+                let shouldForward = lock.withLock { () -> Bool in
+                    guard !forwarded else { return false }
+                    forwarded = true
+                    return true
+                }
+                guard shouldForward else { return }
+
+                let byteCount = payload.count
+                let raw = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 1)
+                payload.withUnsafeBytes { buffer in
+                    if let base = buffer.baseAddress {
+                        raw.copyMemory(from: base, byteCount: byteCount)
+                    }
+                }
+                let unownedChunk = Data(bytesNoCopy: raw, count: byteCount, deallocator: .none)
+                PostHogURLSessionDelegate.didReceive(data: unownedChunk, for: dataTask, postHog: targetPostHog)
+                raw.initializeMemory(as: UInt8.self, repeating: 0xFF, count: byteCount)
+                raw.deallocate()
+                poisonedAndFreedCount.increment()
+            }
+
+            override func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                super.urlSession(session, task: task, didCompleteWithError: error)
+                lock.withLock {
+                    isCompleted = true
+                }
+            }
+
+            func waitForCompletion(timeout: TimeInterval = 5) async -> Bool {
+                await waitUntil(timeout: timeout) {
+                    self.lock.withLock { self.isCompleted }
+                }
+                return lock.withLock { isCompleted }
+            }
+        }
+
+        @Test("PostHogURLSessionDelegate.didReceive with unowned bytesNoCopy captures owned copy before caller frees")
+        func delegateDidReceiveWithUnownedBytesNoCopyCapturesOwnedCopy() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/unowned-delegate" {
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data("x".utf8)],
+                        chunked: true
+                    )
+                }
+                return ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data(#"{"blocker":true}"#.utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let gate = CallbackGate()
+            defer { gate.release() }
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true,
+                maskCallback: { req in
+                    if req.url.hasSuffix("/delegate-gate-blocker") {
+                        gate.waitWhileHeld()
+                    }
+                    return req
+                }
+            )
+            defer { sut.close() }
+
+            // Hold postCopyQueue so /unowned-delegate is guaranteed to be cleaned/decoded
+            // only after didReceive has poisoned and freed the caller's raw buffer.
+            _ = try await performDataTask(URLRequest(url: server.url("/delegate-gate-blocker")))
+            await waitUntil(timeout: 5) { gate.didEnter }
+
+            let byteCount = 65_536
+            let prefix = #"{"kind":"unowned-delegate","pad":""#
+            let suffix = #""}"#
+            let expectedPayload = prefix + String(repeating: "d", count: byteCount - prefix.utf8.count - suffix.utf8.count) + suffix
+            let expectedData = Data(expectedPayload.utf8)
+            #expect(expectedData.count == byteCount)
+
+            let delegate = UnownedChunkForwardingDelegate(postHog: sut, payload: expectedData)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            session.dataTask(with: URLRequest(url: server.url("/unowned-delegate"))).resume()
+            #expect(await delegate.waitForCompletion())
+            #expect(delegate.poisonedAndFreedCount.value == 1)
+
+            let interceptor = try #require(sut.sessionReplayNetworkPlugin().flatMap {
+                Mirror(reflecting: $0).descendant("_interceptor") as? URLSessionInterceptor
+            })
+            await interceptor.drainForTesting()
+
+            gate.release()
+            await settleAsyncCapture(sut)
+
+            let captured = try #require(
+                networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/unowned-delegate") == true }
+            )
+            #expect(captured["responseBody"] as? String == expectedPayload)
         }
     }
 #endif

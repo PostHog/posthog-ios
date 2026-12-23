@@ -292,7 +292,7 @@
             guard !data.isEmpty else {
                 return .none
             }
-            return data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes ? .streamedTooLarge : .data(data)
+            return data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes ? .streamedTooLarge : .data(data.withUnsafeBytes { Data($0) })
         }
 
         private static func extractRequestBodyData(request: URLRequest?, uploadBody: URLSessionUploadBodySource) -> Data? {
@@ -376,7 +376,7 @@
             if data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
                 return (.streamedTooLarge, true)
             }
-            return (.data(data), true)
+            return (.data(data.withUnsafeBytes { Data($0) }), true)
         }
 
         // MARK: - Interception Flow
@@ -613,7 +613,7 @@
             guard reservation.shouldQueue else {
                 return
             }
-            let chunk: Data? = reservation.retainChunk ? data : nil
+            let chunk: Data? = reservation.retainChunk ? data.withUnsafeBytes { Data($0) } : nil
 
             queue.async { [weak self] in
                 guard let self else { return }
@@ -1145,6 +1145,10 @@
 
             var trackedTaskCountForTesting: Int {
                 tasksLock.withLock { samplesByTask.count }
+            }
+
+            var activeDelegateBodyBytesForTesting: Int {
+                tasksLock.withLock { activeDelegateBodyBytes }
             }
 
             func drainForTesting() async {

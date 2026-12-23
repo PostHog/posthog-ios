@@ -837,7 +837,6 @@
                 ) == .marker(PostHogNetworkPayloadCleaner.bodyTooLargeMarker)
             )
 
-            // Verify copiedByteCount only counts .data payloads.
             #expect(PostHogNetworkBodyInput.none.copiedByteCount == 0)
             #expect(PostHogNetworkBodyInput.deniedHost.copiedByteCount == 0)
             #expect(PostHogNetworkBodyInput.declaredTooLarge.copiedByteCount == 0)

@@ -9,6 +9,57 @@
     import Foundation
 
     class URLSessionInterceptor {
+        private enum DelegateResponseBodyState {
+            case buffering(Data?)
+            case disabled
+            case deniedHost
+            case declaredTooLarge
+            case overflowed
+
+            mutating func clearBuffer() {
+                if case .buffering = self {
+                    self = .buffering(nil)
+                }
+            }
+
+            mutating func recordChunk(
+                _ chunk: Data?,
+                deniedHost: Bool,
+                declaredTooLarge: Bool,
+                streamedTooLarge: Bool
+            ) {
+                switch self {
+                case .disabled, .deniedHost:
+                    return
+                case .declaredTooLarge, .overflowed:
+                    if deniedHost {
+                        self = .deniedHost
+                    }
+                case var .buffering(buffer):
+                    if deniedHost {
+                        self = .deniedHost
+                    } else if declaredTooLarge {
+                        self = .declaredTooLarge
+                    } else if streamedTooLarge {
+                        self = .overflowed
+                    } else if let chunk {
+                        let existingCount = buffer?.count ?? 0
+                        if existingCount + chunk.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
+                            self = .overflowed
+                        } else {
+                            self = .buffering(nil)
+                            if buffer == nil {
+                                buffer = chunk
+                            } else {
+                                buffer?.append(chunk)
+                            }
+                            self = .buffering(buffer)
+                        }
+                    }
+                }
+            }
+        }
+
         private final class TrackedSample {
             var sample: NetworkSample
             let startState: PostHogSessionReplayNetworkCaptureState
@@ -20,11 +71,7 @@
             var expectsDelegateCompletion: Bool
             let isDownloadTask: Bool
             var observedResponse: URLResponse?
-            var responseBodyBuffer: Data?
-            var responseBodyDeniedHost = false
-            var responseBodyDeclaredTooLarge = false
-            var responseBodyOverflowed = false
-            var responseBodyCaptureDisabled = false
+            var responseBodyState: DelegateResponseBodyState = .buffering(nil)
             var sawResponseBodyBytes = false
 
             init(
@@ -152,20 +199,20 @@
             if declaredLength == 0 || data.isEmpty && (declaredLength ?? 0) <= 0 {
                 return .none
             }
-            if isRequestBodyIneligible(rawHeaders: rawHeaders) {
+            let contentType = PostHogNetworkPayloadCleaner.contentType(from: rawHeaders)
+            if PostHogNetworkPayloadCleaner.isExcludedRequestContent(contentType: contentType, rawHeaders: rawHeaders) {
                 return .none
             }
-            if PostHogNetworkPayloadCleaner.deniedHostMarker(for: url) != nil {
+            if url?.host.map(PostHogNetworkPayloadCleaner.isHostDenied) == true {
                 return .deniedHost
             }
-            let maxBytes = PostHogNetworkPayloadCleaner.maxBodySizeBytes
-            if (declaredLength ?? 0) > Int64(maxBytes) {
+            if PostHogNetworkPayloadCleaner.isRequestBodyTooLarge(declaredLength: declaredLength, input: .none) {
                 return .declaredTooLarge
             }
             guard !data.isEmpty else {
                 return .none
             }
-            return data.count > maxBytes ? .streamedTooLarge : .data(data)
+            return data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes ? .streamedTooLarge : .data(data)
         }
 
         private static func extractRequestBodyData(request: URLRequest?, uploadBody: URLSessionUploadBodySource) -> Data? {
@@ -177,11 +224,6 @@
             case .none:
                 return request?.httpBodyStream != nil ? nil : (request?.httpBody ?? Data())
             }
-        }
-
-        private static func isRequestBodyIneligible(rawHeaders: [AnyHashable: Any]?) -> Bool {
-            PostHogNetworkPayloadCleaner.isBinaryContentType(PostHogNetworkPayloadCleaner.contentType(from: rawHeaders))
-                || PostHogNetworkPayloadCleaner.hasNonIdentityContentEncoding(rawHeaders)
         }
 
         // swiftlint:disable:next function_parameter_count
@@ -197,38 +239,41 @@
             guard captureBodies, !isDownloadTask, let httpResponse = response as? HTTPURLResponse else {
                 return (.none, false)
             }
-            if httpMethod?.uppercased() == "HEAD"
-                || PostHogNetworkPayloadCleaner.isResponseStatusBodyless(httpResponse.statusCode)
-            {
-                return (.none, false)
-            }
 
             let rawHeaders = httpResponse.allHeaderFields
             let declaredLength = PostHogNetworkPayloadCleaner.declaredContentLength(from: rawHeaders)
-            if declaredLength == 0 {
+            if PostHogNetworkPayloadCleaner.isBodylessResponse(
+                httpMethod: httpMethod,
+                statusCode: httpResponse.statusCode,
+                declaredLength: declaredLength
+            ) {
                 return (.none, false)
             }
 
             let contentType = PostHogNetworkPayloadCleaner.contentType(from: rawHeaders)
-            if PostHogNetworkPayloadCleaner.isBinaryContentType(contentType)
-                || PostHogNetworkPayloadCleaner.isEventStreamContentType(contentType)
-            {
+            if PostHogNetworkPayloadCleaner.isExcludedResponseContentType(contentType) {
                 return (.none, false)
             }
 
             let hasBytes = data != nil && data?.isEmpty == false
-            if error == nil && (declaredLength ?? 0) <= 0 && !hasBytes {
+            if PostHogNetworkPayloadCleaner.isEmptyCompletedResponse(
+                error: error,
+                declaredLength: declaredLength,
+                input: .none,
+                sawBodyBytes: hasBytes
+            ) {
                 return (.none, false)
             }
 
-            if PostHogNetworkPayloadCleaner.deniedHostMarker(for: url ?? httpResponse.url) != nil {
+            if (url ?? httpResponse.url)?.host.map(PostHogNetworkPayloadCleaner.isHostDenied) == true {
                 return (.deniedHost, hasBytes)
             }
 
-            let maxBytes = Int64(PostHogNetworkPayloadCleaner.maxBodySizeBytes)
-            if (declaredLength ?? -1) > maxBytes
-                || (declaredLength == nil && httpResponse.expectedContentLength > maxBytes)
-            {
+            if PostHogNetworkPayloadCleaner.isResponseBodyTooLarge(
+                declaredLength: declaredLength,
+                expectedLength: httpResponse.expectedContentLength,
+                input: .none
+            ) {
                 return (.declaredTooLarge, hasBytes)
             }
 
@@ -239,7 +284,7 @@
             guard let data, !data.isEmpty else {
                 return (.none, false)
             }
-            if Int64(data.count) > maxBytes {
+            if data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
                 return (.streamedTooLarge, true)
             }
             return (.data(data), true)
@@ -320,7 +365,6 @@
             }
         }
 
-        /// Notifies completion of a completion-handler `URLSessionTask`.
         func taskCompleted(
             task: URLSessionTask,
             responseData: Data?,
@@ -336,25 +380,11 @@
             else {
                 tasksLock.withLock {
                     if let removed = samplesByTask.removeValue(forKey: task) {
-                        removed.responseBodyBuffer = nil
+                        removed.responseBodyState.clearBuffer()
                     }
                 }
                 return
             }
-
-            let startedInactive = tasksLock.withLock {
-                samplesByTask[task].map { !$0.startState.replayActive } ?? false
-            }
-            let effectiveURL = task.originalRequest?.url ?? task.response?.url
-            let preparedResponse = Self.prepareResponseBodyInput(
-                data: responseData,
-                url: effectiveURL,
-                httpMethod: task.originalRequest?.httpMethod,
-                response: task.response,
-                error: error,
-                isDownloadTask: isDownloadTask,
-                captureBodies: !startedInactive && shouldCaptureBodies(currentState)
-            )
 
             queue.async { [weak self] in
                 guard let self else { return }
@@ -364,14 +394,27 @@
                 }
 
                 if let tracked {
-                    let responseInput = tracked.startState.replayActive ? preparedResponse.input : .none
-                    let sawBytes = tracked.startState.replayActive ? preparedResponse.sawBytes : false
+                    let preparedResponse: (input: PostHogNetworkBodyInput, sawBytes: Bool)
+                    if tracked.startState.replayActive {
+                        let effectiveURL = task.originalRequest?.url ?? task.response?.url
+                        preparedResponse = Self.prepareResponseBodyInput(
+                            data: responseData,
+                            url: effectiveURL,
+                            httpMethod: task.originalRequest?.httpMethod,
+                            response: task.response,
+                            error: error,
+                            isDownloadTask: isDownloadTask,
+                            captureBodies: self.shouldCaptureBodies(currentState)
+                        )
+                    } else {
+                        preparedResponse = (.none, false)
+                    }
                     self.finalize(
                         task: task,
                         tracked: tracked,
                         completionDate: completionDate,
-                        responseBodyInput: responseInput,
-                        sawResponseBodyBytes: sawBytes,
+                        responseBodyInput: preparedResponse.input,
+                        sawResponseBodyBytes: preparedResponse.sawBytes,
                         error: error
                     )
                 }
@@ -380,7 +423,6 @@
             }
         }
 
-        /// Appends a response chunk forwarded from a `URLSessionDataDelegate`.
         func didReceive(data: Data, for task: URLSessionTask) {
             guard !data.isEmpty else {
                 return
@@ -413,12 +455,14 @@
             let rawHeaders = httpResponse?.allHeaderFields
             let declaredLength = PostHogNetworkPayloadCleaner.declaredContentLength(from: rawHeaders)
             let contentType = PostHogNetworkPayloadCleaner.contentType(from: rawHeaders)
-            let isIneligible = task.originalRequest?.httpMethod?.uppercased() == "HEAD"
-                || (httpResponse.map { PostHogNetworkPayloadCleaner.isResponseStatusBodyless($0.statusCode) } ?? false)
-                || declaredLength == 0
-                || PostHogNetworkPayloadCleaner.isBinaryContentType(contentType)
-                || PostHogNetworkPayloadCleaner.isEventStreamContentType(contentType)
-            if isIneligible {
+            let isBodyless = httpResponse.map {
+                PostHogNetworkPayloadCleaner.isBodylessResponse(
+                    httpMethod: task.originalRequest?.httpMethod,
+                    statusCode: $0.statusCode,
+                    declaredLength: declaredLength
+                )
+            } ?? (task.originalRequest?.httpMethod?.uppercased() == "HEAD" || declaredLength == 0)
+            if isBodyless || PostHogNetworkPayloadCleaner.isExcludedResponseContentType(contentType) {
                 queue.async { [weak self] in
                     self?.recordDelegateResponseMetadata(currentResponse, for: task)
                 }
@@ -426,12 +470,14 @@
             }
 
             let effectiveURL = task.originalRequest?.url ?? currentResponse?.url
-            let isDeniedHost = PostHogNetworkPayloadCleaner.deniedHostMarker(for: effectiveURL) != nil
-            let maxBytes = Int64(PostHogNetworkPayloadCleaner.maxBodySizeBytes)
-            let expectedLength = httpResponse?.expectedContentLength ?? -1
+            let isDeniedHost = effectiveURL?.host.map(PostHogNetworkPayloadCleaner.isHostDenied) == true
             let declaredTooLarge = !isDeniedHost
-                && ((declaredLength ?? -1) > maxBytes || (declaredLength == nil && expectedLength > maxBytes))
-            let streamedTooLarge = !isDeniedHost && !declaredTooLarge && Int64(data.count) > maxBytes
+                && PostHogNetworkPayloadCleaner.isResponseBodyTooLarge(
+                    declaredLength: declaredLength,
+                    expectedLength: httpResponse?.expectedContentLength ?? -1,
+                    input: .none
+                )
+            let streamedTooLarge = !isDeniedHost && !declaredTooLarge && data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes
             let chunk: Data? = (isDeniedHost || declaredTooLarge || streamedTooLarge) ? nil : data
 
             queue.async { [weak self] in
@@ -447,7 +493,6 @@
             }
         }
 
-        /// Finalizes a delegate-based `URLSessionTask` when `urlSession(_:task:didCompleteWithError:)` runs.
         func didComplete(task: URLSessionTask, error: Error?) {
             let completionDate = now()
 
@@ -465,19 +510,14 @@
                     return
                 }
 
-                let bufferedData = tracked.responseBodyBuffer
-                let deniedHost = tracked.responseBodyDeniedHost
-                let declaredTooLarge = tracked.responseBodyDeclaredTooLarge
-                let overflowed = tracked.responseBodyOverflowed
-                let captureDisabledMidStream = tracked.responseBodyCaptureDisabled
-                let sawBytes = tracked.sawResponseBodyBytes
-                tracked.responseBodyBuffer = nil
+                let bodyState = tracked.responseBodyState
+                tracked.responseBodyState.clearBuffer()
 
                 guard let currentState = self.getCurrentState(),
                       currentState.remoteNetworkTimingEnabled,
                       currentState.replayActive,
                       !currentState.explicitlyStopped,
-                      Self.isGenerationValid(start: tracked.startState, current: currentState)
+                      currentState.matchesGeneration(of: tracked.startState)
                 else {
                     return
                 }
@@ -485,12 +525,7 @@
                 let resolvedResponse = Self.resolveDelegateResponseBodyInput(
                     task: task,
                     tracked: tracked,
-                    bufferedData: bufferedData,
-                    deniedHost: deniedHost,
-                    declaredTooLarge: declaredTooLarge,
-                    overflowed: overflowed,
-                    captureDisabledMidStream: captureDisabledMidStream,
-                    sawBytes: sawBytes,
+                    bodyState: bodyState,
                     canCaptureBodies: self.shouldCaptureBodies(currentState),
                     error: error
                 )
@@ -501,7 +536,8 @@
                     completionDate: completionDate,
                     responseBodyInput: resolvedResponse.input,
                     sawResponseBodyBytes: resolvedResponse.sawBytes,
-                    error: error
+                    error: error,
+                    currentState: currentState
                 )
 
                 self.finishAll()
@@ -510,72 +546,64 @@
 
         // MARK: - Private
 
-        // swiftlint:disable:next function_parameter_count
         private static func resolveDelegateResponseBodyInput(
             task: URLSessionTask,
             tracked: TrackedSample,
-            bufferedData: Data?,
-            deniedHost: Bool,
-            declaredTooLarge: Bool,
-            overflowed: Bool,
-            captureDisabledMidStream: Bool,
-            sawBytes: Bool,
+            bodyState: DelegateResponseBodyState,
             canCaptureBodies: Bool,
             error: Error?
         ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
             guard tracked.startState.replayActive,
                   !tracked.isDownloadTask,
-                  !captureDisabledMidStream,
                   canCaptureBodies
             else {
                 return (.none, false)
             }
-            if deniedHost {
-                return (.deniedHost, sawBytes)
-            }
-            if declaredTooLarge {
-                return (.declaredTooLarge, sawBytes)
-            }
-            if error != nil {
+            let sawBytes = tracked.sawResponseBodyBytes
+            switch bodyState {
+            case .disabled:
                 return (.none, false)
+            case .deniedHost:
+                return (.deniedHost, sawBytes)
+            case .declaredTooLarge:
+                return (.declaredTooLarge, sawBytes)
+            case .overflowed:
+                return error != nil ? (.none, false) : (.streamedTooLarge, true)
+            case let .buffering(bufferedData):
+                if error != nil {
+                    return (.none, false)
+                }
+                if let bufferedData, !bufferedData.isEmpty {
+                    return (.data(bufferedData), true)
+                }
+                if !sawBytes {
+                    let effectiveURL = tracked.requestURL ?? task.originalRequest?.url ?? task.response?.url ?? tracked.observedResponse?.url
+                    return prepareResponseBodyInput(
+                        data: nil,
+                        url: effectiveURL,
+                        httpMethod: task.originalRequest?.httpMethod,
+                        response: task.response ?? tracked.observedResponse,
+                        error: error,
+                        isDownloadTask: tracked.isDownloadTask,
+                        captureBodies: true
+                    )
+                }
+                return (.none, sawBytes)
             }
-            if overflowed {
-                return (.streamedTooLarge, true)
-            }
-            if let bufferedData, !bufferedData.isEmpty {
-                return (.data(bufferedData), true)
-            }
-            if !sawBytes {
-                let effectiveURL = tracked.requestURL ?? task.originalRequest?.url ?? task.response?.url ?? tracked.observedResponse?.url
-                return prepareResponseBodyInput(
-                    data: nil,
-                    url: effectiveURL,
-                    httpMethod: task.originalRequest?.httpMethod,
-                    response: task.response ?? tracked.observedResponse,
-                    error: error,
-                    isDownloadTask: tracked.isDownloadTask,
-                    captureBodies: true
-                )
-            }
-            return (.none, sawBytes)
         }
 
-        private static func isGenerationValid(
-            start: PostHogSessionReplayNetworkCaptureState,
-            current: PostHogSessionReplayNetworkCaptureState
-        ) -> Bool {
-            current.lifecycleGeneration == start.lifecycleGeneration
-                && current.stopGeneration == start.stopGeneration
-                && (!start.replayActive || current.replayActivationGeneration == start.replayActivationGeneration)
-        }
-
-        private func handleInactiveDelegateChunk(response: URLResponse?, for task: URLSessionTask) {
+        private func withDelegateTracked(
+            for task: URLSessionTask,
+            response: URLResponse?,
+            shouldEvict: (TrackedSample) -> Bool = { _ in false },
+            body: (TrackedSample) -> Void = { _ in }
+        ) {
             tasksLock.withLock {
                 guard let tracked = samplesByTask[task], !tracked.hasCompletionHandler else {
                     return
                 }
-                if tracked.startState.replayActive {
-                    tracked.responseBodyBuffer = nil
+                if shouldEvict(tracked) {
+                    tracked.responseBodyState.clearBuffer()
                     samplesByTask.removeValue(forKey: task)
                     return
                 }
@@ -583,39 +611,25 @@
                 if tracked.observedResponse == nil {
                     tracked.observedResponse = response
                 }
+                body(tracked)
             }
         }
 
+        private func handleInactiveDelegateChunk(response: URLResponse?, for task: URLSessionTask) {
+            withDelegateTracked(for: task, response: response, shouldEvict: { $0.startState.replayActive })
+        }
+
         private func disableResponseBodyBuffering(response: URLResponse?, for task: URLSessionTask) {
-            tasksLock.withLock {
-                guard let tracked = samplesByTask[task], !tracked.hasCompletionHandler else {
-                    return
-                }
-                tracked.expectsDelegateCompletion = true
-                if tracked.observedResponse == nil {
-                    tracked.observedResponse = response
-                }
+            withDelegateTracked(for: task, response: response) { tracked in
                 guard !tracked.isDownloadTask else {
                     return
                 }
-                tracked.responseBodyBuffer = nil
-                tracked.responseBodyDeniedHost = false
-                tracked.responseBodyDeclaredTooLarge = false
-                tracked.responseBodyOverflowed = false
-                tracked.responseBodyCaptureDisabled = true
+                tracked.responseBodyState = .disabled
             }
         }
 
         private func recordDelegateResponseMetadata(_ response: URLResponse?, for task: URLSessionTask) {
-            tasksLock.withLock {
-                guard let tracked = samplesByTask[task], !tracked.hasCompletionHandler else {
-                    return
-                }
-                tracked.expectsDelegateCompletion = true
-                if tracked.observedResponse == nil {
-                    tracked.observedResponse = response
-                }
-            }
+            withDelegateTracked(for: task, response: response)
         }
 
         // swiftlint:disable:next function_parameter_count
@@ -628,76 +642,26 @@
             streamedTooLarge: Bool,
             for task: URLSessionTask
         ) {
-            tasksLock.withLock {
-                guard let tracked = samplesByTask[task], !tracked.hasCompletionHandler else {
-                    return
+            withDelegateTracked(
+                for: task,
+                response: response,
+                shouldEvict: { !state.matchesGeneration(of: $0.startState) },
+                body: { tracked in
+                    guard tracked.startState.replayActive, !tracked.isDownloadTask else {
+                        return
+                    }
+                    if case .disabled = tracked.responseBodyState {
+                        return
+                    }
+                    tracked.sawResponseBodyBytes = true
+                    tracked.responseBodyState.recordChunk(
+                        chunk,
+                        deniedHost: deniedHost,
+                        declaredTooLarge: declaredTooLarge,
+                        streamedTooLarge: streamedTooLarge
+                    )
                 }
-                guard Self.isGenerationValid(start: tracked.startState, current: state) else {
-                    tracked.responseBodyBuffer = nil
-                    samplesByTask.removeValue(forKey: task)
-                    return
-                }
-                tracked.expectsDelegateCompletion = true
-                if tracked.observedResponse == nil {
-                    tracked.observedResponse = response
-                }
-                guard tracked.startState.replayActive,
-                      !tracked.isDownloadTask,
-                      !tracked.responseBodyCaptureDisabled
-                else {
-                    return
-                }
-
-                tracked.sawResponseBodyBytes = true
-                Self.recordChunkOnTracked(
-                    tracked,
-                    chunk: chunk,
-                    deniedHost: deniedHost,
-                    declaredTooLarge: declaredTooLarge,
-                    streamedTooLarge: streamedTooLarge
-                )
-            }
-        }
-
-        private static func recordChunkOnTracked(
-            _ tracked: TrackedSample,
-            chunk: Data?,
-            deniedHost: Bool,
-            declaredTooLarge: Bool,
-            streamedTooLarge: Bool
-        ) {
-            if deniedHost {
-                tracked.responseBodyBuffer = nil
-                tracked.responseBodyDeniedHost = true
-                return
-            }
-            if tracked.responseBodyDeniedHost {
-                return
-            }
-            if declaredTooLarge {
-                tracked.responseBodyBuffer = nil
-                tracked.responseBodyDeclaredTooLarge = true
-                return
-            }
-            if tracked.responseBodyDeclaredTooLarge || tracked.responseBodyOverflowed {
-                return
-            }
-            if streamedTooLarge {
-                tracked.responseBodyBuffer = nil
-                tracked.responseBodyOverflowed = true
-                return
-            }
-            guard let chunk else { return }
-            let existingCount = tracked.responseBodyBuffer?.count ?? 0
-            if existingCount + chunk.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
-                tracked.responseBodyBuffer = nil
-                tracked.responseBodyOverflowed = true
-                return
-            }
-            if tracked.responseBodyBuffer == nil {
-                tracked.responseBodyBuffer = Data()
-            }
-            tracked.responseBodyBuffer?.append(chunk)
+            )
         }
 
         // swiftlint:disable:next function_parameter_count
@@ -707,13 +671,14 @@
             completionDate: Date?,
             responseBodyInput: PostHogNetworkBodyInput,
             sawResponseBodyBytes: Bool,
-            error: Error?
+            error: Error?,
+            currentState: PostHogSessionReplayNetworkCaptureState? = nil
         ) {
-            guard let currentState = getCurrentState(),
-                  currentState.remoteNetworkTimingEnabled,
-                  currentState.replayActive,
-                  !currentState.explicitlyStopped,
-                  Self.isGenerationValid(start: tracked.startState, current: currentState),
+            guard let resolvedState = currentState ?? getCurrentState(),
+                  resolvedState.remoteNetworkTimingEnabled,
+                  resolvedState.replayActive,
+                  !resolvedState.explicitlyStopped,
+                  resolvedState.matchesGeneration(of: tracked.startState),
                   let request = task.originalRequest
             else {
                 return
@@ -777,7 +742,7 @@
             }
 
             for (task, tracked) in completedTasks {
-                tracked.responseBodyBuffer = nil
+                tracked.responseBodyState.clearBuffer()
                 finalize(
                     task: task,
                     tracked: tracked,
@@ -793,7 +758,7 @@
             tasksLock.withLock {
                 generation &+= 1
                 for tracked in samplesByTask.values {
-                    tracked.responseBodyBuffer = nil
+                    tracked.responseBodyState.clearBuffer()
                 }
                 samplesByTask.removeAll()
             }

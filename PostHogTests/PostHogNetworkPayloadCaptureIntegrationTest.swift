@@ -1409,7 +1409,6 @@
                     if request.url.hasSuffix("/drop") {
                         return nil
                     }
-                    // Mandatory redaction already ran before the callback.
                     #expect(request.responseHeaders?["set-cookie"] == "redacted")
                     // Default scrubber did not run because a custom callback is set.
                     #expect(request.responseBody == "{\"accessToken\":\"keep-for-callback\"}")
@@ -1446,7 +1445,6 @@
             }
             defer { HTTPStubs.removeAllStubs() }
 
-            // Timing-only path
             let (timingSut, timingSnapshots) = try makeSut()
             _ = try await performDataTask(URLRequest(url: targetURL))
             await waitUntil(timeout: 5) { !self.networkRequests(from: timingSnapshots).isEmpty }
@@ -1456,7 +1454,6 @@
             #expect(!serializedSnapshots(timingSnapshots).contains("frag-secret"))
             timingSut.close()
 
-            // Callback path
             let observedCallbackURL = ValueBox<String?>(nil)
             let (callbackSut, callbackSnapshots) = try makeSut(
                 captureNetworkHeaders: true,
@@ -1526,7 +1523,6 @@
             let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
             defer { sut.close() }
 
-            // Start an in-flight request, reset() before it finishes, then reload flags and send a post-reset request.
             let inFlightResetTask = Task {
                 try await self.performDataTask(URLRequest(url: server.url("/in-flight-reset")))
             }
@@ -1546,7 +1542,6 @@
             }
             await settleAsyncCapture(sut)
 
-            // Start an in-flight postHogData request, optOut() + optIn() before it finishes, then send a post-optIn request.
             let inFlightOptOutTask = Task {
                 try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/in-flight-optout")), postHog: sut)
             }

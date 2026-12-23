@@ -164,22 +164,16 @@
                 return false
             }
 
-            // When capturePerformance is a real JSON boolean, use it directly
-            if isTrue(capturePerformanceValue) {
+            // Short-circuit when capturePerformance is JSON true
+            if PostHogRemoteNetworkPayloadCapture.isTrue(capturePerformanceValue) {
                 return true
             }
             // When enabled, capturePerformance is an object, check network_timing key
             if let perfConfig = capturePerformanceValue as? [String: Any] {
-                return isTrue(perfConfig["network_timing"])
+                return PostHogRemoteNetworkPayloadCapture.isTrue(perfConfig["network_timing"])
             }
             // fallback to disabled
             return false
-        }
-
-        // `as? Bool` bridges a JSON `1` to true, so check the CFBoolean type.
-        private static func isTrue(_ value: Any?) -> Bool {
-            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
-            return number.boolValue
         }
 
         /// Mirrors the browser SDK's replay network capture filtering by ignoring

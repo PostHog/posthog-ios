@@ -27,7 +27,7 @@
         }
 
         // `as? Bool` bridges a JSON `1` to true, so check the CFBoolean type.
-        private static func isTrue(_ value: Any?) -> Bool {
+        static func isTrue(_ value: Any?) -> Bool {
             guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
             return number.boolValue
         }

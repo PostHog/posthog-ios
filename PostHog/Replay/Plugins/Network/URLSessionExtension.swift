@@ -1,6 +1,22 @@
 #if os(iOS)
     import Foundation
 
+    #if !SWIFT_PACKAGE || SessionReplay
+        private struct ManualCaptureStartContext {
+            let request: URLRequest?
+            let rawRequestHeaders: [AnyHashable: Any]?
+            let requestBodyInput: PostHogNetworkBodyInput
+            let requestBodyLength: Int64?
+            let isDownload: Bool
+            let sessionId: String?
+            let startedTimingEligible: Bool
+            let startState: PostHogSessionReplayNetworkCaptureState
+            let timestamp: Date
+            let start: UInt64
+            let postHog: PostHogSDK
+        }
+    #endif
+
     /// Convenience URLSession APIs that capture session replay network telemetry for manual requests.
     public extension URLSession {
         private func getMonotonicTimeInMilliseconds() -> UInt64 {
@@ -20,8 +36,7 @@
 
         private func executeRequest<Result>(
             request: URLRequest? = nil,
-            uploadBodyData: Data? = nil,
-            isFileUpload: Bool = false,
+            uploadBody: URLSessionUploadBodySource = .none,
             isDownload: Bool = false,
             action: () async throws -> (Result, URLResponse),
             postHog: PostHogSDK?
@@ -51,14 +66,6 @@
                     && startState.remoteRecordHeaders)
                     ? request?.allHTTPHeaderFields
                     : nil
-                let uploadBody: URLSessionUploadBodySource
-                if isFileUpload {
-                    uploadBody = .uncapturable
-                } else if let uploadBodyData {
-                    uploadBody = .data(uploadBodyData)
-                } else {
-                    uploadBody = .none
-                }
                 let requestBodyInput = URLSessionInterceptor.prepareRequestBodyInput(
                     request: request,
                     uploadBody: uploadBody,
@@ -67,50 +74,40 @@
                         && instance.config.sessionReplayConfig.captureNetworkBodies
                         && startState.remoteRecordBody
                 )
-                let requestBodyLength = URLSessionInterceptor.knownRequestBodySize(
+                let requestBodyLength = startedTimingEligible
+                    ? URLSessionInterceptor.knownRequestBodySize(request: request, uploadBody: uploadBody)
+                    : nil
+                let context = ManualCaptureStartContext(
                     request: request,
-                    uploadBody: uploadBody
+                    rawRequestHeaders: rawRequestHeaders,
+                    requestBodyInput: requestBodyInput,
+                    requestBodyLength: requestBodyLength,
+                    isDownload: isDownload,
+                    sessionId: sessionId,
+                    startedTimingEligible: startedTimingEligible,
+                    startState: startState,
+                    timestamp: timestamp,
+                    start: startMillis,
+                    postHog: instance
                 )
 
                 do {
                     let (result, response) = try await action()
-                    let endMillis = getMonotonicTimeInMilliseconds()
                     captureData(
-                        request: request,
-                        rawRequestHeaders: rawRequestHeaders,
-                        requestBodyInput: requestBodyInput,
-                        requestBodyLength: requestBodyLength,
+                        context: context,
                         response: response,
                         responseData: isDownload ? nil : (result as? Data),
-                        isDownload: isDownload,
                         error: nil,
-                        sessionId: sessionId,
-                        startedTimingEligible: startedTimingEligible,
-                        startState: startState,
-                        timestamp: timestamp,
-                        start: startMillis,
-                        end: endMillis,
-                        postHog: instance
+                        end: getMonotonicTimeInMilliseconds()
                     )
                     return (result, response)
                 } catch {
-                    let endMillis = getMonotonicTimeInMilliseconds()
                     captureData(
-                        request: request,
-                        rawRequestHeaders: rawRequestHeaders,
-                        requestBodyInput: requestBodyInput,
-                        requestBodyLength: requestBodyLength,
+                        context: context,
                         response: nil,
                         responseData: nil,
-                        isDownload: isDownload,
                         error: error,
-                        sessionId: sessionId,
-                        startedTimingEligible: startedTimingEligible,
-                        startState: startState,
-                        timestamp: timestamp,
-                        start: startMillis,
-                        end: endMillis,
-                        postHog: instance
+                        end: getMonotonicTimeInMilliseconds()
                     )
                     throw error
                 }
@@ -159,7 +156,7 @@
         ) async throws -> (Data, URLResponse) {
             try await executeRequest(
                 request: request,
-                isFileUpload: true,
+                uploadBody: .uncapturable,
                 action: { try await upload(for: request, fromFile: fileURL) },
                 postHog: postHog
             )
@@ -181,7 +178,7 @@
         ) async throws -> (Data, URLResponse) {
             try await executeRequest(
                 request: request,
-                uploadBodyData: bodyData,
+                uploadBody: .data(bodyData),
                 action: { try await upload(for: request, from: bodyData) },
                 postHog: postHog
             )
@@ -243,7 +240,7 @@
         ) async throws -> (Data, URLResponse) {
             try await executeRequest(
                 request: request,
-                isFileUpload: true,
+                uploadBody: .uncapturable,
                 action: { try await upload(for: request, fromFile: fileURL, delegate: delegate) },
                 postHog: postHog
             )
@@ -267,7 +264,7 @@
         ) async throws -> (Data, URLResponse) {
             try await executeRequest(
                 request: request,
-                uploadBodyData: bodyData,
+                uploadBody: .data(bodyData),
                 action: { try await upload(for: request, from: bodyData, delegate: delegate) },
                 postHog: postHog
             )
@@ -341,26 +338,16 @@
         // MARK: Private methods
 
         #if !SWIFT_PACKAGE || SessionReplay
-            // swiftlint:disable:next function_parameter_count
             private func captureData(
-                request: URLRequest?,
-                rawRequestHeaders: [AnyHashable: Any]?,
-                requestBodyInput: PostHogNetworkBodyInput,
-                requestBodyLength: Int64?,
+                context: ManualCaptureStartContext,
                 response: URLResponse?,
                 responseData: Data?,
-                isDownload: Bool,
                 error: Error?,
-                sessionId: String?,
-                startedTimingEligible: Bool,
-                startState: PostHogSessionReplayNetworkCaptureState,
-                timestamp: Date,
-                start: UInt64,
-                end: UInt64,
-                postHog instance: PostHogSDK
+                end: UInt64
             ) {
-                guard startedTimingEligible,
-                      let sessionId,
+                let instance = context.postHog
+                guard context.startedTimingEligible,
+                      let sessionId = context.sessionId,
                       instance.isSetUp,
                       !instance.isOptOut(),
                       instance.config.sessionReplayConfig.captureNetworkTelemetry
@@ -369,20 +356,17 @@
                 }
 
                 let endState = instance.sessionReplayNetworkCaptureState()
-                let activationMatches = !startState.replayActive || endState.replayActivationGeneration == startState.replayActivationGeneration
                 guard endState.remoteNetworkTimingEnabled,
                       endState.replayActive,
                       !endState.explicitlyStopped,
-                      endState.lifecycleGeneration == startState.lifecycleGeneration,
-                      endState.stopGeneration == startState.stopGeneration,
-                      activationMatches
+                      endState.matchesGeneration(of: context.startState)
                 else {
                     return
                 }
 
-                let effectiveURL = request?.url ?? response?.url
+                let effectiveURL = context.request?.url ?? response?.url
                 guard PostHogNetworkPayloadCleaner.isSupportedHTTPURL(effectiveURL),
-                      !PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request),
+                      !PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(context.request),
                       !PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
                           url: effectiveURL,
                           apiHost: instance.config.host,
@@ -392,31 +376,31 @@
                     return
                 }
 
-                let httpMethod = request?.httpMethod ?? "GET"
+                let httpMethod = context.request?.httpMethod ?? "GET"
                 let preparedResponse = URLSessionInterceptor.prepareResponseBodyInput(
                     data: responseData,
                     url: effectiveURL,
                     httpMethod: httpMethod,
                     response: response,
                     error: error,
-                    isDownloadTask: isDownload,
-                    captureBodies: startState.replayActive
+                    isDownloadTask: context.isDownload,
+                    captureBodies: context.startState.replayActive
                         && instance.config.sessionReplayConfig.captureNetworkBodies
                         && endState.remoteRecordBody
                 )
-                let duration = end >= start ? Int64(end - start) : 0
+                let duration = end >= context.start ? Int64(end - context.start) : 0
                 let urlString = effectiveURL?.absoluteString ?? ""
 
                 var sample = NetworkSample(
                     sessionId: sessionId,
-                    timeOrigin: timestamp,
+                    timeOrigin: context.timestamp,
                     url: urlString
                 )
                 sample.httpMethod = httpMethod
                 sample.initiatorType = "fetch"
                 sample.duration = duration
                 sample.decodedBodySize = URLSessionInterceptor.computeTransferSize(
-                    requestBodyLength: requestBodyLength,
+                    requestBodyLength: context.requestBodyLength,
                     httpMethod: httpMethod,
                     response: response,
                     error: error
@@ -429,10 +413,10 @@
                 instance.enqueueNetworkPostCopyRecord(
                     PostHogPendingNetworkRecord(
                         sample: sample,
-                        startState: startState,
+                        startState: context.startState,
                         requestURL: effectiveURL,
-                        rawRequestHeaders: rawRequestHeaders,
-                        requestBodyInput: requestBodyInput,
+                        rawRequestHeaders: context.rawRequestHeaders,
+                        requestBodyInput: context.requestBodyInput,
                         response: response,
                         responseBodyInput: preparedResponse.input,
                         sawResponseBodyBytes: preparedResponse.sawBytes,

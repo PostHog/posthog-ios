@@ -4382,8 +4382,48 @@ let maxRetryDelay = 30.0
             )
         }
 
+        struct ReplayNetworkInputs {
+            let isSetUp: Bool
+            let isOptOut: Bool
+            let isReplayActive: Bool
+            let remoteConfig: [String: Any]?
+        }
+
+        func snapshotReplayNetworkInputs() -> ReplayNetworkInputs {
+            struct LockedSnapshot {
+                let isSetUp: Bool
+                let isOptOut: Bool
+                let isReplayActive: Bool
+                let remoteConfig: PostHogRemoteConfig?
+            }
+            let snapshot = setupLock.withLock {
+                LockedSnapshot(
+                    isSetUp: enabled,
+                    isOptOut: enabled ? _config.optOut : true,
+                    isReplayActive: isSessionReplayActiveLocked(),
+                    remoteConfig: enabled ? _remoteConfig : nil
+                )
+            }
+            return ReplayNetworkInputs(
+                isSetUp: snapshot.isSetUp,
+                isOptOut: snapshot.isOptOut,
+                isReplayActive: snapshot.isReplayActive,
+                remoteConfig: snapshot.remoteConfig?.getRemoteConfig()
+            )
+        }
+
         private func isSessionReplayActiveLocked() -> Bool {
-            guard enabled, !_config.optOut, let replayIntegration = _replayIntegration, let remoteConfig = _remoteConfig else {
+            guard enabled, !_config.optOut else {
+                return false
+            }
+            return isSessionReplayActive(replayIntegration: _replayIntegration, remoteConfig: _remoteConfig)
+        }
+
+        private func isSessionReplayActive(
+            replayIntegration: PostHogReplayIntegration?,
+            remoteConfig: PostHogRemoteConfig?
+        ) -> Bool {
+            guard let replayIntegration, let remoteConfig else {
                 return false
             }
             return replayIntegration.isActive()
@@ -4435,13 +4475,7 @@ let maxRetryDelay = 30.0
                 return false
             }
 
-            guard let replayIntegration, let remoteConfig else {
-                return false
-            }
-
-            return replayIntegration.isActive()
-                && !sessionManager.getSessionId(readOnly: true).isNilOrEmpty
-                && remoteConfig.isSessionReplayFlagActive()
+            return isSessionReplayActive(replayIntegration: replayIntegration, remoteConfig: remoteConfig)
         }
     #endif
 

@@ -718,7 +718,6 @@
             #expect(fullRequests[0]["requestBody"] as? String == "{\"a\":1}")
             #expect(fullRequests[0]["responseBody"] as? String == "{\"ok\":true}")
 
-            // Turn off remote headers only -> strips headers, keeps bodies.
             try await reloadRemoteConfig(
                 on: sut,
                 host: host,
@@ -740,7 +739,6 @@
             #expect(noHeadersRequest["requestBody"] as? String == "{\"a\":1}")
             #expect(noHeadersRequest["responseBody"] as? String == "{\"ok\":true}")
 
-            // Turn off remote bodies only -> strips bodies, keeps headers.
             try await reloadRemoteConfig(
                 on: sut,
                 host: host,
@@ -762,7 +760,6 @@
             #expect(noBodiesRequest["requestBody"] == nil)
             #expect(noBodiesRequest["responseBody"] == nil)
 
-            // Stop -> rejected while stopped; restart -> rejected for stale generation.
             sut.stopSessionRecording()
             #expect(sut.captureWrapperReplayNetworkRecord(
                 sampleWrapperRequestItem(),
@@ -784,7 +781,6 @@
             ) == false)
 
             let restartedState = sut.sessionReplayNetworkCaptureState()
-            // Lifecycle change via reset() drops records from the earlier lifecycle generation.
             sut.reset()
             let afterResetState = sut.sessionReplayNetworkCaptureState()
             #expect(afterResetState.lifecycleGeneration == restartedState.lifecycleGeneration + 1)
@@ -797,7 +793,6 @@
                 startLifecycleGeneration: restartedState.lifecycleGeneration
             ) == false)
 
-            // Lifecycle change via optOut()/optIn() drops records from the earlier lifecycle generation.
             sut.optOut()
             sut.optIn()
             let afterConsentToggle = sut.sessionReplayNetworkCaptureState()

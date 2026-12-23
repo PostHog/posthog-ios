@@ -37,6 +37,7 @@ Read the checklist first, then the sections that apply to you.
 - [ ] An insight, cohort, or action uses `wireframe` in `$sdk_debug_replay_capture_mode` → [Review session replay](#review-session-replay)
 - [ ] You rely on a plain `UIViewController`'s `title` as the replay screen name → [Check replay screen names](#check-replay-screen-names)
 - [ ] Your code reads feature flag payloads and could get `nil` for a malformed one → [Check flag payloads](#check-flag-payloads)
+- [ ] You read `$active_feature_flags` on events, for example in `beforeSend`, a proxy, or a session replay trigger → [Check active feature flags](#check-active-feature-flags)
 - [ ] An insight, cohort, or action uses `version` or `build` on lifecycle events → [Update lifecycle filters](#update-lifecycle-filters)
 - [ ] A cohort, insight, or action matches `$locale`, which now includes the region → [Update locale filters](#update-locale-filters)
 - [ ] You set event properties to `NSNull()` or a `nil` optional → [Check null properties](#check-null-properties)
@@ -174,7 +175,7 @@ In 4.x.x the flag reads like this:
 - **`isFeatureEnabled(_:)`.** It returns `false`, with or without `defaultValue`. In 3.x.x it returned `true`.
 - **`enabled`.** It's `false` in `getFeatureFlagResult(_:)` and `getAllFeatureFlags()`. In 3.x.x it was `true`.
 - **`PostHogFeatureFlagsLoaded`.** It leaves the flag out of `flags` and `variants`.
-- **Captured events.** They don't send `$active_feature_flags`, which PostHog doesn't store. In 3.x.x, events listed the flag there.
+- **Captured events.** From 4.0.0 to 4.7.0, they leave the flag out of `$active_feature_flags`. In 3.x.x, events listed the flag there. From 4.7.1, events don't send `$active_feature_flags` at all (see [Check active feature flags](#check-active-feature-flags)).
 - **The variant.** `variant`, `getFeatureFlag(_:)`, and the event's `$feature/<key>` property still return `""`.
 
 ## During your upgrade
@@ -433,6 +434,14 @@ If your code relied on getting the raw string back, make the payload valid JSON 
 A cached bootstrapped string payload can read as `nil` until the next `/flags` response. That happens when an app's last 3.x.x launch cached the payload, got no `/flags` response afterwards, and no longer passes bootstrap values.
 
 For flags whose variant is an empty string, see [Rename empty variants](#rename-empty-variants).
+
+### Check active feature flags
+
+From 4.7.1, captured events don't send `$active_feature_flags`, which PostHog doesn't store. 4.0.0 to 4.7.0 send it, without flags whose variant is an empty string.
+
+Read `$feature/<key>` instead. Every event still has one for each loaded flag, with the flag's value.
+
+Session replay triggers check event property filters on the device. A filter on `$active_feature_flags` that uses "contains" no longer matches, and one that uses "doesn't contain" matches every event. Filter on `$feature/<key>` instead.
 
 ### Update lifecycle filters
 

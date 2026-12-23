@@ -58,6 +58,18 @@ import Foundation
         /// From iOS 27, when the app is built with Xcode 27 or later, MetricKit reports out-of-memory
         /// terminations with a stack trace whether or not this is enabled, and the SDK doesn't infer them.
         ///
+        /// Both kinds of report have the app's memory at the last memory warning, if there was one. These use
+        /// the same names as the Android SDK but iOS's own measures, so don't compare values across platforms:
+        /// - `$memory_footprint_bytes`: the app's memory footprint (`phys_footprint`), the figure the system
+        ///   compares against the app's memory limit. On Android it's the app's total PSS.
+        /// - `$memory_available_bytes`: how much more the app can allocate before reaching its limit
+        ///   (`os_proc_available_memory`). On Android it's the memory still available on the whole device.
+        /// - `$memory_pressure`: `warning` or `critical`, from the system's memory pressure events. A UIKit
+        ///   memory warning has no level of its own, so it keeps an earlier `critical` until pressure is
+        ///   back to normal.
+        /// - `$memory_pressure_events` and `$memory_pressure_at`: how many warnings the run got, and when the
+        ///   last one arrived.
+        ///
         /// Only works while exception autocapture is on: `autoCapture` must be `true`, and exception
         /// autocapture must not be turned off in your PostHog project settings. There's no separate project
         /// setting for this option. Only iOS and tvOS apps; it does nothing in app extensions or in iPhone

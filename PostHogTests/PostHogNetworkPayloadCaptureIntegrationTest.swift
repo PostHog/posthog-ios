@@ -335,6 +335,31 @@
 
         // MARK: - Delegate & Helpers
 
+        private final class TaggedSessionDelegate: PostHogURLSessionDelegate {
+            let tag: String
+            private let lock = NSLock()
+            private var isCompleted = false
+
+            init(tag: String) {
+                self.tag = tag
+                super.init()
+            }
+
+            override func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                super.urlSession(session, task: task, didCompleteWithError: error)
+                lock.withLock {
+                    isCompleted = true
+                }
+            }
+
+            func waitForCompletion(timeout: TimeInterval = 5) async -> Bool {
+                await waitUntil(timeout: timeout) {
+                    self.lock.withLock { self.isCompleted }
+                }
+                return lock.withLock { isCompleted }
+            }
+        }
+
         private final class CapturingSessionDelegate: PostHogURLSessionDelegate {
             private let lock = NSLock()
             var receivedData = Data()
@@ -1340,6 +1365,36 @@
         }
 
         // MARK: - 4. Delegate & Static Forwarding Hooks
+
+        @Test("PostHogURLSessionDelegate subclass with custom designated init calls super.init() cleanly")
+        func delegateSubclassCustomDesignatedInitForwardsCallbacks() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "application/json", "X-Tagged": "yes"],
+                    chunks: [Data("{\"tagged\":true}".utf8)]
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let delegate = TaggedSessionDelegate(tag: "custom-tag")
+            #expect(delegate.tag == "custom-tag")
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            let task = session.dataTask(with: URLRequest(url: server.url("/tagged-init")))
+            task.resume()
+            #expect(await delegate.waitForCompletion())
+
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+            await settleAsyncCapture(sut)
+
+            let recorded = try #require(networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/tagged-init") == true })
+            #expect((recorded["responseHeaders"] as? [String: String])?["x-tagged"] == "yes")
+            #expect(recorded["responseBody"] as? String == "{\"tagged\":true}")
+            #expect(recorded["duration"] != nil)
+        }
 
         @Test("PostHogURLSessionDelegate reassembles chunked response without double recording")
         func delegateSubclassReassemblesChunkedResponse() async throws {
@@ -2695,6 +2750,250 @@
             #expect(!serializedSnapshots(snapshots).contains("/slow-restarted"))
         }
 
+        @Test("Concurrent burst of 100 timing-only delegate requests records all 100 without hitting 32-record cap")
+        func concurrentTimingOnlyDelegateBurstRecordsAll100() async throws {
+            stub(condition: isHost("burst.example.test")) { _ in
+                HTTPStubsResponse(data: Data("{\"ok\":true}".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
+            }
+            let timingOnlyRemote: [String: Any] = [
+                "sessionRecording": [
+                    "endpoint": "/s/",
+                    "networkPayloadCapture": [
+                        "recordHeaders": false,
+                        "recordBody": false,
+                    ],
+                ],
+                "capturePerformance": [
+                    "network_timing": true,
+                ],
+            ]
+            let (sut, snapshots) = try makeSut(
+                remoteConfig: timingOnlyRemote,
+                captureNetworkHeaders: false,
+                captureNetworkBodies: false,
+                maskCallback: nil
+            )
+            defer { sut.close() }
+
+            let taskCount = 100
+            let lock = NSLock()
+            var heldCompletions: [(URLSessionTask, Error?)] = []
+
+            final class BurstDelegate: NSObject, URLSessionDataDelegate {
+                let onComplete: (URLSessionTask, Error?) -> Void
+
+                init(onComplete: @escaping (URLSessionTask, Error?) -> Void) {
+                    self.onComplete = onComplete
+                }
+
+                func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+                    PostHogURLSessionDelegate.didReceive(data: data, for: dataTask)
+                }
+
+                func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                    onComplete(task, error)
+                }
+            }
+
+            let delegate = BurstDelegate { task, error in
+                lock.withLock {
+                    heldCompletions.append((task, error))
+                }
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            for index in 1 ... taskCount {
+                let url = try #require(URL(string: "https://burst.example.test/req-\(index)"))
+                session.dataTask(with: URLRequest(url: url)).resume()
+            }
+
+            await waitUntil(timeout: 10) { lock.withLock { heldCompletions.count == taskCount } }
+
+            let completions = lock.withLock { heldCompletions }
+            #expect(completions.count == taskCount)
+
+            DispatchQueue.concurrentPerform(iterations: completions.count) { index in
+                let item = completions[index]
+                PostHogURLSessionDelegate.didComplete(task: item.0, error: item.1, postHog: sut)
+            }
+
+            await waitUntil(timeout: 10) { self.networkRequests(from: snapshots).count == taskCount }
+            await settleAsyncCapture(sut)
+
+            let recorded = networkRequests(from: snapshots)
+            #expect(recorded.count == taskCount)
+            #expect(recorded.allSatisfy { $0["requestHeaders"] == nil && $0["responseHeaders"] == nil && $0["requestBody"] == nil && $0["responseBody"] == nil })
+        }
+
+        @Test("Timing-only records bypass 32-record cap while cap is saturated by in-flight body records")
+        func timingOnlyRecordsBypass32RecordCapWhileCapSaturated() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target.hasPrefix("/timing-") {
+                    return ServerResponsePlan(statusCode: 204, reason: "No Content", headers: [:], chunks: [])
+                }
+                return ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data(#"{"ok":true}"#.utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: false,
+                captureNetworkBodies: true,
+                maskCallback: nil
+            )
+            defer { sut.close() }
+
+            let replayQueue = PostHogReplayIntegration.dispatchQueue
+            var isSuspended = true
+            replayQueue.suspend()
+            defer {
+                if isSuspended {
+                    replayQueue.resume()
+                }
+            }
+
+            for index in 1 ... 32 {
+                _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/body-\(index)")), postHog: sut)
+                await sut.drainNetworkPostCopyQueueForTesting()
+            }
+
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/body-overflow")), postHog: sut)
+            await sut.drainNetworkPostCopyQueueForTesting()
+
+            for index in 1 ... 40 {
+                _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/timing-\(index)")), postHog: sut)
+                await sut.drainNetworkPostCopyQueueForTesting()
+            }
+
+            isSuspended = false
+            replayQueue.resume()
+            await drainReplayQueue()
+
+            let recorded = networkRequests(from: snapshots)
+            let bodyRecords = recorded.filter { ($0["name"] as? String)?.contains("/body-") == true }
+            let timingRecords = recorded.filter { ($0["name"] as? String)?.contains("/timing-") == true }
+            #expect(bodyRecords.count == 32)
+            #expect(!recorded.contains { ($0["name"] as? String)?.hasSuffix("/body-overflow") == true })
+            #expect(timingRecords.count == 40)
+            #expect(timingRecords.allSatisfy { $0["requestHeaders"] == nil && $0["responseHeaders"] == nil && $0["requestBody"] == nil && $0["responseBody"] == nil })
+        }
+
+        @Test("Timing-only queue is bounded by high-water cap and headers-only records count toward 32-record cap")
+        func timingOnlyQueueBoundedByHighWaterCapAndHeadersCountToward32Cap() async throws {
+            let server = try LoopbackHTTPServer()
+            defer { server.stop() }
+
+            let gate1 = CallbackGate()
+            defer { gate1.release() }
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: true,
+                captureNetworkBodies: false,
+                maskCallback: { request in
+                    if request.url.hasSuffix("/timing-gate") {
+                        gate1.waitWhileHeld()
+                    }
+                    return request
+                }
+            )
+            defer { sut.close() }
+
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/timing-gate")), postHog: sut)
+            await waitUntil(timeout: 5) { gate1.didEnter }
+
+            sut.config.sessionReplayConfig.maskCapturedNetworkRequest = nil
+            sut.config.sessionReplayConfig.captureNetworkHeaders = false
+            sut.config.sessionReplayConfig.captureNetworkBodies = false
+
+            let startState = sut.sessionReplayNetworkCaptureState()
+            let sessionId = try #require(sut.sessionManager.getSessionId(readOnly: true))
+            let totalTiming = PostHogReplayNetworkLifecycle.maxPendingTimingRecords + 5
+            var acceptedTiming = 0
+            var rejectedTiming = 0
+            for index in 1 ... totalTiming {
+                let url = try #require(URL(string: "https://cap.example.test/timing-\(index)"))
+                let response = HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)
+                let record = PostHogPendingNetworkRecord(
+                    sample: NetworkSample(sessionId: sessionId, timeOrigin: Date(), url: url.absoluteString),
+                    startState: startState,
+                    requestURL: url,
+                    rawRequestHeaders: nil,
+                    requestContentType: nil,
+                    requestBodyInput: .none,
+                    response: response,
+                    responseBodyInput: .none,
+                    sawResponseBodyBytes: false,
+                    error: nil
+                )
+                if sut.enqueueNetworkPostCopyRecord(record) {
+                    acceptedTiming += 1
+                } else {
+                    rejectedTiming += 1
+                }
+            }
+            #expect(acceptedTiming == PostHogReplayNetworkLifecycle.maxPendingTimingRecords)
+            #expect(rejectedTiming == 5)
+
+            gate1.release()
+            await settleAsyncCapture(sut)
+
+            let timingPaths = networkRequests(from: snapshots)
+                .compactMap { ($0["name"] as? String).flatMap { URL(string: $0)?.path } }
+                .filter { $0.hasPrefix("/timing-") && $0 != "/timing-gate" }
+            #expect(timingPaths == (1 ... PostHogReplayNetworkLifecycle.maxPendingTimingRecords).map { "/timing-\($0)" })
+
+            let gate2 = CallbackGate()
+            defer { gate2.release() }
+            sut.config.sessionReplayConfig.maskCapturedNetworkRequest = { request in
+                if request.url.hasSuffix("/hdr-gate") {
+                    gate2.waitWhileHeld()
+                }
+                return request
+            }
+            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/hdr-gate")), postHog: sut)
+            await waitUntil(timeout: 5) { gate2.didEnter }
+
+            sut.config.sessionReplayConfig.maskCapturedNetworkRequest = nil
+            sut.config.sessionReplayConfig.captureNetworkHeaders = true
+            sut.config.sessionReplayConfig.captureNetworkBodies = false
+
+            var acceptedHeaders = 0
+            var rejectedHeaders = 0
+            for index in 1 ... 35 {
+                let url = try #require(URL(string: "https://cap.example.test/hdr-\(index)"))
+                let response = HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: ["X-Test": "1"])
+                let record = PostHogPendingNetworkRecord(
+                    sample: NetworkSample(sessionId: sessionId, timeOrigin: Date(), url: url.absoluteString),
+                    startState: startState,
+                    requestURL: url,
+                    rawRequestHeaders: ["Accept": "application/json"],
+                    requestContentType: nil,
+                    requestBodyInput: .none,
+                    response: response,
+                    responseBodyInput: .none,
+                    sawResponseBodyBytes: false,
+                    error: nil
+                )
+                if sut.enqueueNetworkPostCopyRecord(record) {
+                    acceptedHeaders += 1
+                } else {
+                    rejectedHeaders += 1
+                }
+            }
+            #expect(acceptedHeaders == PostHogReplayNetworkLifecycle.maxPendingRecords - 1)
+            #expect(rejectedHeaders == 4)
+
+            gate2.release()
+            await settleAsyncCapture(sut)
+
+            let headerPaths = networkRequests(from: snapshots)
+                .compactMap { ($0["name"] as? String).flatMap { URL(string: $0)?.path } }
+                .filter { $0.hasPrefix("/hdr-") && $0 != "/hdr-gate" }
+            #expect(headerPaths == (1 ... (PostHogReplayNetworkLifecycle.maxPendingRecords - 1)).map { "/hdr-\($0)" })
+        }
+
         @Test("Pending post-copy queue enforces 32-record cap without blocking app requests")
         func postCopyQueueRecordCountCap() async throws {
             let server = try LoopbackHTTPServer()
@@ -3462,9 +3761,10 @@
 
             configGate.release()
             await waitUntil(timeout: 5) { sut.remoteConfig?.hasFetchedRemoteConfig == true && !integration.isBuffering }
-            await drainReplayQueue()
+            await settleAsyncCapture(sut)
 
             replayQueue.flush()
+            await waitUntil(timeout: 2) { replayQueue.depth == 0 }
             await waitUntil(timeout: 0.5) { !uploadedSnapshots.value.isEmpty }
             let uploadedContainsPayload = uploadedSnapshots.value.contains { $0.contains("omit15") || $0.contains("/p15o") }
             // Only the timing-only /config response itself may enter the queue after the opening buffer is discarded.
@@ -3556,9 +3856,10 @@
 
             configGate.release()
             await waitUntil(timeout: 5) { sut.remoteConfig?.hasFetchedRemoteConfig == true && !integration.isBuffering }
-            await drainReplayQueue()
+            await settleAsyncCapture(sut)
 
             replayQueue.flush()
+            await waitUntil(timeout: 2) { replayQueue.depth == 0 }
             await waitUntil(timeout: 0.5) { !uploadedSnapshots.value.isEmpty }
             let uploadedContainsPayload = uploadedSnapshots.value.contains {
                 $0.contains("hdr-leak-wrap")
@@ -3845,6 +4146,7 @@
                 startHeadersDisableGeneration: headersStart.headersDisableGeneration,
                 startBodyDisableGeneration: headersStart.bodyDisableGeneration
             ))
+            await drainReplayQueue()
 
             // Case B: toggle recordBody true -> false -> true; body stripped, headers kept.
             let bodyStart = sut.sessionReplayNetworkCaptureState()
@@ -3869,6 +4171,7 @@
                 startHeadersDisableGeneration: bodyStart.headersDisableGeneration,
                 startBodyDisableGeneration: bodyStart.bodyDisableGeneration
             ))
+            await drainReplayQueue()
 
             // Case C: omitting disable generations preserves backward compatibility when current flags are true.
             #expect(sut.captureWrapperReplayNetworkRecord(
@@ -4305,6 +4608,206 @@
             #expect(overflowRecord.responseBodyInput == .uncapturable)
             enqueuedRecords.value = []
             #expect(freedCount.value == taskCount)
+        }
+
+        @Test("Open delegate task buffers retain global 16 MB cap after queue drains until tasks complete")
+        func openDelegateTaskBuffersRespectGlobal16MBCapUntilFinalized() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "text/plain"],
+                    chunks: [Data("init".utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let enqueuedRecords = ValueBox<[PostHogPendingNetworkRecord]>([])
+            let startState = PostHogSessionReplayNetworkCaptureState(
+                replayActive: true,
+                optedOut: false,
+                explicitlyStopped: false,
+                replayActivationGeneration: 1,
+                stopGeneration: 0,
+                lifecycleGeneration: 0,
+                remoteNetworkTimingEnabled: true,
+                remoteRecordHeaders: true,
+                remoteRecordBody: true
+            )
+
+            let interceptor = URLSessionInterceptor(
+                getStartState: { startState },
+                getCurrentState: { startState },
+                shouldCaptureHeaders: { _ in true },
+                shouldCaptureBodies: { _ in true },
+                shouldCaptureRequest: { _ in true },
+                enqueuePostCopy: { record in
+                    var list = enqueuedRecords.value
+                    list.append(record)
+                    enqueuedRecords.value = list
+                },
+                getSessionId: { _ in "session-open-global" }
+            )
+
+            let chunkSize = 800_000
+            let freedCount = Counter()
+            func makeTrackedChunk(_ byte: UInt8) -> Data {
+                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
+                raw.initializeMemory(as: UInt8.self, repeating: byte, count: chunkSize)
+                return Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
+                    ptr.deallocate()
+                    freedCount.increment()
+                })
+            }
+
+            let openTasks = (1 ... 20).map {
+                URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-\($0)")))
+            }
+            for task in openTasks {
+                interceptor.taskCreated(task: task, hasCompletionHandler: false)
+                interceptor.didReceive(data: makeTrackedChunk(0x61), for: task)
+            }
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 0)
+
+            let task21 = URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-21")))
+            interceptor.taskCreated(task: task21, hasCompletionHandler: false)
+            interceptor.didReceive(data: makeTrackedChunk(0x62), for: task21)
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 1)
+
+            interceptor.didComplete(task: openTasks[0], error: nil)
+            await interceptor.drainForTesting()
+
+            let task22 = URLSession.shared.dataTask(with: URLRequest(url: server.url("/open-22")))
+            interceptor.taskCreated(task: task22, hasCompletionHandler: false)
+            interceptor.didReceive(data: makeTrackedChunk(0x63), for: task22)
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 1)
+
+            for task in openTasks.dropFirst() {
+                interceptor.didComplete(task: task, error: nil)
+            }
+            interceptor.didComplete(task: task21, error: nil)
+            interceptor.didComplete(task: task22, error: nil)
+            await interceptor.drainForTesting()
+
+            do {
+                let record1 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-1" })
+                let record21 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-21" })
+                let record22 = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/open-22" })
+                #expect(record1.responseBodyInput.copiedByteCount == chunkSize)
+                #expect(record21.responseBodyInput == .uncapturable)
+                #expect(record22.responseBodyInput.copiedByteCount == chunkSize)
+            }
+            enqueuedRecords.value = []
+            #expect(freedCount.value == 22)
+        }
+
+        @Test("Non-completion delegate transitions (overflow, disable, chunk-2 backpressure) release global budget")
+        func nonCompletionTransitionsReleaseGlobalDelegateBudget() async throws {
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "text/plain"],
+                    chunks: [Data("init".utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let enqueuedRecords = ValueBox<[PostHogPendingNetworkRecord]>([])
+            let shouldCaptureBodiesBox = ValueBox(true)
+            let startState = PostHogSessionReplayNetworkCaptureState(
+                replayActive: true,
+                optedOut: false,
+                explicitlyStopped: false,
+                replayActivationGeneration: 1,
+                stopGeneration: 0,
+                lifecycleGeneration: 0,
+                remoteNetworkTimingEnabled: true,
+                remoteRecordHeaders: true,
+                remoteRecordBody: true
+            )
+
+            let interceptor = URLSessionInterceptor(
+                getStartState: { startState },
+                getCurrentState: { startState },
+                shouldCaptureHeaders: { _ in true },
+                shouldCaptureBodies: { _ in shouldCaptureBodiesBox.value },
+                shouldCaptureRequest: { _ in true },
+                enqueuePostCopy: { record in
+                    var list = enqueuedRecords.value
+                    list.append(record)
+                    enqueuedRecords.value = list
+                },
+                getSessionId: { _ in "session-non-completion-budget" }
+            )
+
+            let chunkSize = 800_000
+            let freedCount = Counter()
+            func makeTrackedChunk(_ byte: UInt8) -> Data {
+                let raw = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 1)
+                raw.initializeMemory(as: UInt8.self, repeating: byte, count: chunkSize)
+                return Data(bytesNoCopy: raw, count: chunkSize, deallocator: .custom { ptr, _ in
+                    ptr.deallocate()
+                    freedCount.increment()
+                })
+            }
+
+            let openTasks = (1 ... 20).map {
+                URLSession.shared.dataTask(with: URLRequest(url: server.url("/nc-open-\($0)")))
+            }
+            for task in openTasks {
+                interceptor.taskCreated(task: task, hasCompletionHandler: false)
+                interceptor.didReceive(data: makeTrackedChunk(0x61), for: task)
+            }
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 0)
+
+            // 1. Overflow openTasks[0] (> 1 MB) while still open frees its 800 KB budget.
+            interceptor.didReceive(data: Data(repeating: 0x62, count: 300_000), for: openTasks[0])
+            await interceptor.drainForTesting()
+
+            let afterOverflowTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/after-overflow")))
+            interceptor.taskCreated(task: afterOverflowTask, hasCompletionHandler: false)
+            interceptor.didReceive(data: makeTrackedChunk(0x63), for: afterOverflowTask)
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 1)
+
+            // 2. Disable body buffering on openTasks[1] while still open frees its 800 KB budget.
+            shouldCaptureBodiesBox.value = false
+            interceptor.didReceive(data: Data(repeating: 0x64, count: 16), for: openTasks[1])
+            await interceptor.drainForTesting()
+            shouldCaptureBodiesBox.value = true
+
+            // 3. Chunk-2 backpressure (500 KB fits, then 400 KB exceeds 800 KB free) frees its 500 KB budget.
+            let bpChunk2Task = URLSession.shared.dataTask(with: URLRequest(url: server.url("/bp-chunk2")))
+            interceptor.taskCreated(task: bpChunk2Task, hasCompletionHandler: false)
+            interceptor.didReceive(data: Data(repeating: 0x65, count: 500_000), for: bpChunk2Task)
+            interceptor.didReceive(data: Data(repeating: 0x66, count: 400_000), for: bpChunk2Task)
+            await interceptor.drainForTesting()
+
+            let afterDisableBPTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/after-disable-bp")))
+            interceptor.taskCreated(task: afterDisableBPTask, hasCompletionHandler: false)
+            interceptor.didReceive(data: makeTrackedChunk(0x67), for: afterDisableBPTask)
+            await interceptor.drainForTesting()
+            #expect(freedCount.value == 2)
+
+            for task in openTasks {
+                interceptor.didComplete(task: task, error: nil)
+            }
+            interceptor.didComplete(task: afterOverflowTask, error: nil)
+            interceptor.didComplete(task: bpChunk2Task, error: nil)
+            interceptor.didComplete(task: afterDisableBPTask, error: nil)
+            await interceptor.drainForTesting()
+
+            do {
+                let afterOverflowRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-overflow" })
+                let bpChunk2Record = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/bp-chunk2" })
+                let afterDisableBPRecord = try #require(enqueuedRecords.value.first { $0.requestURL?.path == "/after-disable-bp" })
+                #expect(afterOverflowRecord.responseBodyInput.copiedByteCount == chunkSize)
+                #expect(bpChunk2Record.responseBodyInput == .uncapturable)
+                #expect(afterDisableBPRecord.responseBodyInput.copiedByteCount == chunkSize)
+            }
+            enqueuedRecords.value = []
+            #expect(freedCount.value == 22)
         }
 
         @Test("Ineligible delegate tasks do not consume global chunk budget needed by eligible streams")

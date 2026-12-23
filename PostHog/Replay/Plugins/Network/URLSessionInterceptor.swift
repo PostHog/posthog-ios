@@ -144,6 +144,7 @@
 
         private struct DelegateByteReservation {
             var bytes = 0
+            var heldGlobalBytes = 0
             var overflowed = false
             var backpressureDropped = false
         }
@@ -153,17 +154,15 @@
             let retainChunk: Bool
             let streamedTooLarge: Bool
             let backpressureDropped: Bool
-            let reservedBytes: Int
-            let generation: UInt64
 
-            static let skip = ChunkReservation(
-                shouldQueue: false,
-                retainChunk: false,
-                streamedTooLarge: false,
-                backpressureDropped: false,
-                reservedBytes: 0,
-                generation: 0
-            )
+            init(shouldQueue: Bool, retainChunk: Bool, streamedTooLarge: Bool = false, backpressureDropped: Bool = false) {
+                self.shouldQueue = shouldQueue
+                self.retainChunk = retainChunk
+                self.streamedTooLarge = streamedTooLarge
+                self.backpressureDropped = backpressureDropped
+            }
+
+            static let skip = ChunkReservation(shouldQueue: false, retainChunk: false)
         }
 
         private static let unwrappedCompletionGraceInterval: TimeInterval = 0.5
@@ -184,7 +183,7 @@
         private var samplesByTask: [URLSessionTask: TrackedSample] = [:]
         private var pendingDelegateCreationTasks: [URLSessionTask: Int] = [:]
         private var reservedDelegateBytesByTask: [URLSessionTask: DelegateByteReservation] = [:]
-        private var pendingQueuedChunkBytes = 0
+        private var activeDelegateBodyBytes = 0
         private var deferredFinishWorkItem: DispatchWorkItem?
         private var deferredFinishFireDate: Date?
         private var deferredFinishToken: UInt64 = 0
@@ -525,7 +524,7 @@
                 guard let self else { return }
 
                 let tracked = self.tasksLock.withLock { () -> TrackedSample? in
-                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
+                    self.removeTaskByteReservationLocked(for: task)
                     return self.samplesByTask.removeValue(forKey: task)
                 }
 
@@ -618,7 +617,6 @@
 
             queue.async { [weak self] in
                 guard let self else { return }
-                self.releaseQueuedChunkBytes(reservation.reservedBytes, generation: reservation.generation)
                 self.appendResponseBodyChunk(
                     chunk,
                     response: currentResponse,
@@ -648,66 +646,32 @@
                     return .skip
                 }
                 if deniedHost || declaredTooLarge {
-                    return ChunkReservation(
-                        shouldQueue: true,
-                        retainChunk: false,
-                        streamedTooLarge: false,
-                        backpressureDropped: false,
-                        reservedBytes: 0,
-                        generation: generation
-                    )
+                    return ChunkReservation(shouldQueue: true, retainChunk: false)
                 }
                 if let existing, let terminal = existingTaskReservationLocked(existing, state: state) {
                     return terminal
                 }
                 var byteState = reservedDelegateBytesByTask[task] ?? DelegateByteReservation()
                 if byteState.overflowed {
-                    return ChunkReservation(
-                        shouldQueue: true,
-                        retainChunk: false,
-                        streamedTooLarge: true,
-                        backpressureDropped: false,
-                        reservedBytes: 0,
-                        generation: generation
-                    )
+                    return ChunkReservation(shouldQueue: true, retainChunk: false, streamedTooLarge: true)
                 }
                 if dataSize > PostHogNetworkPayloadCleaner.maxBodySizeBytes - byteState.bytes {
                     byteState.overflowed = true
                     reservedDelegateBytesByTask[task] = byteState
-                    return ChunkReservation(
-                        shouldQueue: true,
-                        retainChunk: false,
-                        streamedTooLarge: true,
-                        backpressureDropped: false,
-                        reservedBytes: 0,
-                        generation: generation
-                    )
+                    return ChunkReservation(shouldQueue: true, retainChunk: false, streamedTooLarge: true)
                 }
                 byteState.bytes += dataSize
                 if byteState.backpressureDropped
-                    || dataSize > PostHogReplayNetworkLifecycle.maxPendingBodyBytes - pendingQueuedChunkBytes
+                    || dataSize > PostHogReplayNetworkLifecycle.maxPendingBodyBytes - activeDelegateBodyBytes
                 {
                     byteState.backpressureDropped = true
                     reservedDelegateBytesByTask[task] = byteState
-                    return ChunkReservation(
-                        shouldQueue: true,
-                        retainChunk: false,
-                        streamedTooLarge: false,
-                        backpressureDropped: true,
-                        reservedBytes: 0,
-                        generation: generation
-                    )
+                    return ChunkReservation(shouldQueue: true, retainChunk: false, backpressureDropped: true)
                 }
+                byteState.heldGlobalBytes += dataSize
                 reservedDelegateBytesByTask[task] = byteState
-                pendingQueuedChunkBytes += dataSize
-                return ChunkReservation(
-                    shouldQueue: true,
-                    retainChunk: true,
-                    streamedTooLarge: false,
-                    backpressureDropped: false,
-                    reservedBytes: dataSize,
-                    generation: generation
-                )
+                activeDelegateBodyBytes += dataSize
+                return ChunkReservation(shouldQueue: true, retainChunk: true)
             }
         }
 
@@ -719,45 +683,33 @@
                 || !state.allowsBodies(from: existing.startState)
                 || existing.isDownloadTask
             {
-                return ChunkReservation(
-                    shouldQueue: true,
-                    retainChunk: false,
-                    streamedTooLarge: false,
-                    backpressureDropped: false,
-                    reservedBytes: 0,
-                    generation: generation
-                )
+                return ChunkReservation(shouldQueue: true, retainChunk: false)
             }
             switch existing.responseBodyState {
             case .disabled, .deniedHost, .declaredTooLarge:
-                return ChunkReservation(
-                    shouldQueue: true,
-                    retainChunk: false,
-                    streamedTooLarge: false,
-                    backpressureDropped: false,
-                    reservedBytes: 0,
-                    generation: generation
-                )
+                return ChunkReservation(shouldQueue: true, retainChunk: false)
             case .overflowed:
-                return ChunkReservation(
-                    shouldQueue: true,
-                    retainChunk: false,
-                    streamedTooLarge: true,
-                    backpressureDropped: false,
-                    reservedBytes: 0,
-                    generation: generation
-                )
+                return ChunkReservation(shouldQueue: true, retainChunk: false, streamedTooLarge: true)
             case .buffering, .backpressureDropped:
                 return nil
             }
         }
 
-        private func releaseQueuedChunkBytes(_ reservedBytes: Int, generation reservationGeneration: UInt64) {
-            guard reservedBytes > 0 else { return }
-            tasksLock.withLock {
-                if generation == reservationGeneration {
-                    pendingQueuedChunkBytes = max(0, pendingQueuedChunkBytes - reservedBytes)
-                }
+        private func releaseTaskReservedBytesLocked(for task: URLSessionTask) {
+            guard var byteState = reservedDelegateBytesByTask[task], byteState.heldGlobalBytes > 0 else {
+                return
+            }
+            activeDelegateBodyBytes = max(0, activeDelegateBodyBytes - byteState.heldGlobalBytes)
+            byteState.heldGlobalBytes = 0
+            reservedDelegateBytesByTask[task] = byteState
+        }
+
+        private func removeTaskByteReservationLocked(for task: URLSessionTask) {
+            guard let byteState = reservedDelegateBytesByTask.removeValue(forKey: task) else {
+                return
+            }
+            if byteState.heldGlobalBytes > 0 {
+                activeDelegateBodyBytes = max(0, activeDelegateBodyBytes - byteState.heldGlobalBytes)
             }
         }
 
@@ -771,7 +723,7 @@
                     guard let existing = self.samplesByTask[task], !existing.hasCompletionHandler else {
                         return nil
                     }
-                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
+                    self.removeTaskByteReservationLocked(for: task)
                     return self.samplesByTask.removeValue(forKey: task)
                 }
 
@@ -910,7 +862,7 @@
                 }
                 if shouldEvict(tracked) {
                     tracked.responseBodyState.clearBuffer()
-                    reservedDelegateBytesByTask.removeValue(forKey: task)
+                    removeTaskByteReservationLocked(for: task)
                     samplesByTask.removeValue(forKey: task)
                     return
                 }
@@ -926,12 +878,13 @@
         }
 
         private func disableResponseBodyBuffering(response: URLResponse?, for task: URLSessionTask) {
-            withDelegateTracked(for: task, response: response) { tracked in
+            withDelegateTracked(for: task, response: response, body: { tracked in
                 guard !tracked.isDownloadTask else {
                     return
                 }
                 tracked.responseBodyState = .disabled
-            }
+                releaseTaskReservedBytesLocked(for: task)
+            })
         }
 
         private func recordDelegateResponseMetadata(_ response: URLResponse?, for task: URLSessionTask) {
@@ -959,9 +912,11 @@
                           !tracked.isDownloadTask
                     else {
                         tracked.responseBodyState = .disabled
+                        releaseTaskReservedBytesLocked(for: task)
                         return
                     }
                     if case .disabled = tracked.responseBodyState {
+                        releaseTaskReservedBytesLocked(for: task)
                         return
                     }
                     tracked.sawResponseBodyBytes = true
@@ -972,6 +927,10 @@
                         streamedTooLarge: streamedTooLarge,
                         backpressureDropped: backpressureDropped
                     )
+                    if case .buffering = tracked.responseBodyState {
+                        return
+                    }
+                    releaseTaskReservedBytesLocked(for: task)
                 }
             )
         }
@@ -1047,7 +1006,7 @@
             queue.async { [weak self] in
                 guard let self else { return }
                 self.tasksLock.withLock {
-                    self.reservedDelegateBytesByTask.removeValue(forKey: task)
+                    self.removeTaskByteReservationLocked(for: task)
                     if let removed = self.samplesByTask.removeValue(forKey: task) {
                         removed.responseBodyState.clearBuffer()
                     }
@@ -1077,7 +1036,7 @@
                     }
                     let elapsed = checkDate.timeIntervalSince(firstSeen)
                     if elapsed >= graceInterval {
-                        reservedDelegateBytesByTask.removeValue(forKey: task)
+                        removeTaskByteReservationLocked(for: task)
                         samplesByTask.removeValue(forKey: task)
                         if tracked.expectsDelegateCompletion {
                             orphaned.append(tracked)
@@ -1169,7 +1128,7 @@
                 samplesByTask.removeAll()
                 pendingDelegateCreationTasks.removeAll()
                 reservedDelegateBytesByTask.removeAll()
-                pendingQueuedChunkBytes = 0
+                activeDelegateBodyBytes = 0
                 return item
             }
             workItemToCancel?.cancel()

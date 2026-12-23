@@ -121,6 +121,7 @@
 
     final class PostHogReplayNetworkLifecycle: @unchecked Sendable {
         static let maxPendingRecords = 32
+        static let maxPendingTimingRecords = 1024
         static let maxPendingBodyBytes = 16_000_000
 
         typealias StateListener = @Sendable (PostHogSessionReplayNetworkCaptureState) -> Void
@@ -292,8 +293,16 @@
         private let maskLogLock = NSLock()
         private var hasLoggedMaskFailure = false
 
+        private struct WaitingRecord {
+            let record: PostHogPendingNetworkRecord
+            let clearGen: UInt64
+            let countsTowardRecordCap: Bool
+        }
+
         private let queueLock = NSLock()
-        private var waitingRecords: [(record: PostHogPendingNetworkRecord, clearGen: UInt64)] = []
+        private var waitingRecords: [WaitingRecord?] = []
+        private var waitingHeadIndex = 0
+        private var waitingCapRecords = 0
         private var waitingBytes = 0
         private var inFlightRecords = 0
         private var inFlightBytes = 0
@@ -562,38 +571,34 @@
         @discardableResult
         func enqueue(_ record: PostHogPendingNetworkRecord, postHog: PostHogSDK) -> Bool {
             let currentState = reconcile(postHog: postHog)
-            guard isRecordStillEligible(record: record, currentState: currentState, postHog: postHog) else {
-                return false
-            }
+            guard isRecordStillEligible(record: record, currentState: currentState, postHog: postHog) else { return false }
 
+            let config = postHog.config.sessionReplayConfig
+            let captureAtEnqueue = Self.shouldCapturePayloads(startState: record.startState, currentState: currentState, config: config)
+            let hasHeaders = captureAtEnqueue.headers && (record.rawRequestHeaders != nil || record.response is HTTPURLResponse)
+            let hasBody = record.copiedBodyBytes > 0 || (captureAtEnqueue.bodies && (record.requestBodyInput != .none || record.responseBodyInput != .none))
+            let countsTowardRecordCap = hasHeaders || hasBody || config.maskCapturedNetworkRequest != nil
             let bytes = record.copiedBodyBytes
             let shouldSchedule = queueLock.withLock { () -> Bool? in
-                guard inFlightRecords + waitingRecords.count + 1 <= Self.maxPendingRecords else {
-                    return nil
+                if countsTowardRecordCap {
+                    guard inFlightRecords + waitingCapRecords + 1 <= Self.maxPendingRecords else { return nil }
+                } else {
+                    let waitingTimingRecords = (waitingRecords.count - waitingHeadIndex) - waitingCapRecords
+                    guard waitingTimingRecords + 1 <= Self.maxPendingTimingRecords else { return nil }
                 }
                 let usedBytes = inFlightBytes + waitingBytes
-                guard usedBytes <= Self.maxPendingBodyBytes,
-                      bytes >= 0,
-                      bytes <= Self.maxPendingBodyBytes - usedBytes
-                else {
-                    return nil
-                }
+                guard usedBytes <= Self.maxPendingBodyBytes, bytes >= 0, bytes <= Self.maxPendingBodyBytes - usedBytes else { return nil }
 
-                waitingRecords.append((record: record, clearGen: clearGeneration))
+                waitingRecords.append(WaitingRecord(record: record, clearGen: clearGeneration, countsTowardRecordCap: countsTowardRecordCap))
+                if countsTowardRecordCap { waitingCapRecords += 1 }
                 waitingBytes += bytes
                 guard !isWorkerScheduled else { return false }
                 isWorkerScheduled = true
                 return true
             }
-
-            guard let shouldSchedule else {
-                return false
-            }
-
+            guard let shouldSchedule else { return false }
             if shouldSchedule {
-                postCopyQueue.async { [weak self, weak postHog] in
-                    self?.drainQueue(postHog: postHog)
-                }
+                postCopyQueue.async { [weak self, weak postHog] in self?.drainQueue(postHog: postHog) }
             }
             return true
         }
@@ -601,7 +606,9 @@
         func clearPendingQueue() {
             queueLock.withLock {
                 clearGeneration &+= 1
-                waitingRecords.removeAll()
+                waitingRecords.removeAll(keepingCapacity: false)
+                waitingHeadIndex = 0
+                waitingCapRecords = 0
                 waitingBytes = 0
                 inFlightRecords = 0
                 inFlightBytes = 0
@@ -610,7 +617,7 @@
 
         private func reserveDownstream(bytes: Int) -> DownstreamReservationToken? {
             queueLock.withLock {
-                guard inFlightRecords + waitingRecords.count + 1 <= Self.maxPendingRecords else {
+                guard inFlightRecords + waitingCapRecords + 1 <= Self.maxPendingRecords else {
                     return nil
                 }
                 let usedBytes = inFlightBytes + waitingBytes
@@ -749,23 +756,37 @@
         private struct PoppedRecord {
             let record: PostHogPendingNetworkRecord
             let clearGen: UInt64
-            let token: DownstreamReservationToken
+            let token: DownstreamReservationToken?
         }
 
         private func drainQueue(postHog: PostHogSDK?) {
             while true {
                 let popped = queueLock.withLock { () -> PoppedRecord? in
-                    guard !waitingRecords.isEmpty else {
+                    guard waitingHeadIndex < waitingRecords.count, let next = waitingRecords[waitingHeadIndex] else {
+                        waitingRecords.removeAll(keepingCapacity: false)
+                        waitingHeadIndex = 0
                         isWorkerScheduled = false
                         return nil
                     }
-                    let next = waitingRecords.removeFirst()
+                    waitingRecords[waitingHeadIndex] = nil
+                    waitingHeadIndex += 1
+                    if waitingHeadIndex >= waitingRecords.count {
+                        waitingRecords.removeAll(keepingCapacity: false)
+                        waitingHeadIndex = 0
+                    } else if waitingHeadIndex >= 64, waitingHeadIndex * 2 >= waitingRecords.count {
+                        waitingRecords.removeFirst(waitingHeadIndex)
+                        waitingHeadIndex = 0
+                    }
                     let bytes = next.record.copiedBodyBytes
                     waitingBytes -= bytes
-                    inFlightRecords += 1
-                    inFlightBytes += bytes
-                    let token = DownstreamReservationToken(owner: self, bytes: bytes, clearGeneration: next.clearGen)
-                    return PoppedRecord(record: next.record, clearGen: next.clearGen, token: token)
+                    if next.countsTowardRecordCap {
+                        waitingCapRecords = max(0, waitingCapRecords - 1)
+                        inFlightRecords += 1
+                        inFlightBytes += bytes
+                        let token = DownstreamReservationToken(owner: self, bytes: bytes, clearGeneration: next.clearGen)
+                        return PoppedRecord(record: next.record, clearGen: next.clearGen, token: token)
+                    }
+                    return PoppedRecord(record: next.record, clearGen: next.clearGen, token: nil)
                 }
 
                 guard let popped else { return }
@@ -784,7 +805,7 @@
                 }
 
                 if !handedOff || !carriesBodyBytes {
-                    popped.token.release()
+                    popped.token?.release()
                 }
             }
         }

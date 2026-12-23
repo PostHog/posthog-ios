@@ -890,6 +890,28 @@
                         == "[SessionRecording] Response body redacted as might contain: \(entry.expected)"
                 )
             }
+
+            // Mixed case, keyword priority order, and Unicode-adjacent matches.
+            #expect(
+                PostHogNetworkPayloadCleaner.scrubBody(#"{"PaSsWoRd":"x"}"#, label: "Request")
+                    == "[SessionRecording] Request body redacted as might contain: password"
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.scrubBody(#"{"API_KEY":"x"}"#, label: "Request")
+                    == "[SessionRecording] Request body redacted as might contain: api_key"
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.scrubBody(#"{"token":"a","password":"b"}"#, label: "Request")
+                    == "[SessionRecording] Request body redacted as might contain: password"
+            )
+            #expect(
+                PostHogNetworkPayloadCleaner.scrubBody("caféSECRET🚀", label: "Response")
+                    == "[SessionRecording] Response body redacted as might contain: secret"
+            )
+
+            // 1 MB clean body returns unchanged.
+            let cleanOneMB = String(repeating: "z", count: PostHogNetworkPayloadCleaner.maxBodySizeBytes)
+            #expect(PostHogNetworkPayloadCleaner.scrubBody(cleanOneMB, label: "Response") == cleanOneMB)
         }
 
         @Test("default scrubber detects valid credit cards and ignores invalid Luhn, timestamps, and identifier-embedded digits")

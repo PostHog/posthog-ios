@@ -131,6 +131,9 @@
             "token",
         ]
 
+        private static let sensitiveBodyKeywordEntries: [(keyword: String, bytes: [UInt8])] =
+            sensitiveBodyKeywords.map { ($0, Array($0.utf8)) }
+
         private static let candidateCardLengths = [19, 16, 15, 14, 13]
 
         static func isSupportedHTTPURL(_ url: URL?) -> Bool {
@@ -376,8 +379,7 @@
                 return "[SessionRecording] \(label) body redacted"
             }
 
-            let lower = body.lowercased()
-            if let keyword = sensitiveBodyKeywords.first(where: { lower.contains($0) }) {
+            if let keyword = firstSensitiveBodyKeyword(in: bytes) {
                 return "[SessionRecording] \(label) body redacted as might contain: \(keyword)"
             }
 
@@ -705,6 +707,40 @@
                 let rawValue = trimmed.dropFirst("charset=".count).trimmingCharacters(in: .whitespacesAndNewlines)
                 let unquoted = rawValue.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 return unquoted.isEmpty ? nil : unquoted
+            }
+            return nil
+        }
+
+        private static func lowercaseASCII(_ byte: UInt8) -> UInt8 {
+            (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+        }
+
+        private static func firstSensitiveBodyKeyword(in bytes: [UInt8]) -> String? {
+            let count = bytes.count
+            for entry in sensitiveBodyKeywordEntries {
+                let needle = entry.bytes
+                let needleCount = needle.count
+                guard count >= needleCount else { continue }
+                let lastStart = count - needleCount
+                let firstNeedle = needle[0]
+                var index = 0
+                while index <= lastStart {
+                    if lowercaseASCII(bytes[index]) == firstNeedle {
+                        var matched = true
+                        var offset = 1
+                        while offset < needleCount {
+                            if lowercaseASCII(bytes[index + offset]) != needle[offset] {
+                                matched = false
+                                break
+                            }
+                            offset += 1
+                        }
+                        if matched {
+                            return entry.keyword
+                        }
+                    }
+                    index += 1
+                }
             }
             return nil
         }

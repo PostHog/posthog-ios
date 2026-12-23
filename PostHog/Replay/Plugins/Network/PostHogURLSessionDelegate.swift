@@ -12,8 +12,10 @@
         private let hasExplicitTarget: Bool
 
         /// Creates a delegate that forwards events to all active session replay network plugins.
-        @objc override public convenience init() {
-            self.init(postHog: nil)
+        @objc override public init() {
+            postHog = nil
+            hasExplicitTarget = false
+            super.init()
         }
 
         /// Creates a delegate that forwards events to a specific `PostHogSDK` instance, or to all

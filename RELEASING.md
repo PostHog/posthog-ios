@@ -26,10 +26,11 @@ Create a PR with your changes and the changeset file(s). No release label is req
 
 When the PR is merged to `main`, the release workflow will automatically:
 
-1. Check for changesets
-2. Notify the client libraries team in Slack for approval
-3. Wait for approval from a maintainer (via GitHub environment protection)
-4. Once approved:
+1. Check that the version on `main` was released, and check for changesets
+2. Apply the pending version in a job without release credentials, tag it locally, and build the package for iOS from a consumer package that depends on that tag
+3. Notify the client libraries team in Slack for approval
+4. Wait for approval from a maintainer (via GitHub environment protection)
+5. Once approved:
    - Apply changesets and bump the version (in `package.json` and `PostHogVersion.swift`)
    - Update the `CHANGELOG.md`
    - Commit the version bump to `main`
@@ -74,12 +75,22 @@ If the release workflow fails with "No changesets found", ensure your PR include
 
 Make sure the PR includes a changeset file and was merged to `main`, or trigger the workflow manually from the Actions tab.
 
+### Unfinished releases
+
+The version bump is committed to `main` before the release is tagged, so a failure in between leaves a version on `main` that never shipped. A version is unfinished if its tag is missing. While a version is unfinished, every `Release` run fails in `Check for changesets`, even with no pending changesets, so the next release can't bump past it.
+
+1. On the run that failed, use **Re-run failed jobs** and approve the `Release` environment again. The rerun finds the version bump that is already on `main`, skips the commit, and creates whatever is missing at that commit: the tag and the GitHub release. Changesets merged since then wait for the next run.
+2. Re-run the blocked `Release` run, if there is one.
+
+Don't use **Re-run all jobs**. It starts again from `Check for changesets`, which then fails because the version is unfinished, and after that the run can't finish the release.
+
+A re-run isn't possible when someone already used **Re-run all jobs**, when the run is more than 30 days old, or when the bug is in `release.yml` itself, because a re-run uses the workflow file from the original run. In that case, create the annotated tag by hand at the `chore: release vX.Y.Z` commit, not at the tip of `main`, and then the GitHub release. The release tags are protected, so use a one-off workflow, reviewed by a maintainer, that runs under the `Release` environment with the Releaser App's token. If the tag exists but points elsewhere, stop and investigate rather than moving it.
+
+If the version can't or shouldn't be released, abandon it. Merge a changeset if none is pending, then run `Release` from the Actions tab with `allow_untagged` checked. The next version is released instead, and its GitHub release notes include the abandoned version's changelog entry.
+
+If the tag exists and only the GitHub release is missing, SwiftPM users already have the version and later releases aren't blocked. **Re-run failed jobs** creates the GitHub release as long as no later version has been released. Otherwise, create it by hand from the existing tag, with the notes from `CHANGELOG.md`.
+
 ### Failed or cancelled release
-
-Once **Commit version bump** succeeds, **do not re-run the version bump**. The commit consumed the changesets on `main`. A rerun could pick up a later change and skip the version you are trying to release.
-
-- **Version bump landed on main:** Check the remote tag against the SHA from **Commit version bump**. If the tag is missing, have a maintainer review a one-off recovery workflow that runs under the `Release` environment and uses the Releaser App to push the annotated version tag at that exact SHA, not the current tip of `main`. If the tag points elsewhere, stop and investigate rather than moving it.
-- **SwiftPM tag published:** The version is already available to SwiftPM. If the GitHub release is missing, create it from the existing tag using the changelog at that commit.
 
 The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. The workflow also alerts if the GitHub release exists but the released Slack notification was skipped. Once the GitHub/SPM release exists, alerts describe follow-up problems rather than claiming the release failed. It only acts on runs that a push or a manual dispatch started in this repository.
 

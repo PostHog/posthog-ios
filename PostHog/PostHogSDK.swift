@@ -393,10 +393,12 @@ let maxRetryDelay = 30.0
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 remoteConfigNetworkLifecycleTokens = [
                     theRemoteConfig.onRemoteConfigLoaded.subscribe { [weak self] _ in
-                        self?.reconcileReplayNetworkLifecycle()
+                        guard let self else { return }
+                        self.replayNetworkLifecycle.reconcileAsync(postHog: self)
                     },
                     theRemoteConfig.onFeatureFlagsLoaded.subscribe { [weak self] _ in
-                        self?.reconcileReplayNetworkLifecycle()
+                        guard let self else { return }
+                        self.replayNetworkLifecycle.reconcileAsync(postHog: self)
                     },
                 ]
             #endif
@@ -4842,6 +4844,7 @@ let maxRetryDelay = 30.0
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 if let replayIntegration = integration as? PostHogReplayIntegration {
                     self.replayIntegration = replayIntegration
+                    reconcileReplayNetworkLifecycle()
                 }
             #endif
 
@@ -4870,6 +4873,7 @@ let maxRetryDelay = 30.0
 
             installedIntegrations.append(integration)
             replayIntegration = integration
+            reconcileReplayNetworkLifecycle()
             // install() already ran start(), whose crash-context snapshot saw `replayIntegration == nil`
             // and stamped "disabled"; re-snapshot now that the property is set.
             notifyContextDidChange()

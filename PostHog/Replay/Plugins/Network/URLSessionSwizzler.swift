@@ -36,6 +36,7 @@
         ) -> Void
         typealias TaskDataReceivedHandler = (URLSessionTask, Data) -> Void
         typealias TaskDelegateCompletedHandler = (URLSessionTask, Error?) -> Void
+        typealias TaskResumedHandler = (URLSessionTask) -> Void
 
         static let shared = URLSessionInstrumentation()
 
@@ -49,6 +50,7 @@
             let taskCompletedWithData: TaskCompletedWithDataHandler?
             let taskDataReceived: TaskDataReceivedHandler?
             let taskDelegateCompleted: TaskDelegateCompletedHandler?
+            let onTaskResumed: TaskResumedHandler?
         }
 
         private let lock = NSLock()
@@ -70,7 +72,8 @@
                     taskCreatedWithContext: nil,
                     taskCompletedWithData: nil,
                     taskDataReceived: nil,
-                    taskDelegateCompleted: nil
+                    taskDelegateCompleted: nil,
+                    onTaskResumed: nil
                 )
             )
         }
@@ -79,7 +82,8 @@
             taskCreatedWithContext: TaskCreatedWithContextHandler? = nil,
             taskCompletedWithData: TaskCompletedWithDataHandler? = nil,
             taskDataReceived: TaskDataReceivedHandler? = nil,
-            taskDelegateCompleted: TaskDelegateCompletedHandler? = nil
+            taskDelegateCompleted: TaskDelegateCompletedHandler? = nil,
+            onTaskResumed: TaskResumedHandler? = nil
         ) throws -> UUID {
             try register(
                 Registration(
@@ -89,7 +93,8 @@
                     taskCreatedWithContext: taskCreatedWithContext,
                     taskCompletedWithData: taskCompletedWithData,
                     taskDataReceived: taskDataReceived,
-                    taskDelegateCompleted: taskDelegateCompleted
+                    taskDelegateCompleted: taskDelegateCompleted,
+                    onTaskResumed: onTaskResumed
                 )
             )
         }
@@ -128,6 +133,9 @@
                             error: error,
                             isDownloadTask: isDownloadTask
                         )
+                    },
+                    onTaskResumed: { [weak self] task in
+                        self?.notifyTaskResumed(task: task)
                     }
                 )
                 swizzler.swizzle()
@@ -223,6 +231,12 @@
             }
         }
 
+        private func notifyTaskResumed(task: URLSessionTask) {
+            notifyHandlers(\.onTaskResumed) { handler in
+                handler(task)
+            }
+        }
+
         private func notifyHandlers<Handler>(
             _ keyPath: KeyPath<Registration, Handler?>,
             invoke: (Handler) -> Void
@@ -265,7 +279,8 @@
         init(
             modifyRequest: @escaping (URLRequest) -> URLRequest,
             onTaskCreated: @escaping TaskCreatedCallback,
-            onTaskCompleted: @escaping TaskCompletedCallback
+            onTaskCompleted: @escaping TaskCompletedCallback,
+            onTaskResumed: ((URLSessionTask) -> Void)? = nil
         ) throws {
             dataTaskWithURLRequestAndCompletion = try DataTaskWithURLRequestAndCompletion.build(
                 modifyRequest: modifyRequest,
@@ -314,7 +329,7 @@
             )
             downloadTaskWithURL = try DownloadTaskWithURL.build(modifyRequest: modifyRequest)
 
-            taskResume = try TaskResume.build(modifyRequest: modifyRequest)
+            taskResume = try TaskResume.build(modifyRequest: modifyRequest, onTaskResumed: onTaskResumed)
         }
 
         func swizzle() {
@@ -372,18 +387,29 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
+            private let onTaskResumed: ((URLSessionTask) -> Void)?
 
-            static func build(modifyRequest: @escaping (URLRequest) -> URLRequest) throws -> TaskResume {
+            static func build(
+                modifyRequest: @escaping (URLRequest) -> URLRequest,
+                onTaskResumed: ((URLSessionTask) -> Void)? = nil
+            ) throws -> TaskResume {
                 try TaskResume(
                     selector: selector,
                     klass: URLSessionTask.self,
-                    modifyRequest: modifyRequest
+                    modifyRequest: modifyRequest,
+                    onTaskResumed: onTaskResumed
                 )
             }
 
-            private init(selector: Selector, klass: AnyClass, modifyRequest: @escaping (URLRequest) -> URLRequest) throws {
+            private init(
+                selector: Selector,
+                klass: AnyClass,
+                modifyRequest: @escaping (URLRequest) -> URLRequest,
+                onTaskResumed: ((URLSessionTask) -> Void)? = nil
+            ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
+                self.onTaskResumed = onTaskResumed
                 super.init()
             }
 
@@ -391,6 +417,7 @@
                 typealias Signature = @convention(block) (URLSessionTask) -> Void
                 swizzle(method) { previousImplementation -> Signature in { task in
                     self.modifyTaskRequests(task)
+                    self.onTaskResumed?(task)
                     previousImplementation(task, Self.selector)
                 }
                 }

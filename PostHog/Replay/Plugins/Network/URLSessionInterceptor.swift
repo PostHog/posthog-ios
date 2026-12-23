@@ -167,6 +167,7 @@
         }
 
         private static let unwrappedCompletionGraceInterval: TimeInterval = 0.5
+        private static let expectedDelegateCleanupGraceInterval: TimeInterval = 2.0
         private static let deferredFinishJitterMargin: TimeInterval = 0.02
         private let tasksLock = NSLock()
         private let getStartState: () -> PostHogSessionReplayNetworkCaptureState?
@@ -472,6 +473,26 @@
             }
         }
 
+        func taskResumed(task: URLSessionTask) {
+            guard !(task is URLSessionWebSocketTask),
+                  let taskDelegate = task.delegate,
+                  taskDelegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:didCompleteWithError:)))
+            else {
+                return
+            }
+
+            // Evaluate before leaving resume() so the async closure captures only the Bool, never taskDelegate.
+            let expectsCompletion = forwardsDelegateCallbacks(taskDelegate)
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.tasksLock.withLock {
+                    if let tracked = self.samplesByTask[task], !tracked.hasCompletionHandler {
+                        tracked.expectsDelegateCompletion = expectsCompletion
+                    }
+                }
+            }
+        }
+
         func taskCompleted(
             task: URLSessionTask,
             responseData: Data?,
@@ -755,6 +776,7 @@
                 }
 
                 guard let tracked else {
+                    self.finishAll()
                     return
                 }
 
@@ -892,7 +914,6 @@
                     samplesByTask.removeValue(forKey: task)
                     return
                 }
-                tracked.expectsDelegateCompletion = true
                 if tracked.observedResponse == nil {
                     tracked.observedResponse = response
                 }
@@ -1038,28 +1059,33 @@
             let checkDate = now()
             var workItemToCancel: DispatchWorkItem?
             var workItemToSchedule: (item: DispatchWorkItem, delay: TimeInterval)?
-            let completedTasks: [(URLSessionTask, TrackedSample)] = tasksLock.withLock {
+            let (completedTasks, orphanedDelegateTasks): ([(URLSessionTask, TrackedSample)], [TrackedSample]) = tasksLock.withLock {
                 var ready: [(URLSessionTask, TrackedSample)] = []
+                var orphaned: [TrackedSample] = []
                 var minRemaining: TimeInterval?
                 for (task, tracked) in samplesByTask {
                     guard !tracked.hasCompletionHandler,
-                          !tracked.expectsDelegateCompletion,
                           task.state == .completed
                     else {
                         continue
                     }
+                    let graceInterval = tracked.expectsDelegateCompletion ? Self.expectedDelegateCleanupGraceInterval : Self.unwrappedCompletionGraceInterval
                     guard let firstSeen = tracked.firstSeenCompletedAt else {
                         tracked.firstSeenCompletedAt = checkDate
-                        minRemaining = min(minRemaining ?? Self.unwrappedCompletionGraceInterval, Self.unwrappedCompletionGraceInterval)
+                        minRemaining = min(minRemaining ?? graceInterval, graceInterval)
                         continue
                     }
                     let elapsed = checkDate.timeIntervalSince(firstSeen)
-                    if elapsed >= Self.unwrappedCompletionGraceInterval {
+                    if elapsed >= graceInterval {
                         reservedDelegateBytesByTask.removeValue(forKey: task)
                         samplesByTask.removeValue(forKey: task)
-                        ready.append((task, tracked))
+                        if tracked.expectsDelegateCompletion {
+                            orphaned.append(tracked)
+                        } else {
+                            ready.append((task, tracked))
+                        }
                     } else {
-                        let remaining = Self.unwrappedCompletionGraceInterval - elapsed
+                        let remaining = graceInterval - elapsed
                         minRemaining = min(minRemaining ?? remaining, remaining)
                     }
                 }
@@ -1067,12 +1093,16 @@
                 let plan = updateDeferredFinishPlanLocked(minRemaining: minRemaining, checkDate: checkDate)
                 workItemToCancel = plan.toCancel
                 workItemToSchedule = plan.toSchedule
-                return ready
+                return (ready, orphaned)
             }
 
             workItemToCancel?.cancel()
             if let workItemToSchedule {
                 queue.asyncAfter(deadline: .now() + workItemToSchedule.delay, execute: workItemToSchedule.item)
+            }
+
+            for tracked in orphanedDelegateTasks {
+                tracked.responseBodyState.clearBuffer()
             }
 
             for (task, tracked) in completedTasks {
@@ -1152,6 +1182,10 @@
         #if TESTING
             var hasScheduledDeferredFinishForTesting: Bool {
                 tasksLock.withLock { deferredFinishWorkItem != nil }
+            }
+
+            var trackedTaskCountForTesting: Int {
+                tasksLock.withLock { samplesByTask.count }
             }
 
             func drainForTesting() async {

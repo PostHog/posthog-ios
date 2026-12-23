@@ -303,6 +303,10 @@
             label: "com.posthog.NetworkPayloadPostCopy",
             target: .global(qos: .utility)
         )
+        private let reconcileQueue = DispatchQueue(
+            label: "com.posthog.ReplayNetworkReconcile",
+            target: .global(qos: .utility)
+        )
 
         // MARK: - Lifecycle transitions
 
@@ -516,6 +520,13 @@
             let result = reconcileNotification(postHog: postHog)
             result.notification.deliver()
             return result.state
+        }
+
+        func reconcileAsync(postHog: PostHogSDK) {
+            reconcileQueue.async { [weak self, weak postHog] in
+                guard let self, let postHog else { return }
+                self.reconcile(postHog: postHog)
+            }
         }
 
         // MARK: - Subscriptions

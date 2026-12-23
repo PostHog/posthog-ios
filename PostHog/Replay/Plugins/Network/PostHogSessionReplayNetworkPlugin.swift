@@ -84,6 +84,9 @@
                     },
                     taskDelegateCompleted: { [weak interceptor] task, error in
                         interceptor?.didComplete(task: task, error: error)
+                    },
+                    onTaskResumed: { [weak interceptor] task in
+                        interceptor?.taskResumed(task: task)
                     }
                 )
                 let stopToken = postHog.subscribeToReplayNetworkStops { [weak interceptor] in

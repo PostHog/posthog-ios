@@ -1107,6 +1107,180 @@
             }
         }
 
+        @Test("optIn pushes replayActive == true without polling sessionReplayNetworkCaptureState")
+        func optInPushesActiveStateWithoutPolling() {
+            final class RecordedStates: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [PostHogSessionReplayNetworkCaptureState] = []
+
+                func append(_ state: PostHogSessionReplayNetworkCaptureState) {
+                    lock.withLock { items.append(state) }
+                }
+
+                var all: [PostHogSessionReplayNetworkCaptureState] {
+                    lock.withLock { items }
+                }
+            }
+
+            // Covers installIntegrations() path (config.sessionReplay == true).
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true
+            )
+            defer { sut.close() }
+
+            sut.optOut()
+            let recorded = RecordedStates()
+            let unsubscribe = sut.onSessionReplayNetworkCaptureStateChanged { state in
+                recorded.append(state)
+            }
+            defer { unsubscribe() }
+
+            sut.optIn()
+
+            #expect(recorded.all.last?.optedOut == false)
+            #expect(recorded.all.last?.replayActive == true)
+            #expect(recorded.all.contains { $0.replayActive })
+
+            // Covers installReplayIntegration() path (config.sessionReplay == false, started explicitly).
+            let manualSut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: false
+            )
+            defer { manualSut.close() }
+
+            manualSut.startSessionRecording()
+            manualSut.optOut()
+            let manualRecorded = RecordedStates()
+            let manualUnsubscribe = manualSut.onSessionReplayNetworkCaptureStateChanged { state in
+                manualRecorded.append(state)
+            }
+            defer { manualUnsubscribe() }
+
+            manualSut.optIn()
+
+            #expect(manualRecorded.all.last?.optedOut == false)
+            #expect(manualRecorded.all.last?.replayActive == true)
+            #expect(manualRecorded.all.contains { $0.replayActive })
+        }
+
+        @Test("Fresh setup pushes replayActive == true without polling sessionReplayNetworkCaptureState")
+        func setupPushesActiveStateWithoutPolling() {
+            final class RecordedStates: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [PostHogSessionReplayNetworkCaptureState] = []
+
+                func append(_ state: PostHogSessionReplayNetworkCaptureState) {
+                    lock.withLock { items.append(state) }
+                }
+
+                func clear() {
+                    lock.withLock { items.removeAll() }
+                }
+
+                var all: [PostHogSessionReplayNetworkCaptureState] {
+                    lock.withLock { items }
+                }
+            }
+
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true
+            )
+            defer { sut.close() }
+
+            let savedConfig = sut.config
+            let recorded = RecordedStates()
+            let unsubscribe = sut.onSessionReplayNetworkCaptureStateChanged { state in
+                recorded.append(state)
+            }
+            defer { unsubscribe() }
+
+            sut.close()
+            recorded.clear()
+
+            sut.setup(savedConfig)
+
+            #expect(recorded.all.last?.optedOut == false)
+            #expect(recorded.all.last?.replayActive == true)
+            #expect(recorded.all.contains { $0.replayActive })
+        }
+
+        @Test("endSession pushes replayActive == false and startSession pushes replayActive == true without polling")
+        func endSessionAndStartSessionPushStateAndBlockStaleWrapperRecord() async {
+            final class RecordedStates: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [PostHogSessionReplayNetworkCaptureState] = []
+
+                func append(_ state: PostHogSessionReplayNetworkCaptureState) {
+                    lock.withLock { items.append(state) }
+                }
+
+                func clear() {
+                    lock.withLock { items.removeAll() }
+                }
+
+                var all: [PostHogSessionReplayNetworkCaptureState] {
+                    lock.withLock { items }
+                }
+            }
+
+            let snapshots = ReplaySnapshots()
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true,
+                snapshots: snapshots
+            )
+            defer { sut.close() }
+
+            let initial = sut.sessionReplayNetworkCaptureState()
+            #expect(initial.replayActive == true)
+
+            let recorded = RecordedStates()
+            let unsubscribe = sut.onSessionReplayNetworkCaptureStateChanged { state in
+                recorded.append(state)
+            }
+            defer { unsubscribe() }
+
+            sut.endSession()
+            let afterEnd = recorded.all.last
+            #expect(afterEnd?.replayActive == false)
+            #expect(afterEnd?.stopGeneration == initial.stopGeneration + 1)
+
+            recorded.clear()
+            sut.startSession()
+            let afterStart = recorded.all.last
+            #expect(afterStart?.replayActive == true)
+            #expect(afterStart?.replayActivationGeneration == initial.replayActivationGeneration + 1)
+
+            let accepted = sut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                sessionId: nil,
+                startMirrorState: .active,
+                startReplayActivationGeneration: initial.replayActivationGeneration,
+                startStopGeneration: initial.stopGeneration,
+                startLifecycleGeneration: initial.lifecycleGeneration,
+                startHeadersDisableGeneration: initial.headersDisableGeneration,
+                startBodyDisableGeneration: initial.bodyDisableGeneration
+            )
+            #expect(accepted == false)
+
+            await drainReplayQueue()
+            #expect(capturedNetworkRequests(from: snapshots).isEmpty)
+
+            // Regression: startSession() into a sampled-out session must not transiently push replayActive == true.
+            recorded.clear()
+            sut.endSession()
+            #expect(recorded.all.last?.replayActive == false)
+
+            recorded.clear()
+            sut.config.sessionReplayConfig.sampleRate = 0
+            sut.startSession()
+            #expect(recorded.all.allSatisfy { !$0.replayActive })
+            #expect(sut.sessionReplayNetworkCaptureState().replayActive == false)
+        }
+
         @Test("Network replay capture ignores PostHog ingestion requests", arguments: [
             IgnoredNetworkRequestCase(
                 name: "ignores snapshot ingestion on the configured host",

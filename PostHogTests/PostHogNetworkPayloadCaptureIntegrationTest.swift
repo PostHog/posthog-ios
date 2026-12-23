@@ -4919,5 +4919,249 @@
             #expect(record["requestBody"] == nil)
             #expect(record["responseBody"] == nil)
         }
+
+        private final class NonForwardingTaskDelegate: NSObject, URLSessionTaskDelegate {
+            private let semaphore = DispatchSemaphore(value: 0)
+
+            func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError _: Error?) {
+                semaphore.signal()
+            }
+
+            func waitForCompletion(timeout: TimeInterval = 5) async -> Bool {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .utility).async { [semaphore] in
+                        continuation.resume(returning: semaphore.wait(timeout: .now() + timeout) == .success)
+                    }
+                }
+            }
+        }
+
+        private final class BecomeDownloadSessionDelegate: PostHogURLSessionDelegate, URLSessionDownloadDelegate {
+            private let didBecomeSemaphore = DispatchSemaphore(value: 0)
+            private let finishedSemaphore = DispatchSemaphore(value: 0)
+            private let downloadedBytesBox = ValueBox(0)
+
+            var downloadedBytes: Int {
+                downloadedBytesBox.value
+            }
+
+            func urlSession(
+                _: URLSession,
+                dataTask _: URLSessionDataTask,
+                didReceive _: URLResponse,
+                completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+            ) {
+                completionHandler(.becomeDownload)
+            }
+
+            func urlSession(_: URLSession, dataTask _: URLSessionDataTask, didBecome _: URLSessionDownloadTask) {
+                didBecomeSemaphore.signal()
+            }
+
+            func urlSession(_: URLSession, downloadTask _: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+                downloadedBytesBox.value = (try? Data(contentsOf: location).count) ?? 0
+                finishedSemaphore.signal()
+            }
+
+            func waitForDownloadAndCompletion(timeout: TimeInterval = 5) async -> Bool {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .utility).async { [didBecomeSemaphore, finishedSemaphore] in
+                        let deadline = DispatchTime.now() + timeout
+                        let became = didBecomeSemaphore.wait(timeout: deadline) == .success
+                        let finished = finishedSemaphore.wait(timeout: deadline) == .success
+                        continuation.resume(returning: became && finished)
+                    }
+                }
+            }
+        }
+
+        @Test("Task-specific non-forwarding didCompleteWithError delegate cleans up and frees request body")
+        func taskSpecificNonForwardingCompletionDelegateFreesRequestBody() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/task-delegate-override" {
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data(#"{"task_delegate":"ok"}"#.utf8)]
+                    )
+                }
+                return ServerResponsePlan()
+            }
+            defer { server.stop() }
+
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let sessionDelegate = CapturingSessionDelegate(postHog: sut)
+            let taskDelegate = NonForwardingTaskDelegate()
+            let session = URLSession(configuration: .ephemeral, delegate: sessionDelegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            var request = URLRequest(url: server.url("/task-delegate-override"))
+            request.httpMethod = "POST"
+            request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+            let task = session.uploadTask(with: request, from: Data(repeating: 0x41, count: 2048))
+            task.delegate = taskDelegate
+            task.resume()
+
+            #expect(await taskDelegate.waitForCompletion())
+
+            // Trigger finishAll() via a follow-up request; the task must finalize and be removed.
+            _ = try await performDataTask(URLRequest(url: server.url("/followup")))
+            let interceptor = try #require(sut.sessionReplayNetworkPlugin().flatMap {
+                Mirror(reflecting: $0).descendant("_interceptor") as? URLSessionInterceptor
+            })
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/task-delegate-override") == true }
+                    && interceptor.trackedTaskCountForTesting == 0
+            }
+            await settleAsyncCapture(sut)
+
+            #expect(sut.isSessionReplayActive())
+            #expect(interceptor.trackedTaskCountForTesting == 0)
+            #expect(!interceptor.hasScheduledDeferredFinishForTesting)
+            let records = networkRequests(from: snapshots).filter { ($0["name"] as? String)?.hasSuffix("/task-delegate-override") == true }
+            #expect(records.count == 1)
+
+            // Verify the request body Data is released directly (without handing the Data to URLSession.uploadTask,
+            // which retains its own upload buffer past task completion).
+            let activeState = PostHogSessionReplayNetworkCaptureState(
+                replayActive: true,
+                explicitlyStopped: false,
+                replayActivationGeneration: 1,
+                stopGeneration: 0,
+                lifecycleGeneration: 0,
+                remoteNetworkTimingEnabled: true,
+                remoteRecordHeaders: true,
+                remoteRecordBody: true
+            )
+            let enqueuedCount = Counter()
+            let bodyInterceptor = URLSessionInterceptor(
+                getStartState: { activeState },
+                getCurrentState: { activeState },
+                shouldCaptureHeaders: { _ in true },
+                shouldCaptureBodies: { _ in true },
+                shouldCaptureRequest: { _ in true },
+                enqueuePostCopy: { _ in enqueuedCount.increment() },
+                getSessionId: { _ in "s-task-del" },
+                forwardsDelegateCallbacks: { ($0 as? PostHogURLSessionDelegate)?.targets(sut) == true }
+            )
+            let bodyFreed = Counter()
+            let directTaskDelegate = NonForwardingTaskDelegate()
+            let directTask: URLSessionDataTask = autoreleasepool {
+                let task = session.dataTask(with: URLRequest(url: server.url("/task-delegate-body")))
+                task.delegate = directTaskDelegate
+                let raw = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 1)
+                raw.initializeMemory(as: UInt8.self, repeating: 0x41, count: 2048)
+                let body = Data(bytesNoCopy: raw, count: 2048, deallocator: .custom { ptr, _ in
+                    ptr.deallocate()
+                    bodyFreed.increment()
+                })
+                bodyInterceptor.taskCreated(task: task, session: session, uploadBody: .data(body), hasCompletionHandler: false)
+                bodyInterceptor.taskResumed(task: task)
+                // didReceive on session.delegate must not re-enable expectsDelegateCompletion.
+                bodyInterceptor.didReceive(data: Data(#"{"chunk":true}"#.utf8), for: task)
+                return task
+            }
+            directTask.resume()
+            #expect(await directTaskDelegate.waitForCompletion())
+            let bumpTask = URLSession.shared.dataTask(with: URLRequest(url: server.url("/bump-task-del")))
+            bodyInterceptor.taskCompleted(task: bumpTask, responseData: nil, error: nil, isDownloadTask: false)
+            await waitUntil(timeout: 5) { bodyFreed.value == 1 }
+            await bodyInterceptor.drainForTesting()
+
+            #expect(bodyFreed.value == 1)
+            #expect(enqueuedCount.value == 1)
+            #expect(bodyInterceptor.trackedTaskCountForTesting == 0)
+        }
+
+        @Test("Orphaned dataTask after becomeDownload frees request body without recording download response body")
+        func becomeDownloadOrphanedDataTaskFreesRequestBody() async throws {
+            let downloadPayload = Data(#"{"downloaded_secret":"must-not-capture"}"#.utf8)
+            let server = try LoopbackHTTPServer { _ in
+                ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [downloadPayload]
+                )
+            }
+            defer { server.stop() }
+
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let delegate = BecomeDownloadSessionDelegate(postHog: sut)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            var request = URLRequest(url: server.url("/become-download"))
+            request.httpMethod = "POST"
+            request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+            let task = session.uploadTask(with: request, from: Data(repeating: 0x42, count: 2048))
+            task.resume()
+
+            #expect(await delegate.waitForDownloadAndCompletion())
+            #expect(delegate.downloadedBytes == downloadPayload.count)
+
+            let interceptor = try #require(sut.sessionReplayNetworkPlugin().flatMap {
+                Mirror(reflecting: $0).descendant("_interceptor") as? URLSessionInterceptor
+            })
+            // Wait for the 2.0s expectedDelegateCleanupGraceInterval triggered by the replacement downloadTask completion.
+            await waitUntil(timeout: 3.5) { interceptor.trackedTaskCountForTesting == 0 }
+            await settleAsyncCapture(sut)
+
+            #expect(sut.isSessionReplayActive())
+            #expect(interceptor.trackedTaskCountForTesting == 0)
+            #expect(!interceptor.hasScheduledDeferredFinishForTesting)
+            let records = networkRequests(from: snapshots)
+            #expect(records.allSatisfy { ($0["responseBody"] as? String)?.contains("must-not-capture") != true })
+
+            // Verify orphaned eviction releases the request body Data without calling finalize/enqueuePostCopy.
+            let activeState = PostHogSessionReplayNetworkCaptureState(
+                replayActive: true,
+                explicitlyStopped: false,
+                replayActivationGeneration: 1,
+                stopGeneration: 0,
+                lifecycleGeneration: 0,
+                remoteNetworkTimingEnabled: true,
+                remoteRecordHeaders: true,
+                remoteRecordBody: true
+            )
+            let enqueuedCount = Counter()
+            let bodyInterceptor = URLSessionInterceptor(
+                getStartState: { activeState },
+                getCurrentState: { activeState },
+                shouldCaptureHeaders: { _ in true },
+                shouldCaptureBodies: { _ in true },
+                shouldCaptureRequest: { _ in true },
+                enqueuePostCopy: { _ in enqueuedCount.increment() },
+                getSessionId: { _ in "s-become-dl" },
+                forwardsDelegateCallbacks: { _ in true }
+            )
+            let bodyFreed = Counter()
+            let directDelegate = BecomeDownloadSessionDelegate(postHog: sut)
+            let directSession = URLSession(configuration: .ephemeral, delegate: directDelegate, delegateQueue: nil)
+            defer { directSession.finishTasksAndInvalidate() }
+            let directTask: URLSessionDataTask = autoreleasepool {
+                let task = directSession.dataTask(with: URLRequest(url: server.url("/become-download-body")))
+                let raw = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 1)
+                raw.initializeMemory(as: UInt8.self, repeating: 0x42, count: 2048)
+                let body = Data(bytesNoCopy: raw, count: 2048, deallocator: .custom { ptr, _ in
+                    ptr.deallocate()
+                    bodyFreed.increment()
+                })
+                bodyInterceptor.taskCreated(task: task, session: directSession, uploadBody: .data(body), hasCompletionHandler: false)
+                return task
+            }
+            directTask.resume()
+            #expect(await directDelegate.waitForDownloadAndCompletion())
+            // Simulate the replacement download task completing (untracked key) triggering finishAll().
+            let untrackedDownloadTask = directSession.downloadTask(with: URLRequest(url: server.url("/untracked-dl")))
+            bodyInterceptor.didComplete(task: untrackedDownloadTask, error: nil)
+            await waitUntil(timeout: 3.5) { bodyFreed.value == 1 }
+            await bodyInterceptor.drainForTesting()
+
+            #expect(bodyFreed.value == 1)
+            #expect(enqueuedCount.value == 0)
+            #expect(bodyInterceptor.trackedTaskCountForTesting == 0)
+        }
     }
 #endif

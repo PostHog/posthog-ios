@@ -649,13 +649,13 @@
             // Also when the session ends: the pending touches belong to the old one.
             revalidatePendingEvents()
 
-            guard let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true) else {
-                return
-            }
-
             // The SDK's own session-change subscriber snapshots the crash context before this handler
             // runs, so re-snapshot once the buffering/trigger state below has settled.
             defer { notifyRecordingStatusChanged() }
+
+            guard let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true) else {
+                return
+            }
 
             // Always reset views on session change
             if isEnabled {

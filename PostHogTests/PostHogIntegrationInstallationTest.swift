@@ -496,58 +496,6 @@ class PostHogIntegrationInstallationTest {
                 #expect(!events.contains { $0.event == "$exception" })
             }
 
-            @Test("doesn't report a low memory kill when a live config disabling autocapture is stored but not yet applied")
-            func skipsKillWhenStoredConfigDisablesBeforeReporting() throws {
-                var usesMetricKit = false
-                #if os(iOS) && compiler(>=6.4)
-                    if #available(iOS 27.0, *) { usesMetricKit = true }
-                #endif
-                guard !usesMetricKit else { return }
-                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
-
-                let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
-                config.disableRemoteConfigForTesting = true
-                config.disableFlushOnBackgroundForTesting = true
-                config.disableReachabilityForTesting = true
-                config.disableQueueTimerForTesting = true
-                config.flushAt = 1
-                config.errorTrackingConfig.autoCapture = true
-                config.errorTrackingConfig.captureLowMemoryKills = true
-                let storage = PostHogStorage(config)
-                storage.reset()
-                defer { storage.reset() }
-                // A cached config, as on every launch after the first, so the project setting is known at startup.
-                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": true]])
-
-                var previous = PostHogRunStateTracker.currentState()
-                previous.launchId = "killed-run"
-                previous.updatedAt = Date().addingTimeInterval(-30)
-                previous.isInForeground = true
-                previous.debuggerAttached = false
-                try JSONSerialization.data(withJSONObject: previous.toJSON())
-                    .write(to: storage.appFolderUrl.appendingPathComponent(PostHogRunStateTracker.fileName))
-                let contexts = storage.appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
-                try FileManager.default.createDirectory(at: contexts, withIntermediateDirectories: true)
-                try JSONSerialization.data(withJSONObject: [
-                    "distinct_id": "killed-user",
-                    "event_properties": ["$session_id": "killed-session"],
-                    PostHogProcessContextStore.launchIdKey: "killed-run",
-                ]).write(to: contexts.appendingPathComponent("\(previous.pid).json"))
-
-                PostHogErrorTrackingAutoCaptureIntegration.beforeReportingKillForTesting = { postHog in
-                    postHog.remoteConfig?.storeLiveRemoteConfigWithoutApplyingForTesting(["errorTracking": ["autocaptureExceptions": false]])
-                }
-                defer { PostHogErrorTrackingAutoCaptureIntegration.beforeReportingKillForTesting = nil }
-
-                let sut = PostHogSDK.with(config)
-                defer { sut.close() }
-
-                // Any `$exception` would be queued, and flushed, before this event.
-                sut.capture("after setup")
-                let events = getBatchedEvents(server)
-                #expect(events.contains { $0.event == "after setup" })
-                #expect(!events.contains { $0.event == "$exception" })
-            }
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
@@ -569,8 +517,9 @@ class PostHogIntegrationInstallationTest {
                 ]).write(to: contexts.appendingPathComponent("\(previous.pid).json"))
             }
 
-            private func killReportingConfig(liveConfig: Bool) -> PostHogConfig {
-                let config = PostHogConfig(projectToken: "test_error_tracking_\(UUID().uuidString)", host: "http://localhost:9001")
+            private func killReportingConfig(liveConfig: Bool, projectToken: String? = nil) -> PostHogConfig {
+                let token = projectToken ?? "test_error_tracking_\(UUID().uuidString)"
+                let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
                 config.disableRemoteConfigForTesting = !liveConfig
                 config.preloadFeatureFlags = false
                 config.disableFlushOnBackgroundForTesting = true
@@ -635,6 +584,96 @@ class PostHogIntegrationInstallationTest {
                 #expect(event.distinctId == "killed-user")
                 #expect(event.properties["$exception_source"] as? String == "ios.low_memory_kill")
             }
+
+            @Test("opting out before the first live config resolves doesn't drop a previous run's kill")
+            func optOutBeforeFirstLiveConfigKeepsPriorKill() async throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
+
+                server.remoteConfigErrorTracking = ["autocaptureExceptions": true]
+                server.configResponseDelay = 0.5
+                let config = killReportingConfig(liveConfig: true)
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+                try seedKilledRun(storage)
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+
+                sut.optOut()
+                await waitUntil(timeout: 10) { sut.remoteConfig?.hasFetchedRemoteConfig == true }
+                await MainActor.run {}
+
+                sut.optIn()
+
+                let exception = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
+                #expect(exception.distinctId == "killed-user")
+                #expect(exception.properties["$exception_source"] as? String == "ios.low_memory_kill")
+            }
+
+            @Test("a kill found before the project setting is known is reported on a later launch")
+            func unresolvedKillIsReportedOnALaterLaunch() throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
+
+                // Offline: no cached config and no live one, so the setting stays unknown for this launch.
+                let config = killReportingConfig(liveConfig: false)
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+                try seedKilledRun(storage)
+
+                let offline = PostHogSDK.with(config)
+                offline.close()
+                PostHogErrorTrackingAutoCaptureIntegration.clearInstalls()
+
+                // The next launch has a cached config turning autocapture on.
+                let relaunchConfig = killReportingConfig(liveConfig: false, projectToken: config.projectToken)
+                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": true]])
+                let sut = PostHogSDK.with(relaunchConfig)
+                defer { sut.close() }
+
+                let event = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
+                #expect(event.distinctId == "killed-user")
+                #expect(event.properties["$exception_source"] as? String == "ios.low_memory_kill")
+            }
+
+            @Test("a kill of a run that was opted in is reported once an opted-out launch opts in again")
+            func optedOutLaunchReportsKillAfterOptIn() throws {
+                var usesMetricKit = false
+                #if os(iOS) && compiler(>=6.4)
+                    if #available(iOS 27.0, *) { usesMetricKit = true }
+                #endif
+                guard !usesMetricKit else { return }
+                PHPLCrashReporter(configuration: PHPLCrashReporterConfig.defaultConfiguration())?.purgePendingCrashReport()
+
+                let config = killReportingConfig(liveConfig: false)
+                config.optOut = true
+                let storage = PostHogStorage(config)
+                storage.reset()
+                defer { storage.reset() }
+                storage.setDictionary(forKey: .remoteConfig, contents: ["errorTracking": ["autocaptureExceptions": true]])
+                try seedKilledRun(storage)
+
+                let sut = PostHogSDK.with(config)
+                defer { sut.close() }
+                #expect(sut.getErrorTrackingIntegration() == nil)
+
+                sut.optIn()
+
+                let event = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
+                #expect(event.distinctId == "killed-user")
+                #expect(event.properties["$exception_source"] as? String == "ios.low_memory_kill")
+            }
         #endif
 
         #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
@@ -677,24 +716,6 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
-        @Test("error tracking integration stays installed when an enabling live config is stored but not yet applied")
-        func errorTrackingStaysInstalledWhileLiveConfigIsBeingApplied() async {
-            // First launch: no cached config. The live /config enabling autocapture is stored, but its
-            // error tracking setting isn't applied yet when the integration checks.
-            PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = { postHog in
-                postHog.remoteConfig?.storeLiveRemoteConfigWithoutApplyingForTesting(["errorTracking": ["autocaptureExceptions": true]])
-            }
-            defer { PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = nil }
-
-            let sut = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true)
-            defer { sut.close() }
-
-            // The dispatched check runs on main; let it run.
-            await MainActor.run {}
-            await MainActor.run {}
-            #expect(sut.getErrorTrackingIntegration() != nil)
-        }
-
         @Test("error tracking integration uninstalls when a disabling live config landed during an off-main install")
         func errorTrackingUninstallsWhenRemoteConfigLandedDuringOffMainInstall() async {
             PostHogErrorTrackingAutoCaptureIntegration.beforeWatchingRemoteConfigForTesting = { postHog in
@@ -712,6 +733,66 @@ class PostHogIntegrationInstallationTest {
 
             await waitUntil(timeout: 5) { sut.getErrorTrackingIntegration() == nil }
             #expect(sut.getErrorTrackingIntegration() == nil)
+        }
+
+        @Test("error tracking integration still uninstalls when reset() runs before main drains a disabling live config")
+        func errorTrackingUninstallsWhenResetRunsBeforeMainDrainsDisablingConfig() async throws {
+            server.remoteConfigErrorTracking = ["autocaptureExceptions": false]
+            // Lands after install, which would otherwise skip the integration.
+            server.configResponseDelay = 0.1
+            server.flagsResponseDelay = 0.2
+
+            let token = "test_error_tracking_\(UUID().uuidString)"
+            let config = PostHogConfig(projectToken: token, host: "http://localhost:9001")
+            config.disableRemoteConfigForTesting = false
+            config.preloadFeatureFlags = false
+            config.disableFlushOnBackgroundForTesting = true
+            config.disableReachabilityForTesting = true
+            config.errorTrackingConfig.autoCapture = true
+
+            let storage = PostHogStorage(config)
+            defer { storage.reset() }
+            storage.remove(key: .remoteConfig)
+
+            let sut: PostHogSDK = try await MainActor.run {
+                let sut = PostHogSDK.with(config)
+                #expect(sut.getErrorTrackingIntegration() != nil)
+                let deadline = Date().addingTimeInterval(5)
+                while sut.remoteConfig?.hasFetchedRemoteConfig != true, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                try #require(sut.remoteConfig?.hasFetchedRemoteConfig == true)
+                // Before main runs the queued onRemoteConfigLoaded.
+                sut.reset()
+                return sut
+            }
+            defer { sut.close() }
+
+            await MainActor.run {}
+            await MainActor.run {}
+            try await Task.sleep(nanoseconds: 400_000_000)
+            await MainActor.run {}
+
+            #expect(sut.getErrorTrackingIntegration() == nil)
+        }
+
+        @Test("removing an integration that's no longer installed doesn't clear the install state of its replacement")
+        func staleRemoveIntegrationDoesNotClearInstallState() throws {
+            let first = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true)
+            defer { first.close() }
+            let staleIntegration = try #require(first.getErrorTrackingIntegration())
+
+            first.optOut()
+            first.optIn()
+            let activeIntegration = try #require(first.getErrorTrackingIntegration())
+            try #require(activeIntegration !== staleIntegration)
+
+            first.removeIntegration(staleIntegration)
+
+            #expect(first.getErrorTrackingIntegration() === activeIntegration)
+            let second = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true)
+            defer { second.close() }
+            #expect(second.getErrorTrackingIntegration() == nil)
         }
 
         @Test("error tracking integration uninstalls when a live config has no error tracking setting")

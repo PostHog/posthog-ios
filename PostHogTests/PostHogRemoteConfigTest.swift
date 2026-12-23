@@ -972,8 +972,7 @@ enum PostHogRemoteConfigTest {
             let sut = getSut(storage: storage, config: config)
 
             #expect(sut.isAutocaptureExceptionsEnabled() == true)
-            #expect(sut.isAutocaptureExceptionsResolved() == true)
-            #expect(sut.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) == false)
+            #expect(sut.autocaptureExceptionsSetting() == true)
         }
 
         @Test("a config without an errorTracking setting turns exception autocapture off")
@@ -986,13 +985,9 @@ enum PostHogRemoteConfigTest {
             let sut = getSut(storage: storage, config: config)
             #expect(sut.isAutocaptureExceptionsEnabled() == true)
 
-            // Stored but not applied yet: already counts as off.
-            sut.storeLiveRemoteConfigWithoutApplyingForTesting(["sessionRecording": false])
-            #expect(sut.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) == true)
-
             sut.applyLiveRemoteConfigWithoutNotifyingForTesting(["sessionRecording": false])
             #expect(sut.isAutocaptureExceptionsEnabled() == false)
-            #expect(sut.isAutocaptureExceptionsDisabledByConfig() == true)
+            #expect(sut.autocaptureExceptionsSetting() == false)
         }
 
         @Test("enables autocapture exceptions from remote config dict")
@@ -1036,14 +1031,12 @@ enum PostHogRemoteConfigTest {
             await reloadRemoteConfig(sut)
             #expect(sut.isAutocaptureExceptionsEnabled() == true)
 
-            // Mimic reset(): storage.reset() wipes the cached remote config but KEEPS the persisted
-            // .errorTracking slice (project-level, not user data); clear() zeroes the in-memory flag.
+            // reset(): the setting is project-level, like the cached remote config, so clear() keeps it.
             storage.reset()
             sut.clear()
-            #expect(sut.isAutocaptureExceptionsEnabled() == false)
+            #expect(sut.isAutocaptureExceptionsEnabled() == true)
 
-            // The post-reset /flags reload carries no errorTracking and the cached remote config is
-            // gone, so autocapture must re-arm from the persisted .errorTracking slice.
+            // The post-reset /flags reload carries no errorTracking and doesn't change it.
             await loadFeatureFlags(sut)
             #expect(sut.isAutocaptureExceptionsEnabled() == true)
         }
@@ -1146,7 +1139,7 @@ enum PostHogRemoteConfigTest {
 
             storage.reset()
             sut.clear()
-            #expect(sut.isAutocaptureExceptionsEnabled() == false)
+            #expect(sut.isAutocaptureExceptionsEnabled() == true)
 
             server.quotaLimitFeatureFlags = true
             await loadFeatureFlags(sut)

@@ -102,6 +102,44 @@ enum PostHogLowMemoryKillDetector {
         return true
     }
 
+    static let pendingKillsFileName = "posthog.pendingLowMemoryKills.json"
+    /// Bounds the file if the project's setting stays unknown across many kills.
+    static let maxPendingKills = 10
+
+    /// Saves a kill found before the project's autocapture setting is known. Callers serialize access.
+    static func savePendingKill(_ context: [String: Any], timestamp: Date, in directory: URL) {
+        var kills = loadPendingKills(in: directory).map { kill -> [String: Any] in
+            ["context": kill.context, "timestamp": kill.timestamp.timeIntervalSince1970]
+        }
+        kills.append(["context": context, "timestamp": timestamp.timeIntervalSince1970])
+        let url = directory.appendingPathComponent(pendingKillsFileName)
+        guard let data = try? JSONSerialization.data(withJSONObject: Array(kills.suffix(maxPendingKills))) else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            hedgeLog("Saving a pending low memory kill failed: \(error)")
+        }
+    }
+
+    /// Kills saved with `savePendingKill`, oldest first. Ones older than the saved contexts' age limit are left out.
+    static func loadPendingKills(in directory: URL) -> [(context: [String: Any], timestamp: Date)] {
+        let url = directory.appendingPathComponent(pendingKillsFileName)
+        guard let data = try? Data(contentsOf: url),
+              let kills = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else { return [] }
+        let oldest = Date().addingTimeInterval(-PostHogProcessContextStore.maxAge).timeIntervalSince1970
+        return kills.compactMap { kill in
+            guard let context = kill["context"] as? [String: Any],
+                  let timestamp = (kill["timestamp"] as? NSNumber)?.doubleValue, timestamp >= oldest
+            else { return nil }
+            return (context, Date(timeIntervalSince1970: timestamp))
+        }
+    }
+
+    static func removePendingKills(in directory: URL) {
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(pendingKillsFileName))
+    }
+
     static func exceptionProperties() -> [String: Any] {
         [
             "$exception_level": "fatal",

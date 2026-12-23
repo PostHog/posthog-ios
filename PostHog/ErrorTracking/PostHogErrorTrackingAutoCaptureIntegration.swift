@@ -27,13 +27,26 @@ import Foundation
         private var contextChangedToken: RegistrationToken?
         private var exceptionStepsChangedToken: RegistrationToken?
         private var pendingReplayTouchesChangedToken: RegistrationToken?
-        private var remoteConfigLoadedToken: RegistrationToken?
+        /// Written from main (the live config callback) and from `uninstall`, which may run off main.
+        private var remoteConfigLoadedToken: RegistrationToken? {
+            get { remoteConfigTokenLock.withLock { _remoteConfigLoadedToken } }
+            set {
+                // Released outside the lock: dropping a token unsubscribes, which takes the event's own lock.
+                let old = remoteConfigTokenLock.withLock { () -> RegistrationToken? in
+                    let old = _remoteConfigLoadedToken
+                    _remoteConfigLoadedToken = newValue
+                    return old
+                }
+                _ = old
+            }
+        }
+
+        private var _remoteConfigLoadedToken: RegistrationToken?
+        private let remoteConfigTokenLock = NSLock()
         private var processContextStore: PostHogProcessContextStore?
         private var runStateTracker: PostHogRunStateTracker?
         private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
-        /// A previous run's kill found before the project's autocapture setting was known. Sent once a config
-        /// says autocapture is on, dropped if it says off. Guarded by `pendingKillLock`.
-        private var pendingKill: (context: [String: Any]?, timestamp: Date)?
+        /// Serializes sending or dropping the saved pending kills.
         private let pendingKillLock = NSLock()
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
@@ -50,21 +63,17 @@ import Foundation
             // `hasFetchedRemoteConfig` but stores none, so pair it with a data-present check;
             // `hasFetchedRemoteConfig` also flips last (after the config is stored and applied), so
             // the pairing never reads a half-applied live config.
-            let hasRemoteConfig = postHog.remoteConfig?.hasCachedRemoteConfig == true
-                || (postHog.remoteConfig?.hasFetchedRemoteConfig == true
-                    && postHog.remoteConfig?.getRemoteConfig() != nil)
-            if hasRemoteConfig,
-               postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
-            {
+            if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
                 // The native handler can't be torn down once enabled, so a crash during a prior
                 // default-on first-launch window may have left a report on disk. Config now says
                 // autocapture is disabled, so purge it rather than let a later re-enable transmit
                 // a crash that happened while the project was opted out.
                 purgePendingCrashReportIfNeeded()
                 // An app extension may share its host's storage, where the host keeps its own kill data.
-                if Self.ownsKillData, let appFolderUrl = postHog.storage?.appFolderUrl {
+                if Self.ownsKillData, !isExtension(), let appFolderUrl = postHog.storage?.appFolderUrl {
                     purgeProcessContexts(postHog)
                     PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                    PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
                 }
 
                 // The disable verdict may have come purely from a disk-cached config. If the live
@@ -137,9 +146,9 @@ import Foundation
                 memoryPressureMonitor?.stop()
                 memoryPressureMonitor = nil
                 // The saved state goes, so a later kill of this process isn't reported.
+                // Saved pending kills stay: they were recorded with consent, and are sent once it's given again.
                 runStateTracker?.stop()
                 runStateTracker = nil
-                pendingKillLock.withLock { pendingKill = nil }
                 remoteConfigLoadedToken = nil
                 contextChangedToken = nil
                 exceptionStepsChangedToken = nil
@@ -253,7 +262,10 @@ import Foundation
             #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
                 if #available(iOS 27.0, *) {
                     // MetricKit reports these kills with a stack trace, so nothing is inferred.
-                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                    if !isExtension() {
+                        PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                        PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                    }
                     return false
                 }
             #endif
@@ -267,6 +279,7 @@ import Foundation
             guard Self.captureLowMemoryKillsSetting(postHog) else {
                 // Without this setting nothing saves or prunes contexts here, and they hold identity and properties.
                 PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
                 purgeProcessContexts(postHog)
                 return false
             }
@@ -282,40 +295,53 @@ import Foundation
                     tracker?.setInitialForeground(lifecycle.isActive)
                 }
             }
-            guard let previous,
-                  PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
-            else { return true }
-
-            // Taken now: the context store created next deletes a context left under this process's ID.
-            let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
-            let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId)
-            // Whichever was written last is closest to when the process was killed.
-            // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
-            let lastWritten = saved?.lastWritten.timeIntervalSinceReferenceDate ?? 0
-            let timestamp = Date(timeIntervalSinceReferenceDate: max(previous.updatedAt.timeIntervalSinceReferenceDate, lastWritten))
-            pendingKillLock.withLock { pendingKill = (saved?.context, timestamp) }
+            if let previous,
+               PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
+            {
+                // Taken now: the context store created next deletes a context left under this process's ID.
+                let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+                // Without a saved context there's no one to attribute the kill to, so it's never sent.
+                if let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId) {
+                    // Whichever was written last is closest to when the process was killed.
+                    // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
+                    let timestamp = Date(timeIntervalSinceReferenceDate: max(previous.updatedAt.timeIntervalSinceReferenceDate,
+                                                                             saved.lastWritten.timeIntervalSinceReferenceDate))
+                    // Saved until the project's setting decides: an opt-out or the app ending before then must not lose it.
+                    pendingKillLock.withLock {
+                        PostHogLowMemoryKillDetector.savePendingKill(saved.context, timestamp: timestamp, in: appFolderUrl)
+                    }
+                }
+            }
             #if TESTING
                 Self.beforeReportingKillForTesting?(postHog)
             #endif
-            reportPendingKillIfResolved(postHog)
+            reportPendingKillsIfResolved(postHog)
             return true
         }
 
-        /// Sends or drops the pending kill once the project's autocapture setting is known. Until then it waits:
-        /// with no cached config, a first live `/config` may still turn autocapture off.
-        private func reportPendingKillIfResolved(_ postHog: PostHogSDK) {
-            guard let remoteConfig = postHog.remoteConfig, remoteConfig.isAutocaptureExceptionsResolved(),
-                  let kill = takePendingKill()
+        /// Sends or drops the saved pending kills once the project's autocapture setting is known. Until then they
+        /// wait: with no cached config, a first live `/config` may still turn autocapture off.
+        private func reportPendingKillsIfResolved(_ postHog: PostHogSDK) {
+            guard runStateTracker != nil, let appFolderUrl = postHog.storage?.appFolderUrl,
+                  let enabled = postHog.remoteConfig?.autocaptureExceptionsSetting()
             else { return }
-            // A newer live /config may be stored but not yet applied.
-            if remoteConfig.isAutocaptureExceptionsDisabledByConfig(includingUnapplied: true) {
-                hedgeLog("Low memory kill of the previous run not reported: exception autocapture is off in remote config")
-                return
-            }
-            if PostHogTerminationReport.capture(PostHogLowMemoryKillDetector.exceptionProperties(), saved: kill.context,
-                                                timestamp: kill.timestamp, postHog: postHog)
-            {
-                hedgeLog("Low memory kill of the previous run reported")
+            pendingKillLock.withLock {
+                let kills = PostHogLowMemoryKillDetector.loadPendingKills(in: appFolderUrl)
+                guard !kills.isEmpty else { return }
+                guard enabled else {
+                    PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                    hedgeLog("Low memory kill of a previous run not reported: exception autocapture is off in remote config")
+                    return
+                }
+                // Opted out since install: the kills wait for the next opt-in.
+                guard !postHog.isOptOut() else { return }
+                PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                let properties = PostHogLowMemoryKillDetector.exceptionProperties()
+                for kill in kills {
+                    if PostHogTerminationReport.capture(properties, saved: kill.context, timestamp: kill.timestamp, postHog: postHog) {
+                        hedgeLog("Low memory kill of a previous run reported")
+                    }
+                }
             }
         }
 
@@ -335,6 +361,7 @@ import Foundation
             }
             guard unused else { return }
             PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+            PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
             try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
         }
 
@@ -364,19 +391,11 @@ import Foundation
             }
         }
 
-        private func takePendingKill() -> (context: [String: Any]?, timestamp: Date)? {
-            pendingKillLock.withLock {
-                defer { pendingKill = nil }
-                return pendingKill
-            }
-        }
-
         private func applyRemoteConfig(_ postHog: PostHogSDK) {
             guard self.postHog === postHog else { return }
-            // Before removal, which drops a pending kill without sending it.
-            reportPendingKillIfResolved(postHog)
+            reportPendingKillsIfResolved(postHog)
             // Only an applied config counts: before one is applied the setting reads as off by default.
-            if postHog.remoteConfig?.isAutocaptureExceptionsDisabledByConfig() == true {
+            if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
                 postHog.removeIntegration(self)
             }
         }

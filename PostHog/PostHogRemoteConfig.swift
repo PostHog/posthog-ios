@@ -43,10 +43,9 @@ class PostHogRemoteConfig {
     private var pushAppIds: [String]?
     /// app_ids that became registerable on the most recent /config read, drained by the handler.
     private var newlyRegisterablePushAppIds: Set<String> = []
-    private var autoCaptureExceptions = false
-    /// Whether a config (cached or live) has been applied to `autoCaptureExceptions`. Until then its `false`
-    /// is the default, not the project's setting.
-    private var autoCaptureExceptionsResolved = false
+    /// The project's exception autocapture setting, `nil` until a cached or live config is applied. Project-level,
+    /// so it's kept across `clear()`, like the cached `.remoteConfig` it comes from.
+    private var autoCaptureExceptions: Bool?
 
     private var flags: [String: Any]?
     private var featureFlags: [String: Any]?
@@ -267,9 +266,12 @@ class PostHogRemoteConfig {
         api.remoteConfig { config, _ in
             if let config {
                 // cache config
+                // The error tracking setting is applied together with the stored config, so readers never see one
+                // without the other.
                 self.remoteConfigLock.withLock {
                     self.remoteConfig = config
                     self.storage.setDictionary(forKey: .remoteConfig, contents: config)
+                    self.applyErrorTrackingConfig(from: config)
                 }
 
                 // process session replay config
@@ -278,9 +280,6 @@ class PostHogRemoteConfig {
                     // No generation: the project's replay config applies even after a reset().
                     self.processSessionRecordingConfig(config, featureFlags: featureFlags ?? [:])
                 #endif
-
-                // process error tracking config
-                self.processErrorTrackingConfig(config)
 
                 // process push config. Unlike the others this is not re-armed from cache on the
                 // /flags paths below: the in-memory list already holds the cached value, and a
@@ -878,7 +877,6 @@ class PostHogRemoteConfig {
         let enabled = Self.isAutocaptureExceptionsEnabled(in: config)
         errorTrackingLock.withLock {
             autoCaptureExceptions = enabled
-            autoCaptureExceptionsResolved = true
         }
     }
 
@@ -892,27 +890,13 @@ class PostHogRemoteConfig {
     }
 
     /// Returns whether autocapture of exceptions is enabled based on the remote config.
-    /// The remote config must have `autocaptureExceptions` set to `true` or a dictionary.
     func isAutocaptureExceptionsEnabled() -> Bool {
+        errorTrackingLock.withLock { autoCaptureExceptions == true }
+    }
+
+    /// The project's exception autocapture setting, or `nil` while no config has been applied.
+    func autocaptureExceptionsSetting() -> Bool? {
         errorTrackingLock.withLock { autoCaptureExceptions }
-    }
-
-    /// Whether a config has been applied to the exception autocapture setting, so it reflects the project.
-    func isAutocaptureExceptionsResolved() -> Bool {
-        errorTrackingLock.withLock { autoCaptureExceptionsResolved }
-    }
-
-    /// Whether an applied config has turned exception autocapture off. False while no config has been applied,
-    /// even though the setting reads as off by default.
-    ///
-    /// - Parameter includingUnapplied: Also checks the stored `/config`, which may be newer than the applied
-    ///   setting while a live response is being applied.
-    func isAutocaptureExceptionsDisabledByConfig(includingUnapplied: Bool = false) -> Bool {
-        if errorTrackingLock.withLock({ autoCaptureExceptionsResolved && !autoCaptureExceptions }) {
-            return true
-        }
-        guard includingUnapplied, let stored = remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return false }
-        return !Self.isAutocaptureExceptionsEnabled(in: stored)
     }
 
     /// `nil` reports a failed load. Bootstrap notifications leave the latest load outcome unchanged.
@@ -1477,11 +1461,6 @@ class PostHogRemoteConfig {
             #endif
         }
 
-        errorTrackingLock.withLock {
-            autoCaptureExceptions = false
-            autoCaptureExceptionsResolved = false
-        }
-
         // Clear person and group properties for flags
         resetPersonPropertiesForFlags()
         resetGroupPropertiesForFlags()
@@ -1618,23 +1597,14 @@ struct FeatureFlagsLoadResult {
             }
         }
 
-        /// Stores a `/config` response as a live fetch does before applying it, so tests can observe the
-        /// moment between the two.
-        func storeLiveRemoteConfigWithoutApplyingForTesting(_ config: [String: Any]) {
-            remoteConfigLock.withLock {
-                remoteConfig = config
-                storage.setDictionary(forKey: .remoteConfig, contents: config)
-            }
-        }
-
         /// Stores and applies a `/config` response as a live fetch would, without notifying
         /// `onRemoteConfigLoaded`, so tests can simulate a response that landed before a subscriber existed.
         func applyLiveRemoteConfigWithoutNotifyingForTesting(_ config: [String: Any]) {
             remoteConfigLock.withLock {
                 remoteConfig = config
                 storage.setDictionary(forKey: .remoteConfig, contents: config)
+                applyErrorTrackingConfig(from: config)
             }
-            processErrorTrackingConfig(config)
             remoteConfigLock.withLock {
                 remoteConfigDidFetch = true
                 remoteConfigLoadedSinceSetup = true

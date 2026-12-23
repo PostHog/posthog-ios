@@ -42,37 +42,52 @@
             postHog: PostHogSDK?
         ) async throws -> (Result, URLResponse) {
             #if !SWIFT_PACKAGE || SessionReplay
+                let instance = postHog ?? PostHogSDK.shared
                 if let request,
                    !PostHogNetworkPayloadCleaner.isSupportedHTTPURL(request.url)
                    || PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request)
+                   || PostHogSessionReplayNetworkPlugin.shouldIgnoreNetworkRequest(
+                       url: request.url,
+                       apiHost: instance.config.host,
+                       snapshotEndpoint: instance.config.snapshotEndpoint
+                   )
                 {
                     return try await action()
                 }
 
-                let instance = postHog ?? PostHogSDK.shared
                 let timestamp = Date()
                 let startMillis = getMonotonicTimeInMilliseconds()
-                let startState = instance.sessionReplayNetworkCaptureState()
+                var startState = instance.sessionReplayNetworkCaptureState()
                 let startedTimingEligible = instance.isSetUp
                     && !instance.isOptOut()
-                    && instance.config.sessionReplayConfig.captureNetworkTelemetry
                     && !startState.explicitlyStopped
                 let sessionId = startedTimingEligible ? instance.sessionManager.getSessionId(at: timestamp) : nil
+                if sessionId != nil, !startState.replayActive {
+                    startState = instance.sessionReplayNetworkCaptureState()
+                }
+                let sessionReplayConfig = instance.config.sessionReplayConfig
                 let canCapturePayloadsAtStart = startedTimingEligible
+                    && sessionReplayConfig.captureNetworkTelemetry
                     && startState.remoteNetworkTimingEnabled
                     && startState.replayActive
-                let rawRequestHeaders = (canCapturePayloadsAtStart
-                    && instance.config.sessionReplayConfig.captureNetworkHeaders
-                    && startState.remoteRecordHeaders)
+                let resolvedStartPayloads = PostHogRemoteNetworkPayloadCapture.resolve(
+                    local: (
+                        headers: sessionReplayConfig.captureNetworkHeaders,
+                        bodies: sessionReplayConfig.captureNetworkBodies
+                    ),
+                    remote: PostHogRemoteNetworkPayloadCapture(
+                        recordHeaders: startState.remoteRecordHeaders,
+                        recordBody: startState.remoteRecordBody
+                    )
+                )
+                let rawRequestHeaders = (canCapturePayloadsAtStart && resolvedStartPayloads.recordHeaders)
                     ? request?.allHTTPHeaderFields
                     : nil
                 let requestBodyInput = URLSessionInterceptor.prepareRequestBodyInput(
                     request: request,
                     uploadBody: uploadBody,
                     url: request?.url,
-                    captureBodies: canCapturePayloadsAtStart
-                        && instance.config.sessionReplayConfig.captureNetworkBodies
-                        && startState.remoteRecordBody
+                    captureBodies: canCapturePayloadsAtStart && resolvedStartPayloads.recordBody
                 )
                 let requestBodyLength = startedTimingEligible
                     ? URLSessionInterceptor.knownRequestBodySize(request: request, uploadBody: uploadBody)
@@ -349,15 +364,13 @@
                 guard context.startedTimingEligible,
                       let sessionId = context.sessionId,
                       instance.isSetUp,
-                      !instance.isOptOut(),
-                      instance.config.sessionReplayConfig.captureNetworkTelemetry
+                      !instance.isOptOut()
                 else {
                     return
                 }
 
                 let endState = instance.sessionReplayNetworkCaptureState()
-                guard endState.remoteNetworkTimingEnabled,
-                      endState.replayActive,
+                guard endState.replayActive,
                       !endState.explicitlyStopped,
                       endState.matchesGeneration(of: context.startState)
                 else {
@@ -376,6 +389,22 @@
                     return
                 }
 
+                let sessionReplayConfig = instance.config.sessionReplayConfig
+                let resolvedEndPayloads = PostHogRemoteNetworkPayloadCapture.resolve(
+                    local: (
+                        headers: sessionReplayConfig.captureNetworkHeaders,
+                        bodies: sessionReplayConfig.captureNetworkBodies
+                    ),
+                    remote: PostHogRemoteNetworkPayloadCapture(
+                        recordHeaders: endState.remoteRecordHeaders,
+                        recordBody: endState.remoteRecordBody
+                    )
+                )
+                let canCaptureBodiesAtEnd = context.startState.replayActive
+                    && sessionReplayConfig.captureNetworkTelemetry
+                    && context.startState.remoteNetworkTimingEnabled
+                    && endState.remoteNetworkTimingEnabled
+                    && resolvedEndPayloads.recordBody
                 let httpMethod = context.request?.httpMethod ?? "GET"
                 let preparedResponse = URLSessionInterceptor.prepareResponseBodyInput(
                     data: responseData,
@@ -384,9 +413,7 @@
                     response: response,
                     error: error,
                     isDownloadTask: context.isDownload,
-                    captureBodies: context.startState.replayActive
-                        && instance.config.sessionReplayConfig.captureNetworkBodies
-                        && endState.remoteRecordBody
+                    captureBodies: canCaptureBodiesAtEnd
                 )
                 let duration = end >= context.start ? Int64(end - context.start) : 0
                 let urlString = effectiveURL?.absoluteString ?? ""
@@ -420,7 +447,8 @@
                         response: response,
                         responseBodyInput: preparedResponse.input,
                         sawResponseBodyBytes: preparedResponse.sawBytes,
-                        error: error
+                        error: error,
+                        requiresTimingGatesForRecord: false
                     )
                 )
             }

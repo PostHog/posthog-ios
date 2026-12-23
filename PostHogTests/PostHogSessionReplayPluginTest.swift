@@ -404,9 +404,11 @@
 
             let beforeStart = inactiveSut.sessionReplayNetworkCaptureState()
             #expect(beforeStart.replayActive == false)
+            #expect(beforeStart.optedOut == false)
             #expect(beforeStart.explicitlyStopped == false)
             #expect(beforeStart.replayActivationGeneration == 0)
             #expect(beforeStart.stopGeneration == 0)
+            #expect(beforeStart.lifecycleGeneration == 0)
             #expect(beforeStart.remoteNetworkTimingEnabled == true)
             #expect(beforeStart.remoteRecordHeaders == true)
             #expect(beforeStart.remoteRecordBody == true)
@@ -415,6 +417,7 @@
 
             let afterStart = inactiveSut.sessionReplayNetworkCaptureState()
             #expect(afterStart.replayActive == true)
+            #expect(afterStart.optedOut == false)
             #expect(afterStart.explicitlyStopped == false)
             #expect(afterStart.replayActivationGeneration == 1)
             #expect(afterStart.stopGeneration == 0)
@@ -428,9 +431,11 @@
 
             let initialActive = activeSut.sessionReplayNetworkCaptureState()
             #expect(initialActive.replayActive == true)
+            #expect(initialActive.optedOut == false)
             #expect(initialActive.explicitlyStopped == false)
             #expect(initialActive.replayActivationGeneration == 1)
             #expect(initialActive.stopGeneration == 0)
+            #expect(initialActive.lifecycleGeneration == 0)
         }
 
         @Test("stopSessionRecording increments stopGeneration while active and inactive, and ignores opt-out")
@@ -443,8 +448,10 @@
 
             let initial = inactiveSut.sessionReplayNetworkCaptureState()
             #expect(initial.replayActive == false)
+            #expect(initial.optedOut == false)
             #expect(initial.explicitlyStopped == false)
             #expect(initial.stopGeneration == 0)
+            #expect(initial.lifecycleGeneration == 0)
 
             inactiveSut.stopSessionRecording()
             let firstStop = inactiveSut.sessionReplayNetworkCaptureState()
@@ -460,10 +467,12 @@
 
             inactiveSut.optOut()
             let optedOut = inactiveSut.sessionReplayNetworkCaptureState()
+            #expect(optedOut.optedOut == true)
             #expect(optedOut.lifecycleGeneration == secondStop.lifecycleGeneration + 1)
 
             inactiveSut.stopSessionRecording()
             let stopWhileOptedOut = inactiveSut.sessionReplayNetworkCaptureState()
+            #expect(stopWhileOptedOut.optedOut == true)
             #expect(stopWhileOptedOut.stopGeneration == 2)
             #expect(stopWhileOptedOut.explicitlyStopped == true)
 
@@ -475,18 +484,22 @@
 
             let activeInitial = activeSut.sessionReplayNetworkCaptureState()
             #expect(activeInitial.replayActive == true)
+            #expect(activeInitial.optedOut == false)
             #expect(activeInitial.replayActivationGeneration == 1)
             #expect(activeInitial.stopGeneration == 0)
+            #expect(activeInitial.lifecycleGeneration == 0)
 
             activeSut.stopSessionRecording()
             let afterActiveStop = activeSut.sessionReplayNetworkCaptureState()
             #expect(afterActiveStop.replayActive == false)
+            #expect(afterActiveStop.optedOut == false)
             #expect(afterActiveStop.explicitlyStopped == true)
             #expect(afterActiveStop.replayActivationGeneration == 1)
             #expect(afterActiveStop.stopGeneration == 1)
 
             activeSut.optOut()
             let activeOptedOut = activeSut.sessionReplayNetworkCaptureState()
+            #expect(activeOptedOut.optedOut == true)
             #expect(activeOptedOut.lifecycleGeneration == afterActiveStop.lifecycleGeneration + 1)
             activeSut.stopSessionRecording()
             #expect(activeSut.sessionReplayNetworkCaptureState().stopGeneration == 1)
@@ -501,6 +514,8 @@
             defer { sut.close() }
 
             let initial = sut.sessionReplayNetworkCaptureState()
+            #expect(initial.optedOut == false)
+            #expect(initial.lifecycleGeneration == 0)
             #expect(initial.replayActivationGeneration == 1)
             #expect(initial.stopGeneration == 0)
 
@@ -514,6 +529,7 @@
             sut.startSessionRecording()
             let restarted = sut.sessionReplayNetworkCaptureState()
             #expect(restarted.replayActive == true)
+            #expect(restarted.optedOut == false)
             #expect(restarted.explicitlyStopped == false)
             #expect(restarted.replayActivationGeneration == 2)
             #expect(restarted.stopGeneration == 1)
@@ -600,6 +616,8 @@
             defer { sut.close() }
 
             let initial = sut.sessionReplayNetworkCaptureState()
+            #expect(initial.optedOut == false)
+            #expect(initial.lifecycleGeneration == 0)
             #expect(initial.stopGeneration == 0)
 
             let accepted = sut.captureWrapperReplayNetworkRecord(
@@ -645,6 +663,8 @@
 
             let initial = sut.sessionReplayNetworkCaptureState()
             #expect(initial.replayActive == false)
+            #expect(initial.optedOut == false)
+            #expect(initial.lifecycleGeneration == 0)
             #expect(initial.stopGeneration == 0)
 
             sut.startSessionRecording()
@@ -666,11 +686,13 @@
             #expect(requests[0]["responseBody"] == nil)
 
             sut.stopSessionRecording()
+            let stopped = sut.sessionReplayNetworkCaptureState()
             let rejectedWhileStopped = sut.captureWrapperReplayNetworkRecord(
                 sampleWrapperRequestItem(),
                 timestamp: Date(),
                 startMirrorState: .knownInactive,
-                startStopGeneration: sut.sessionReplayNetworkCaptureState().stopGeneration
+                startStopGeneration: stopped.stopGeneration,
+                startLifecycleGeneration: stopped.lifecycleGeneration
             )
             #expect(rejectedWhileStopped == false)
 
@@ -796,6 +818,7 @@
             sut.optOut()
             sut.optIn()
             let afterConsentToggle = sut.sessionReplayNetworkCaptureState()
+            #expect(afterConsentToggle.optedOut == false)
             #expect(afterConsentToggle.lifecycleGeneration == afterResetState.lifecycleGeneration + 2)
             #expect(sut.captureWrapperReplayNetworkRecord(
                 sampleWrapperRequestItem(),
@@ -808,6 +831,213 @@
 
             await drainReplayQueue()
             #expect(capturedNetworkRequests(from: snapshots).count == 3)
+        }
+
+        @Test("captureWrapperReplayNetworkRecord rejects unknown start mirror after close/setup, optOut/optIn, and inactive reset")
+        func wrapperCaptureRejectsUnknownMirrorAfterLifecycleTransitions() async {
+            let snapshots = ReplaySnapshots()
+
+            // close() + setup() keeps stop/activation/lifecycle counters monotonic and sets optedOut while closed.
+            let closeReSetupSut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true,
+                snapshots: snapshots
+            )
+            defer { closeReSetupSut.close() }
+            let savedConfig = closeReSetupSut.config
+            let beforeClose = closeReSetupSut.sessionReplayNetworkCaptureState()
+            #expect(beforeClose.optedOut == false)
+            #expect(beforeClose.lifecycleGeneration == 0)
+            #expect(beforeClose.stopGeneration == 0)
+            #expect(beforeClose.replayActivationGeneration == 1)
+
+            closeReSetupSut.close()
+            let whileClosed = closeReSetupSut.sessionReplayNetworkCaptureState()
+            #expect(whileClosed.optedOut == true)
+            #expect(whileClosed.lifecycleGeneration == 1)
+            #expect(whileClosed.stopGeneration == 1)
+            #expect(whileClosed.replayActivationGeneration == 1)
+
+            closeReSetupSut.setup(savedConfig)
+            let afterReSetup = closeReSetupSut.sessionReplayNetworkCaptureState()
+            #expect(afterReSetup.optedOut == false)
+            #expect(afterReSetup.lifecycleGeneration == 2)
+            #expect(afterReSetup.stopGeneration == 1)
+            #expect(afterReSetup.replayActivationGeneration == 2)
+            #expect(closeReSetupSut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .unknown
+            ) == false)
+
+            // optOut() + optIn() bumps lifecycleGeneration so unknown start mirror fails closed.
+            let consentSut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true,
+                snapshots: snapshots
+            )
+            defer { consentSut.close() }
+            consentSut.optOut()
+            #expect(consentSut.sessionReplayNetworkCaptureState().optedOut == true)
+            consentSut.optIn()
+            let afterOptIn = consentSut.sessionReplayNetworkCaptureState()
+            #expect(afterOptIn.optedOut == false)
+            #expect(afterOptIn.lifecycleGeneration == 2)
+            #expect(consentSut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .unknown
+            ) == false)
+
+            // reset() while replay is inactive bumps lifecycleGeneration without bumping stopGeneration.
+            let inactiveResetSut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: false,
+                snapshots: snapshots
+            )
+            defer { inactiveResetSut.close() }
+            let beforeReset = inactiveResetSut.sessionReplayNetworkCaptureState()
+            #expect(beforeReset.replayActive == false)
+            #expect(beforeReset.stopGeneration == 0)
+            #expect(beforeReset.lifecycleGeneration == 0)
+
+            inactiveResetSut.reset()
+            inactiveResetSut.remoteConfig?.setSessionReplayFlagActiveForTesting(true)
+            let afterReset = inactiveResetSut.sessionReplayNetworkCaptureState()
+            #expect(afterReset.stopGeneration == 0)
+            #expect(afterReset.lifecycleGeneration == 1)
+
+            inactiveResetSut.startSessionRecording()
+            let afterStart = inactiveResetSut.sessionReplayNetworkCaptureState()
+            #expect(afterStart.replayActive == true)
+            #expect(afterStart.stopGeneration == 0)
+            #expect(afterStart.lifecycleGeneration == 1)
+            #expect(inactiveResetSut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .unknown
+            ) == false)
+
+            await drainReplayQueue()
+            #expect(capturedNetworkRequests(from: snapshots).isEmpty)
+        }
+
+        @Test("captureWrapperReplayNetworkRecord fails closed when required generation parameters are nil")
+        func wrapperCaptureRejectsNilGenerations() async {
+            let snapshots = ReplaySnapshots()
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: false,
+                snapshots: snapshots
+            )
+            defer { sut.close() }
+
+            let inactiveState = sut.sessionReplayNetworkCaptureState()
+            sut.startSessionRecording()
+            let activeState = sut.sessionReplayNetworkCaptureState()
+            #expect(activeState.replayActive == true)
+
+            #expect(sut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .active,
+                startReplayActivationGeneration: activeState.replayActivationGeneration,
+                startStopGeneration: activeState.stopGeneration,
+                startLifecycleGeneration: nil
+            ) == false)
+            #expect(sut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .knownInactive,
+                startStopGeneration: inactiveState.stopGeneration,
+                startLifecycleGeneration: nil
+            ) == false)
+            #expect(sut.captureWrapperReplayNetworkRecord(
+                sampleWrapperRequestItem(),
+                timestamp: Date(),
+                startMirrorState: .knownInactive,
+                startStopGeneration: nil,
+                startLifecycleGeneration: inactiveState.lifecycleGeneration
+            ) == false)
+
+            await drainReplayQueue()
+            #expect(capturedNetworkRequests(from: snapshots).isEmpty)
+        }
+
+        @Test("State change listener re-entrancy and concurrent lock acquisition complete without deadlock")
+        func stateChangeListenerConcurrentReentrancyDoesNotDeadlock() {
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true
+            )
+            defer { sut.close() }
+
+            final class RecordedStates: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [PostHogSessionReplayNetworkCaptureState] = []
+
+                func append(_ state: PostHogSessionReplayNetworkCaptureState) {
+                    lock.withLock { items.append(state) }
+                }
+
+                var all: [PostHogSessionReplayNetworkCaptureState] {
+                    lock.withLock { items }
+                }
+            }
+
+            // Recursive because synchronous listener delivery runs on the calling thread when no other delivery is active.
+            let customLock = NSRecursiveLock()
+            let recorded = RecordedStates()
+            let unsubscribe = sut.onSessionReplayNetworkCaptureStateChanged { state in
+                customLock.withLock {
+                    recorded.append(state)
+                    _ = sut.sessionReplayNetworkCaptureState()
+                    _ = sut.isSessionReplayActive()
+                }
+            }
+            defer { unsubscribe() }
+
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for iteration in 0 ..< 40 {
+                    customLock.withLock {
+                        if iteration.isMultiple(of: 2) {
+                            sut.stopSessionRecording()
+                        } else {
+                            sut.startSessionRecording()
+                        }
+                    }
+                }
+                group.leave()
+            }
+
+            for iteration in 0 ..< 40 {
+                if iteration.isMultiple(of: 2) {
+                    sut.stopSessionRecording()
+                } else {
+                    sut.startSessionRecording()
+                }
+            }
+
+            group.wait()
+
+            let finalState = sut.sessionReplayNetworkCaptureState()
+            let states = recorded.all
+            #expect(!states.isEmpty)
+            #expect(states.last == finalState)
+            for index in 1 ..< states.count {
+                let previous = states[index - 1]
+                let current = states[index]
+                #expect(previous != current)
+                #expect(previous.lifecycleGeneration <= current.lifecycleGeneration)
+                if previous.lifecycleGeneration == current.lifecycleGeneration {
+                    #expect(previous.stopGeneration <= current.stopGeneration)
+                    if previous.stopGeneration == current.stopGeneration {
+                        #expect(previous.replayActivationGeneration <= current.replayActivationGeneration)
+                    }
+                }
+            }
         }
 
         @Test("Network replay capture ignores PostHog ingestion requests", arguments: [

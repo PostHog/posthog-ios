@@ -961,7 +961,9 @@
         @Test("maskCallback receives pre-cleaned request, replaces default scrubber, and is not re-cleaned afterwards")
         func maskCallbackContract() throws {
             let url = try #require(URL(string: "https://user:pass@api.example.com/v1/users"))
-            let sample = makeSample(url: url.absoluteString, method: "POST", status: 201)
+            var sample = makeSample(url: url.absoluteString, method: "POST", status: 201)
+            sample.duration = 123
+            sample.decodedBodySize = 456
             let requestBody = Data(#"{"author":"Ada","password":"secret"}"#.utf8)
             let response = try makeResponse(
                 url: "https://api.example.com/v1/users",
@@ -973,6 +975,9 @@
             var observedAuthHeader: String?
             var observedSetCookie: String?
             var observedBody: String?
+            var observedTimestamp: Int64?
+            var observedDuration: NSNumber?
+            var observedTransferSize: NSNumber?
 
             let updated = try #require(
                 PostHogNetworkPayloadCleaner.apply(
@@ -991,12 +996,18 @@
                         observedAuthHeader = request.requestHeaders?["authorization"]
                         observedSetCookie = request.responseHeaders?["set-cookie"]
                         observedBody = request.requestBody
+                        observedTimestamp = request.timestamp
+                        observedDuration = request.duration
+                        observedTransferSize = request.transferSize
 
                         // Replace default scrubber: strip "password" but keep "author" (contains "auth").
                         request.requestBody = #"{"author":"Ada"}"#
                         request.requestHeaders?["authorization"] = "custom-kept"
                         request.url = "https://rewritten:cred@example.com/custom"
                         request.statusCode = NSNumber(value: 202)
+                        request.timestamp = 1_700_000_123_456
+                        request.duration = NSNumber(value: 321)
+                        request.transferSize = NSNumber(value: 654)
                         return request
                     }
                 )
@@ -1006,9 +1017,15 @@
             #expect(observedAuthHeader == "redacted")
             #expect(observedSetCookie == "redacted")
             #expect(observedBody == #"{"author":"Ada","password":"secret"}"#)
+            #expect(observedTimestamp == sample.timeOrigin.toMillis())
+            #expect(observedDuration == NSNumber(value: 123))
+            #expect(observedTransferSize == NSNumber(value: 456))
 
             #expect(updated.name == "https://rewritten:cred@example.com/custom")
             #expect(updated.responseStatus == 202)
+            #expect(updated.timeOrigin.toMillis() == 1_700_000_123_456)
+            #expect(updated.duration == 321)
+            #expect(updated.decodedBodySize == 654)
             #expect(updated.requestHeaders?["authorization"] == "custom-kept")
             #expect(updated.requestBody == #"{"author":"Ada"}"#)
         }

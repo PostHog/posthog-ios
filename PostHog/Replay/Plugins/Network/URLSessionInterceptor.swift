@@ -73,6 +73,7 @@
             var observedResponse: URLResponse?
             var responseBodyState: DelegateResponseBodyState = .buffering(nil)
             var sawResponseBodyBytes = false
+            var firstSeenCompletedAt: Date?
 
             init(
                 sample: NetworkSample,
@@ -97,6 +98,7 @@
             }
         }
 
+        private static let unwrappedCompletionGraceInterval: TimeInterval = 0.5
         private let tasksLock = NSLock()
         private let getStartState: () -> PostHogSessionReplayNetworkCaptureState?
         private let getCurrentState: () -> PostHogSessionReplayNetworkCaptureState?
@@ -236,7 +238,13 @@
             isDownloadTask: Bool,
             captureBodies: Bool
         ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
-            guard captureBodies, !isDownloadTask, let httpResponse = response as? HTTPURLResponse else {
+            guard captureBodies else {
+                return (.none, false)
+            }
+            if isDownloadTask {
+                return (.uncapturable, false)
+            }
+            guard let httpResponse = response as? HTTPURLResponse else {
                 return (.none, false)
             }
 
@@ -277,11 +285,14 @@
                 return (.declaredTooLarge, hasBytes)
             }
 
-            if error != nil {
-                return (.none, false)
-            }
+            return finalizeResponseBodyData(data, error: error)
+        }
 
-            guard let data, !data.isEmpty else {
+        private static func finalizeResponseBodyData(
+            _ data: Data?,
+            error: Error?
+        ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
+            guard error == nil, let data, !data.isEmpty else {
                 return (.none, false)
             }
             if data.count > PostHogNetworkPayloadCleaner.maxBodySizeBytes {
@@ -323,9 +334,10 @@
                 return
             }
 
+            let resolvedStartState = startState.replayActive ? startState : (getStartState() ?? startState)
             let expectedGeneration = tasksLock.withLock { generation }
-            let captureHeadersAtStart = startState.replayActive && shouldCaptureHeaders(startState)
-            let captureBodiesAtStart = startState.replayActive && shouldCaptureBodies(startState)
+            let captureHeadersAtStart = resolvedStartState.replayActive && shouldCaptureHeaders(resolvedStartState)
+            let captureBodiesAtStart = resolvedStartState.replayActive && shouldCaptureBodies(resolvedStartState)
             let rawRequestHeaders = captureHeadersAtStart ? request.allHTTPHeaderFields : nil
             let requestBodyLength = Self.knownRequestBodySize(request: request, uploadBody: uploadBody)
             let expectsDelegateCompletion = !hasCompletionHandler && (session?.delegate is PostHogURLSessionDelegate)
@@ -348,7 +360,7 @@
                 )
                 let tracked = TrackedSample(
                     sample: sample,
-                    startState: startState,
+                    startState: resolvedStartState,
                     requestURL: url,
                     rawRequestHeaders: rawRequestHeaders,
                     requestBodyInput: requestBodyInput,
@@ -378,13 +390,20 @@
                   currentState.replayActive,
                   !currentState.explicitlyStopped
             else {
-                tasksLock.withLock {
-                    if let removed = samplesByTask.removeValue(forKey: task) {
-                        removed.responseBodyState.clearBuffer()
-                    }
-                }
+                removeTrackedTaskAsync(task)
                 return
             }
+
+            let effectiveURL = task.originalRequest?.url ?? task.response?.url
+            let preparedResponse = Self.prepareResponseBodyInput(
+                data: responseData,
+                url: effectiveURL,
+                httpMethod: task.originalRequest?.httpMethod,
+                response: task.response,
+                error: error,
+                isDownloadTask: isDownloadTask,
+                captureBodies: shouldCaptureBodies(currentState)
+            )
 
             queue.async { [weak self] in
                 guard let self else { return }
@@ -394,27 +413,14 @@
                 }
 
                 if let tracked {
-                    let preparedResponse: (input: PostHogNetworkBodyInput, sawBytes: Bool)
-                    if tracked.startState.replayActive {
-                        let effectiveURL = task.originalRequest?.url ?? task.response?.url
-                        preparedResponse = Self.prepareResponseBodyInput(
-                            data: responseData,
-                            url: effectiveURL,
-                            httpMethod: task.originalRequest?.httpMethod,
-                            response: task.response,
-                            error: error,
-                            isDownloadTask: isDownloadTask,
-                            captureBodies: self.shouldCaptureBodies(currentState)
-                        )
-                    } else {
-                        preparedResponse = (.none, false)
-                    }
+                    let resolvedResponse: (input: PostHogNetworkBodyInput, sawBytes: Bool) =
+                        tracked.startState.replayActive ? preparedResponse : (.none, false)
                     self.finalize(
                         task: task,
                         tracked: tracked,
                         completionDate: completionDate,
-                        responseBodyInput: preparedResponse.input,
-                        sawResponseBodyBytes: preparedResponse.sawBytes,
+                        responseBodyInput: resolvedResponse.input,
+                        sawResponseBodyBytes: resolvedResponse.sawBytes,
                         error: error
                     )
                 }
@@ -432,7 +438,7 @@
                   currentState.remoteNetworkTimingEnabled,
                   !currentState.explicitlyStopped
             else {
-                handleReplayStopped()
+                removeTrackedTaskAsync(task)
                 return
             }
 
@@ -553,16 +559,36 @@
             canCaptureBodies: Bool,
             error: Error?
         ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
-            guard tracked.startState.replayActive,
-                  !tracked.isDownloadTask,
-                  canCaptureBodies
-            else {
+            guard tracked.startState.replayActive else {
                 return (.none, false)
             }
+            if tracked.isDownloadTask {
+                return (.uncapturable, false)
+            }
+            if case .disabled = bodyState {
+                return (.uncapturable, false)
+            }
+            guard canCaptureBodies else {
+                return (.none, false)
+            }
+            return resolveActiveDelegateBody(
+                task: task,
+                tracked: tracked,
+                bodyState: bodyState,
+                error: error
+            )
+        }
+
+        private static func resolveActiveDelegateBody(
+            task: URLSessionTask,
+            tracked: TrackedSample,
+            bodyState: DelegateResponseBodyState,
+            error: Error?
+        ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
             let sawBytes = tracked.sawResponseBodyBytes
             switch bodyState {
             case .disabled:
-                return (.none, false)
+                return (.uncapturable, false)
             case .deniedHost:
                 return (.deniedHost, sawBytes)
             case .declaredTooLarge:
@@ -570,25 +596,25 @@
             case .overflowed:
                 return error != nil ? (.none, false) : (.streamedTooLarge, true)
             case let .buffering(bufferedData):
-                if error != nil {
+                guard error == nil else {
                     return (.none, false)
                 }
                 if let bufferedData, !bufferedData.isEmpty {
                     return (.data(bufferedData), true)
                 }
-                if !sawBytes {
-                    let effectiveURL = tracked.requestURL ?? task.originalRequest?.url ?? task.response?.url ?? tracked.observedResponse?.url
-                    return prepareResponseBodyInput(
-                        data: nil,
-                        url: effectiveURL,
-                        httpMethod: task.originalRequest?.httpMethod,
-                        response: task.response ?? tracked.observedResponse,
-                        error: error,
-                        isDownloadTask: tracked.isDownloadTask,
-                        captureBodies: true
-                    )
+                if sawBytes {
+                    return (.none, sawBytes)
                 }
-                return (.none, sawBytes)
+                let effectiveURL = tracked.requestURL ?? task.originalRequest?.url ?? task.response?.url ?? tracked.observedResponse?.url
+                return prepareResponseBodyInput(
+                    data: nil,
+                    url: effectiveURL,
+                    httpMethod: task.originalRequest?.httpMethod,
+                    response: task.response ?? tracked.observedResponse,
+                    error: error,
+                    isDownloadTask: tracked.isDownloadTask,
+                    captureBodies: true
+                )
             }
         }
 
@@ -728,17 +754,38 @@
             return -1
         }
 
+        private func removeTrackedTaskAsync(_ task: URLSessionTask) {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.tasksLock.withLock {
+                    if let removed = self.samplesByTask.removeValue(forKey: task) {
+                        removed.responseBodyState.clearBuffer()
+                    }
+                }
+            }
+        }
+
         private func finishAll() {
+            let checkDate = now()
             let completedTasks: [(URLSessionTask, TrackedSample)] = tasksLock.withLock {
-                let matches = samplesByTask.filter {
-                    !$0.value.hasCompletionHandler
-                        && !$0.value.expectsDelegateCompletion
-                        && $0.key.state == .completed
+                var ready: [(URLSessionTask, TrackedSample)] = []
+                for (task, tracked) in samplesByTask {
+                    guard !tracked.hasCompletionHandler,
+                          !tracked.expectsDelegateCompletion,
+                          task.state == .completed
+                    else {
+                        continue
+                    }
+                    guard let firstSeen = tracked.firstSeenCompletedAt else {
+                        tracked.firstSeenCompletedAt = checkDate
+                        continue
+                    }
+                    if checkDate.timeIntervalSince(firstSeen) >= Self.unwrappedCompletionGraceInterval {
+                        samplesByTask.removeValue(forKey: task)
+                        ready.append((task, tracked))
+                    }
                 }
-                for task in matches.keys {
-                    samplesByTask.removeValue(forKey: task)
-                }
-                return Array(matches)
+                return ready
             }
 
             for (task, tracked) in completedTasks {
@@ -749,7 +796,7 @@
                     completionDate: nil,
                     responseBodyInput: .none,
                     sawResponseBodyBytes: false,
-                    error: nil
+                    error: task.error
                 )
             }
         }

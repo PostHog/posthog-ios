@@ -237,6 +237,16 @@ let maxRetryDelay = 30.0
         toggleHedgeLog(enabled)
     }
 
+    private func withSetupLockAndDeferredReplayNotifications<T>(_ body: () -> T) -> T {
+        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+            return replayNetworkLifecycle.withDeferredNotifications {
+                setupLock.withLock(body)
+            }
+        #else
+            return setupLock.withLock(body)
+        #endif
+    }
+
     /// Initializes this SDK instance with the provided configuration.
     ///
     /// Call this once, as early as possible in app startup. Calls made before setup completes are ignored.
@@ -244,10 +254,7 @@ let maxRetryDelay = 30.0
     ///
     /// - Parameter config: The configuration to install.
     @objc public func setup(_ config: PostHogConfig) {
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            var setupLifecycleNotification: PostHogReplayNetworkLifecycle.PendingNotification?
-        #endif
-        setupLock.withLock {
+        withSetupLockAndDeferredReplayNotifications {
             toggleHedgeLog(config.debug)
             if enabled {
                 hedgeLog("Setup called despite already being setup!")
@@ -438,10 +445,11 @@ let maxRetryDelay = 30.0
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 // Launched opted out: optIn() starts replay only when the config does
                 startSessionRecordingOnOptIn = config.sessionReplay
-                setupLifecycleNotification = replayNetworkLifecycle.recordSetup(
+                replayNetworkLifecycle.recordSetup(
                     remoteConfig: theRemoteConfig.getRemoteConfig(),
+                    isOptOut: config.optOut,
                     isReplayActive: false
-                )
+                ).deliver()
             #endif
 
             if !config.optOut {
@@ -501,9 +509,6 @@ let maxRetryDelay = 30.0
                 NotificationCenter.default.post(name: PostHogSDK.didStartNotification, object: nil)
             }
         }
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            setupLifecycleNotification?.deliver()
-        #endif
     }
 
     /// Browser-style reconciliation for an identified bootstrap (`isIdentifiedId == true`), matching
@@ -3890,10 +3895,7 @@ let maxRetryDelay = 30.0
         // The consent decision, its write and the integration transition run as one setupLock section,
         // so a concurrent optOut() can't land between them and leave integrations out of step with consent.
         // setupLock is taken before optOutLock, the same order setup() uses.
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            var optInNotification: PostHogReplayNetworkLifecycle.PendingNotification?
-        #endif
-        let didOptIn = setupLock.withLock { () -> Bool in
+        let didOptIn = withSetupLockAndDeferredReplayNotifications { () -> Bool in
             // close() may have run since the check above
             guard enabled, _config.optOut else {
                 return false
@@ -3908,10 +3910,10 @@ let maxRetryDelay = 30.0
             }
 
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-                optInNotification = replayNetworkLifecycle.recordOptIn(
+                replayNetworkLifecycle.recordOptIn(
                     remoteConfig: _remoteConfig?.getRemoteConfig(),
                     isReplayActive: false
-                )
+                ).deliver()
                 // Replay restarts in a new session (a no-op under React Native, which owns the session id)
                 if startSessionRecordingOnOptIn {
                     sessionManager.startSession()
@@ -3938,10 +3940,6 @@ let maxRetryDelay = 30.0
         guard didOptIn else {
             return
         }
-
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            optInNotification?.deliver()
-        #endif
 
         pushSubscriptionHandler?.onOptIn()
 
@@ -3971,10 +3969,7 @@ let maxRetryDelay = 30.0
         }
 
         // Same atomic section as optIn()
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            var optOutNotification: PostHogReplayNetworkLifecycle.PendingNotification?
-        #endif
-        let didOptOut = setupLock.withLock { () -> Bool in
+        let didOptOut = withSetupLockAndDeferredReplayNotifications { () -> Bool in
             guard enabled, !_config.optOut else {
                 return false
             }
@@ -3988,9 +3983,9 @@ let maxRetryDelay = 30.0
             }
 
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-                optOutNotification = replayNetworkLifecycle.recordOptOut(
+                replayNetworkLifecycle.recordOptOut(
                     remoteConfig: _remoteConfig?.getRemoteConfig()
-                )
+                ).deliver()
             #endif
             uninstallIntegrations()
             #if os(iOS)
@@ -4000,9 +3995,6 @@ let maxRetryDelay = 30.0
         }
 
         if didOptOut {
-            #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-                optOutNotification?.deliver()
-            #endif
             pushSubscriptionHandler?.onOptOut()
         }
     }
@@ -4028,10 +4020,7 @@ let maxRetryDelay = 30.0
             return
         }
 
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            var closeNotification: PostHogReplayNetworkLifecycle.PendingNotification?
-        #endif
-        setupLock.withLock {
+        withSetupLockAndDeferredReplayNotifications {
             enabled = false
             wrapperSendLock.withLock { setupGeneration += 1 }
             featureFlagsListenersLock.withLock {
@@ -4077,7 +4066,7 @@ let maxRetryDelay = 30.0
             config.storageManager = nil
             remoteConfig = nil
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-                closeNotification = replayNetworkLifecycle.recordClose()
+                replayNetworkLifecycle.recordClose().deliver()
             #endif
             storage = nil
             #if !os(watchOS)
@@ -4097,9 +4086,6 @@ let maxRetryDelay = 30.0
             uninstallIntegrations()
             config = PostHogConfig(projectToken: "")
         }
-        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
-            closeNotification?.deliver()
-        #endif
         // Outside setupLock to avoid lock-ordering coupling between
         // setupLock and lastScreenLock.
         lastScreenLock.withLock { _lastScreenName = nil }
@@ -4152,16 +4138,15 @@ let maxRetryDelay = 30.0
 
             // The intent and the start it describes run as one setupLock section, so a concurrent
             // stopSessionRecording() lands wholly before or after it and the two stay in step.
-            var startNotification: PostHogReplayNetworkLifecycle.PendingNotification?
-            setupLock.withLock {
+            withSetupLockAndDeferredReplayNotifications {
                 // Re-checked under the lock in case optOut() or close() ran since the checks above.
                 // Recorded before the gates below, which can hold the start (e.g. an event trigger).
                 guard enabled, !_config.optOut else { return }
                 startSessionRecordingOnOptIn = true
-                startNotification = replayNetworkLifecycle.recordExplicitStart(
+                replayNetworkLifecycle.recordExplicitStart(
                     remoteConfig: _remoteConfig?.getRemoteConfig(),
                     isReplayActive: isSessionReplayActiveLocked()
-                )
+                ).deliver()
 
                 // replay integration was not previously installed (probably disabled in config), attempt to install it
                 installReplayIntegration()
@@ -4192,7 +4177,6 @@ let maxRetryDelay = 30.0
 
                 replayIntegration.start()
             }
-            startNotification?.deliver()
         }
 
         /**
@@ -4218,20 +4202,16 @@ let maxRetryDelay = 30.0
             }
 
             // A stop while opted out is ignored, like a start. Same atomic section as startSessionRecording()
-            let (stopNotification, hadIntegration) = setupLock.withLock { () -> (PostHogReplayNetworkLifecycle.PendingNotification?, Bool) in
-                guard enabled, !_config.optOut else { return (nil, false) }
+            let hadIntegration = withSetupLockAndDeferredReplayNotifications { () -> Bool in
+                guard enabled, !_config.optOut else { return false }
                 startSessionRecordingOnOptIn = false
-                let notification = replayNetworkLifecycle.recordExplicitStop(
+                replayNetworkLifecycle.recordExplicitStop(
                     remoteConfig: _remoteConfig?.getRemoteConfig()
-                )
-                guard let replayIntegration = _replayIntegration else { return (notification, false) }
+                ).deliver()
+                guard let replayIntegration = _replayIntegration else { return false }
                 replayIntegration.stop()
-                return (notification, true)
+                return true
             }
-            guard let stopNotification else {
-                return
-            }
-            stopNotification.deliver()
             if hadIntegration {
                 replayQueue?.flush()
             }

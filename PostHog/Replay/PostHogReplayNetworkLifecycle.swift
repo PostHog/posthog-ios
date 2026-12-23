@@ -8,13 +8,15 @@
     public struct PostHogSessionReplayNetworkCaptureState: Equatable, Sendable {
         /// Whether session replay is currently active and eligible to record.
         public let replayActive: Bool
+        /// Whether the SDK is currently opted out (or not yet set up / closed).
+        public let optedOut: Bool
         /// Whether replay was explicitly stopped via `stopSessionRecording()` and has not yet been restarted.
         public let explicitlyStopped: Bool
-        /// Monotonically incremented on each inactive-to-active replay transition within a setup.
+        /// Monotonic across the instance's lifetime and never reset; incremented on each inactive-to-active replay transition.
         public let replayActivationGeneration: Int
-        /// Monotonically incremented on each replay stop or explicit `stopSessionRecording()` call within a setup.
+        /// Monotonic across the instance's lifetime and never reset; incremented on each replay stop or explicit `stopSessionRecording()` call.
         public let stopGeneration: Int
-        /// Monotonically incremented on setup, close, reset, opt-out, and opt-in transitions.
+        /// `0` on the first `setup()`, incremented on every `reset()`, `optOut()`, `optIn()`, `close()`, and subsequent `setup()`, and never reset to `0`.
         public let lifecycleGeneration: Int
         /// Whether remote config enables `capturePerformance.network_timing`.
         public let remoteNetworkTimingEnabled: Bool
@@ -27,15 +29,17 @@
         ///
         /// - Parameters:
         ///   - replayActive: Whether session replay is currently active.
+        ///   - optedOut: Whether the SDK is currently opted out (or not yet set up / closed).
         ///   - explicitlyStopped: Whether replay is currently held by an explicit stop.
-        ///   - replayActivationGeneration: Current activation generation within this setup.
-        ///   - stopGeneration: Current stop generation within this setup.
-        ///   - lifecycleGeneration: Current lifecycle generation across SDK transitions.
+        ///   - replayActivationGeneration: Monotonic activation generation across the instance's lifetime.
+        ///   - stopGeneration: Monotonic stop generation across the instance's lifetime.
+        ///   - lifecycleGeneration: Monotonic lifecycle generation (`0` on first `setup()`).
         ///   - remoteNetworkTimingEnabled: Whether remote config enables network timing capture.
         ///   - remoteRecordHeaders: Whether remote config enables network header capture.
         ///   - remoteRecordBody: Whether remote config enables network body capture.
         public init(
             replayActive: Bool,
+            optedOut: Bool = false,
             explicitlyStopped: Bool,
             replayActivationGeneration: Int,
             stopGeneration: Int,
@@ -45,6 +49,7 @@
             remoteRecordBody: Bool
         ) {
             self.replayActive = replayActive
+            self.optedOut = optedOut
             self.explicitlyStopped = explicitlyStopped
             self.replayActivationGeneration = replayActivationGeneration
             self.stopGeneration = stopGeneration
@@ -84,6 +89,7 @@
         let responseBodyInput: PostHogNetworkBodyInput
         let sawResponseBodyBytes: Bool
         let error: Error?
+        var requiresTimingGatesForRecord: Bool = true
 
         var copiedBodyBytes: Int {
             requestBodyInput.copiedByteCount + responseBodyInput.copiedByteCount
@@ -96,6 +102,12 @@
 
         typealias StateListener = @Sendable (PostHogSessionReplayNetworkCaptureState) -> Void
         typealias StopHandler = @Sendable () -> Void
+
+        private final class DeferredNotificationBox {
+            var items: [PendingNotification] = []
+        }
+
+        private static let deferredNotificationsThreadKey = "com.posthog.replayNetworkDeferredNotifications"
 
         struct PendingNotification {
             private weak var owner: PostHogReplayNetworkLifecycle?
@@ -116,15 +128,48 @@
             }
 
             func deliver() {
+                let threadKey = PostHogReplayNetworkLifecycle.deferredNotificationsThreadKey
+                if let owner,
+                   let boxes = Thread.current.threadDictionary[threadKey] as? [ObjectIdentifier: DeferredNotificationBox],
+                   let box = boxes[ObjectIdentifier(owner)]
+                {
+                    box.items.append(self)
+                    return
+                }
                 for handler in stopHandlers {
                     handler()
                 }
                 guard let owner, let state else { return }
-                let listeners = owner.claimListenersIfLatest(sequence: sequence)
-                for listener in listeners {
-                    listener(state)
+                owner.deliverStateIfLatest(state: state, sequence: sequence)
+            }
+        }
+
+        /// Collects notifications produced on the current thread while `body` runs and delivers them
+        /// in order after `body` returns, so callers holding `setupLock` never invoke handlers or
+        /// state listeners under the lock. Other threads are unaffected.
+        func withDeferredNotifications<T>(_ body: () -> T) -> T {
+            let dictionary = Thread.current.threadDictionary
+            let ownerKey = ObjectIdentifier(self)
+            var boxes = dictionary[Self.deferredNotificationsThreadKey] as? [ObjectIdentifier: DeferredNotificationBox] ?? [:]
+            if boxes[ownerKey] != nil {
+                return body()
+            }
+            let box = DeferredNotificationBox()
+            boxes[ownerKey] = box
+            dictionary[Self.deferredNotificationsThreadKey] = boxes
+            defer {
+                var updatedBoxes = dictionary[Self.deferredNotificationsThreadKey] as? [ObjectIdentifier: DeferredNotificationBox] ?? [:]
+                updatedBoxes.removeValue(forKey: ownerKey)
+                if updatedBoxes.isEmpty {
+                    dictionary.removeObject(forKey: Self.deferredNotificationsThreadKey)
+                } else {
+                    dictionary[Self.deferredNotificationsThreadKey] = updatedBoxes
+                }
+                for notification in box.items {
+                    notification.deliver()
                 }
             }
+            return body()
         }
 
         private struct RemoteNetworkFlags {
@@ -143,13 +188,17 @@
 
         private let stateLock = NSLock()
         private var wasReplayActive = false
+        private var optedOut = true
         private var explicitlyStopped = false
+        private var hasCompletedInitialSetup = false
         private var replayActivationGeneration = 0
         private var stopGeneration = 0
         private var lifecycleGeneration = 0
         private var lastEmittedState: PostHogSessionReplayNetworkCaptureState?
         private var stateSequence: UInt64 = 0
         private var lastDeliveredSequence: UInt64 = 0
+        private var isDeliveringListeners = false
+        private var pendingListenerDelivery: (state: PostHogSessionReplayNetworkCaptureState, sequence: UInt64)?
         private var stateListeners: [UUID: StateListener] = [:]
         private var stopHandlers: [UUID: StopHandler] = [:]
 
@@ -170,17 +219,26 @@
 
         // MARK: - Lifecycle transitions
 
-        func recordSetup(remoteConfig: [String: Any]?, isReplayActive: Bool) -> PendingNotification {
+        func recordSetup(remoteConfig: [String: Any]?, isOptOut: Bool, isReplayActive: Bool) -> PendingNotification {
             maskLogLock.withLock { hasLoggedMaskFailure = false }
             clearPendingQueue()
 
             let flags = Self.parseRemoteFlags(from: remoteConfig)
             return stateLock.withLock {
-                wasReplayActive = isReplayActive
+                optedOut = isOptOut
                 explicitlyStopped = false
-                replayActivationGeneration = isReplayActive ? 1 : 0
-                stopGeneration = 0
-                lifecycleGeneration += 1
+                if wasReplayActive, !isReplayActive {
+                    wasReplayActive = false
+                    stopGeneration += 1
+                } else if !wasReplayActive, isReplayActive {
+                    wasReplayActive = true
+                    replayActivationGeneration += 1
+                }
+                if hasCompletedInitialSetup {
+                    lifecycleGeneration += 1
+                } else {
+                    hasCompletedInitialSetup = true
+                }
                 return makeNotificationLocked(flags: flags, includeStopHandlers: false)
             }
         }
@@ -189,6 +247,7 @@
             clearPendingQueue()
 
             return stateLock.withLock {
+                optedOut = true
                 lifecycleGeneration += 1
                 stopActiveReplayLocked()
                 explicitlyStopped = false
@@ -204,6 +263,7 @@
             let flags = Self.parseRemoteFlags(from: inputs.remoteConfig)
 
             let notification = stateLock.withLock { () -> PendingNotification in
+                optedOut = inputs.isOptOut
                 lifecycleGeneration += 1
                 stopActiveReplayLocked()
                 if currentlyActive {
@@ -221,6 +281,7 @@
 
             let flags = Self.parseRemoteFlags(from: remoteConfig)
             return stateLock.withLock {
+                optedOut = true
                 lifecycleGeneration += 1
                 stopActiveReplayLocked()
                 return makeNotificationLocked(flags: flags, includeStopHandlers: true)
@@ -230,6 +291,7 @@
         func recordOptIn(remoteConfig: [String: Any]?, isReplayActive: Bool) -> PendingNotification {
             let flags = Self.parseRemoteFlags(from: remoteConfig)
             return stateLock.withLock {
+                optedOut = false
                 lifecycleGeneration += 1
                 if !wasReplayActive, isReplayActive {
                     wasReplayActive = true
@@ -266,13 +328,15 @@
             }
         }
 
-        @discardableResult
-        func reconcile(postHog: PostHogSDK) -> PostHogSessionReplayNetworkCaptureState {
+        func reconcileNotification(
+            postHog: PostHogSDK
+        ) -> (state: PostHogSessionReplayNetworkCaptureState, notification: PendingNotification) {
             let inputs = postHog.snapshotReplayNetworkInputs()
             let currentlyActive = inputs.isSetUp && !inputs.isOptOut && inputs.isReplayActive
             let flags = Self.parseRemoteFlags(from: inputs.remoteConfig)
 
             let outcome = stateLock.withLock { () -> ReconcileOutcome in
+                optedOut = !inputs.isSetUp || inputs.isOptOut
                 let didStop: Bool
                 if !wasReplayActive, currentlyActive {
                     wasReplayActive = true
@@ -295,8 +359,14 @@
             if outcome.didStop {
                 clearPendingQueue()
             }
-            outcome.notification.deliver()
-            return outcome.state
+            return (state: outcome.state, notification: outcome.notification)
+        }
+
+        @discardableResult
+        func reconcile(postHog: PostHogSDK) -> PostHogSessionReplayNetworkCaptureState {
+            let result = reconcileNotification(postHog: postHog)
+            result.notification.deliver()
+            return result.state
         }
 
         // MARK: - Subscriptions
@@ -409,10 +479,6 @@
                 return false
             }
 
-            if let startLifecycleGeneration, startLifecycleGeneration != state.lifecycleGeneration {
-                return false
-            }
-
             let currentSessionId = postHog.sessionManager.getSessionId(readOnly: true)
             guard let targetSessionId = sessionId ?? currentSessionId,
                   !targetSessionId.isEmpty,
@@ -426,6 +492,7 @@
                 startMirrorState: startMirrorState,
                 startReplayActivationGeneration: startReplayActivationGeneration,
                 startStopGeneration: startStopGeneration,
+                startLifecycleGeneration: startLifecycleGeneration,
                 currentState: state
             ) else {
                 return false
@@ -540,10 +607,11 @@
             currentState: PostHogSessionReplayNetworkCaptureState,
             postHog: PostHogSDK
         ) -> Bool {
-            postHog.isSetUp
+            let timingGatesOpen = !record.requiresTimingGatesForRecord
+                || (postHog.config.sessionReplayConfig.captureNetworkTelemetry && currentState.remoteNetworkTimingEnabled)
+            return postHog.isSetUp
                 && !postHog.isOptOut()
-                && postHog.config.sessionReplayConfig.captureNetworkTelemetry
-                && currentState.remoteNetworkTimingEnabled
+                && timingGatesOpen
                 && currentState.replayActive
                 && !currentState.explicitlyStopped
                 && !record.startState.explicitlyStopped
@@ -561,11 +629,42 @@
             }
         }
 
-        private func claimListenersIfLatest(sequence: UInt64) -> [StateListener] {
-            stateLock.withLock {
-                guard sequence > lastDeliveredSequence else { return [] }
+        /// Serializes listener delivery in strictly increasing sequence order without holding a lock
+        /// across listener callbacks, avoiding both same-thread re-entrancy deadlocks and AB-BA
+        /// lock inversion with caller locks held across state-transition methods.
+        private func deliverStateIfLatest(state: PostHogSessionReplayNetworkCaptureState, sequence: UInt64) {
+            var next = stateLock.withLock { () -> (state: PostHogSessionReplayNetworkCaptureState, listeners: [StateListener])? in
+                if isDeliveringListeners {
+                    if sequence > lastDeliveredSequence,
+                       sequence > (pendingListenerDelivery?.sequence ?? 0)
+                    {
+                        pendingListenerDelivery = (state: state, sequence: sequence)
+                    }
+                    return nil
+                }
+                guard sequence > lastDeliveredSequence else { return nil }
                 lastDeliveredSequence = sequence
-                return Array(stateListeners.values)
+                isDeliveringListeners = true
+                return (state: state, listeners: Array(stateListeners.values))
+            }
+
+            while let current = next {
+                for listener in current.listeners {
+                    listener(current.state)
+                }
+                next = stateLock.withLock { () -> (state: PostHogSessionReplayNetworkCaptureState, listeners: [StateListener])? in
+                    guard let pending = pendingListenerDelivery else {
+                        isDeliveringListeners = false
+                        return nil
+                    }
+                    pendingListenerDelivery = nil
+                    guard pending.sequence > lastDeliveredSequence else {
+                        isDeliveringListeners = false
+                        return nil
+                    }
+                    lastDeliveredSequence = pending.sequence
+                    return (state: pending.state, listeners: Array(stateListeners.values))
+                }
             }
         }
 
@@ -591,6 +690,7 @@
         private func makeStateLocked(flags: RemoteNetworkFlags) -> PostHogSessionReplayNetworkCaptureState {
             PostHogSessionReplayNetworkCaptureState(
                 replayActive: wasReplayActive,
+                optedOut: optedOut,
                 explicitlyStopped: explicitlyStopped,
                 replayActivationGeneration: replayActivationGeneration,
                 stopGeneration: stopGeneration,
@@ -608,18 +708,22 @@
             return true
         }
 
+        // swiftlint:disable:next function_parameter_count
         private static func filteredWrapperRequestItem(
             _ requestItem: [String: Any],
             startMirrorState: PostHogWrapperNetworkStartMirrorState,
             startReplayActivationGeneration: Int?,
             startStopGeneration: Int?,
+            startLifecycleGeneration: Int?,
             currentState: PostHogSessionReplayNetworkCaptureState
         ) -> [String: Any]? {
             var item = requestItem
             switch startMirrorState {
             case .active:
-                guard let startAct = startReplayActivationGeneration,
+                guard let startLifecycle = startLifecycleGeneration,
+                      let startAct = startReplayActivationGeneration,
                       let startStop = startStopGeneration,
+                      startLifecycle == currentState.lifecycleGeneration,
                       startAct == currentState.replayActivationGeneration,
                       startStop == currentState.stopGeneration
                 else {
@@ -632,14 +736,21 @@
                     stripBodyKeys(from: &item)
                 }
             case .knownInactive:
-                if let startStop = startStopGeneration {
-                    guard startStop == currentState.stopGeneration else { return nil }
-                } else if currentState.stopGeneration > 0 {
+                guard let startLifecycle = startLifecycleGeneration,
+                      let startStop = startStopGeneration,
+                      startLifecycle == currentState.lifecycleGeneration,
+                      startStop == currentState.stopGeneration
+                else {
                     return nil
                 }
                 stripPayloadKeys(from: &item)
             case .unknown:
-                guard currentState.stopGeneration == 0 else { return nil }
+                guard !currentState.explicitlyStopped,
+                      currentState.stopGeneration == 0,
+                      currentState.lifecycleGeneration == 0
+                else {
+                    return nil
+                }
                 stripPayloadKeys(from: &item)
             }
             return item
@@ -662,10 +773,21 @@
             currentState: PostHogSessionReplayNetworkCaptureState,
             config: PostHogSessionReplayConfig
         ) -> (headers: Bool, bodies: Bool) {
-            (
-                headers: startState.replayActive && config.captureNetworkHeaders && currentState.remoteRecordHeaders,
-                bodies: startState.replayActive && config.captureNetworkBodies && currentState.remoteRecordBody
+            guard config.captureNetworkTelemetry,
+                  startState.remoteNetworkTimingEnabled,
+                  currentState.remoteNetworkTimingEnabled,
+                  startState.replayActive
+            else {
+                return (headers: false, bodies: false)
+            }
+            let resolved = PostHogRemoteNetworkPayloadCapture.resolve(
+                local: (headers: config.captureNetworkHeaders, bodies: config.captureNetworkBodies),
+                remote: PostHogRemoteNetworkPayloadCapture(
+                    recordHeaders: currentState.remoteRecordHeaders,
+                    recordBody: currentState.remoteRecordBody
+                )
             )
+            return (headers: resolved.recordHeaders, bodies: resolved.recordBody)
         }
 
         private static func stripPayloadKeys(from item: inout [String: Any]) {

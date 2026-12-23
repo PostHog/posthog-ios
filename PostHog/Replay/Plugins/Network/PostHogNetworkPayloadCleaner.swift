@@ -352,20 +352,19 @@
         }
 
         static func scrubBody(_ body: String, label: String) -> String {
-            var scrubbed = body
             let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
             let bytes = Array(trimmed.utf8)
 
             if containsCreditCardNumber(in: bytes) || containsSSN(in: bytes) {
-                scrubbed = "[SessionRecording] \(label) body redacted"
+                return "[SessionRecording] \(label) body redacted"
             }
 
-            let lower = scrubbed.lowercased()
+            let lower = body.lowercased()
             if let keyword = sensitiveBodyKeywords.first(where: { lower.contains($0) }) {
-                scrubbed = "[SessionRecording] \(label) body redacted as might contain: \(keyword)"
+                return "[SessionRecording] \(label) body redacted as might contain: \(keyword)"
             }
 
-            return scrubbed
+            return body
         }
 
         static func invokeMaskCallback(
@@ -431,6 +430,7 @@
                 : .none
 
             if let maskCallback {
+                let sampleTimestamp = sample.timeOrigin.toMillis()
                 let request = PostHogCapturedNetworkRequest(
                     url: cleanedURL,
                     method: sample.httpMethod,
@@ -438,7 +438,10 @@
                     requestHeaders: requestHeaders,
                     responseHeaders: responseHeaders,
                     requestBody: preparedRequestBody.value,
-                    responseBody: preparedResponseBody.value
+                    responseBody: preparedResponseBody.value,
+                    timestamp: sampleTimestamp,
+                    duration: sample.duration.map { NSNumber(value: $0) },
+                    transferSize: sample.decodedBodySize.map { NSNumber(value: $0) }
                 )
                 guard let masked = invokeMaskCallback(maskCallback, with: request, onException: { exception in
                     onMaskException?(exception)
@@ -446,9 +449,20 @@
                     return nil
                 }
 
-                updatedSample.name = masked.url
+                if masked.timestamp != sampleTimestamp {
+                    updatedSample = NetworkSample(
+                        sessionId: sample.sessionId,
+                        timeOrigin: Date(timeIntervalSince1970: TimeInterval(masked.timestamp) / 1_000.0),
+                        url: masked.url
+                    )
+                    updatedSample.initiatorType = sample.initiatorType
+                } else {
+                    updatedSample.name = masked.url
+                }
                 updatedSample.httpMethod = masked.method
                 updatedSample.responseStatus = masked.statusCode?.intValue
+                updatedSample.duration = masked.duration?.int64Value
+                updatedSample.decodedBodySize = masked.transferSize?.int64Value
                 updatedSample.requestHeaders = masked.requestHeaders
                 updatedSample.responseHeaders = masked.responseHeaders
                 updatedSample.requestBody = masked.requestBody

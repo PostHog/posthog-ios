@@ -374,6 +374,7 @@
             private let postHog: PostHogSDK?
             private let lock = NSLock()
             var receivedData = Data()
+            var onBeforeDidComplete: (() -> Void)?
             private var isCompleted = false
 
             init(postHog: PostHogSDK?) {
@@ -392,6 +393,8 @@
             }
 
             func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                let hook = lock.withLock { onBeforeDidComplete }
+                hook?()
                 if let postHog {
                     PostHogURLSessionDelegate.didComplete(task: task, error: error, postHog: postHog)
                 } else {
@@ -1015,19 +1018,40 @@
             #expect(callbackCalls.value == 0)
         }
 
-        @Test("postHogData records nothing when captureNetworkTelemetry or remote network_timing is false")
+        @Test("postHogData emits timing-only and invokes maskCallback when captureNetworkTelemetry or remote network_timing is false")
         func postHogDataRespectsTelemetryGates() async throws {
             let server = try LoopbackHTTPServer()
             defer { server.stop() }
 
+            let localOffCallbacks = Counter()
             let (localOffSut, localOffSnapshots) = try makeSut(
                 captureNetworkTelemetry: false,
                 captureNetworkHeaders: true,
-                captureNetworkBodies: true
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    localOffCallbacks.increment()
+                    #expect(request.requestHeaders == nil)
+                    #expect(request.responseHeaders == nil)
+                    #expect(request.requestBody == nil)
+                    #expect(request.responseBody == nil)
+                    return request
+                }
             )
-            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/local-off")), postHog: localOffSut)
+            var localOffRequest = URLRequest(url: server.url("/local-off"))
+            localOffRequest.httpMethod = "POST"
+            localOffRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            localOffRequest.setValue("secret", forHTTPHeaderField: "X-Custom")
+            localOffRequest.httpBody = Data("{\"hello\":\"world\"}".utf8)
+            _ = try await URLSession.shared.postHogData(for: localOffRequest, postHog: localOffSut)
+            await waitUntil(timeout: 5) { !self.networkRequests(from: localOffSnapshots).isEmpty }
             await settleAsyncCapture(localOffSut)
-            #expect(networkRequests(from: localOffSnapshots).isEmpty)
+            let localOffRecord = try #require(networkRequests(from: localOffSnapshots).first)
+            #expect(localOffCallbacks.value == 1)
+            #expect(localOffRecord["duration"] != nil)
+            #expect(localOffRecord["requestHeaders"] == nil)
+            #expect(localOffRecord["responseHeaders"] == nil)
+            #expect(localOffRecord["requestBody"] == nil)
+            #expect(localOffRecord["responseBody"] == nil)
             localOffSut.close()
 
             let remoteOff: [String: Any] = [
@@ -1037,15 +1061,239 @@
                 ],
                 "capturePerformance": ["network_timing": false],
             ]
+            let remoteOffCallbacks = Counter()
             let (remoteOffSut, remoteOffSnapshots) = try makeSut(
                 remoteConfig: remoteOff,
                 captureNetworkHeaders: true,
-                captureNetworkBodies: true
+                captureNetworkBodies: true,
+                maskCallback: { request in
+                    remoteOffCallbacks.increment()
+                    #expect(request.requestHeaders == nil)
+                    #expect(request.responseHeaders == nil)
+                    #expect(request.requestBody == nil)
+                    #expect(request.responseBody == nil)
+                    return request
+                }
             )
             defer { remoteOffSut.close() }
-            _ = try await URLSession.shared.postHogData(for: URLRequest(url: server.url("/remote-off")), postHog: remoteOffSut)
+            var remoteOffRequest = URLRequest(url: server.url("/remote-off"))
+            remoteOffRequest.httpMethod = "POST"
+            remoteOffRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            remoteOffRequest.setValue("secret", forHTTPHeaderField: "X-Custom")
+            remoteOffRequest.httpBody = Data("{\"hello\":\"world\"}".utf8)
+            _ = try await URLSession.shared.postHogData(for: remoteOffRequest, postHog: remoteOffSut)
+            await waitUntil(timeout: 5) { !self.networkRequests(from: remoteOffSnapshots).isEmpty }
             await settleAsyncCapture(remoteOffSut)
-            #expect(networkRequests(from: remoteOffSnapshots).isEmpty)
+            let remoteOffRecord = try #require(networkRequests(from: remoteOffSnapshots).first)
+            #expect(remoteOffCallbacks.value == 1)
+            #expect(remoteOffRecord["duration"] != nil)
+            #expect(remoteOffRecord["requestHeaders"] == nil)
+            #expect(remoteOffRecord["responseHeaders"] == nil)
+            #expect(remoteOffRecord["requestBody"] == nil)
+            #expect(remoteOffRecord["responseBody"] == nil)
+        }
+
+        @Test("downloadTask and postHogDownload omit responseBody for denied host and over-limit Content-Length")
+        func downloadTasksOmitBodiesForDeniedHostAndOverLimit() async throws {
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            stub(condition: isHost("api.segment.io")) { _ in
+                HTTPStubsResponse(
+                    data: Data(repeating: 0x61, count: 64),
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Content-Length": "64",
+                    ]
+                )
+            }
+            stub(condition: isHost("download-large.example.test")) { _ in
+                HTTPStubsResponse(
+                    data: Data("{\"small\":true}".utf8),
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Content-Length": "5000000",
+                    ]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let deniedURL = URL(string: "https://api.segment.io/export.json")!
+            let largeURL = URL(string: "https://download-large.example.test/export.json")!
+
+            let (taskDeniedFile, _) = try await performDownloadTask(URLRequest(url: deniedURL))
+            try? taskDeniedFile.map { try FileManager.default.removeItem(at: $0) }
+            let (taskLargeFile, _) = try await performDownloadTask(URLRequest(url: largeURL))
+            try? taskLargeFile.map { try FileManager.default.removeItem(at: $0) }
+            let (extDeniedFile, _) = try await URLSession.shared.postHogDownload(for: URLRequest(url: deniedURL), postHog: sut)
+            try? FileManager.default.removeItem(at: extDeniedFile)
+            let (extLargeFile, _) = try await URLSession.shared.postHogDownload(for: URLRequest(url: largeURL), postHog: sut)
+            try? FileManager.default.removeItem(at: extLargeFile)
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 4 }
+            let records = networkRequests(from: snapshots)
+            for record in records {
+                #expect(record["responseBody"] == nil)
+            }
+        }
+
+        @Test("Background plugin pause during delegate chunk does not drop in-flight completion or streaming requests")
+        func pluginPauseDuringDelegateChunkKeepsInFlightRequests() async throws {
+            let completionArrived = ValueBox(false)
+            let releaseCompletion = DispatchSemaphore(value: 0)
+            let releaseSecondChunk = DispatchSemaphore(value: 0)
+            let pausedAfterFirstChunk = ValueBox(false)
+            defer {
+                releaseCompletion.signal()
+                releaseSecondChunk.signal()
+            }
+
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/inflight-completion" {
+                    completionArrived.value = true
+                    _ = releaseCompletion.wait(timeout: .now() + 5)
+                    return ServerResponsePlan(
+                        headers: ["Content-Type": "application/json"],
+                        chunks: [Data("{\"completion\":true}".utf8)]
+                    )
+                }
+                return ServerResponsePlan(
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data("{\"part\":1,".utf8), Data("\"part\":2}".utf8)],
+                    chunked: true,
+                    waitBeforeSecondChunk: releaseSecondChunk
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+            let plugin = try #require(sut.sessionReplayNetworkPlugin())
+
+            let completionTask = Task {
+                try await self.performDataTask(URLRequest(url: server.url("/inflight-completion")))
+            }
+            await waitUntil(timeout: 5) { completionArrived.value }
+
+            let delegate = CapturingSessionDelegate(postHog: sut)
+            delegate.onFirstChunk = {
+                plugin.pause()
+                pausedAfterFirstChunk.value = true
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            session.dataTask(with: URLRequest(url: server.url("/inflight-delegate"))).resume()
+            await waitUntil(timeout: 5) { pausedAfterFirstChunk.value }
+            #expect(pausedAfterFirstChunk.value)
+
+            releaseCompletion.signal()
+            _ = try await completionTask.value
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/inflight-completion") == true }
+            }
+
+            plugin.resume()
+            releaseSecondChunk.signal()
+            #expect(await delegate.waitForCompletion())
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 2 }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            #expect(byPath["/inflight-completion"]?["responseBody"] as? String == "{\"completion\":true}")
+            #expect(byPath["/inflight-delegate"]?["responseBody"] as? String == "{\"part\":1,\"part\":2}")
+        }
+
+        @Test("Followed 302 redirect records requestHeaders and final 200 response without leaking intermediate Location")
+        func followedRedirectRecordsFinalResponseWithoutLeakingLocation() async throws {
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/redirect-start" {
+                    return ServerResponsePlan(
+                        statusCode: 302,
+                        reason: "Found",
+                        headers: ["Location": "/redirect-final?secret=redirect-tok"],
+                        chunks: []
+                    )
+                }
+                return ServerResponsePlan(
+                    statusCode: 200,
+                    reason: "OK",
+                    headers: ["Content-Type": "application/json", "X-Final": "yes"],
+                    chunks: [Data("{\"redirected\":true}".utf8)]
+                )
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            var request = URLRequest(url: server.url("/redirect-start"))
+            request.setValue("keep-me", forHTTPHeaderField: "X-Client-Header")
+            request.setValue("Bearer top-secret", forHTTPHeaderField: "Authorization")
+
+            _ = try await performDataTask(request)
+            await waitUntil(timeout: 5) { !self.networkRequests(from: snapshots).isEmpty }
+
+            let recorded = try #require(networkRequests(from: snapshots).first)
+            let reqHeaders = try #require(recorded["requestHeaders"] as? [String: String])
+            let respHeaders = try #require(recorded["responseHeaders"] as? [String: String])
+            #expect(recorded["responseStatus"] as? Int == 200)
+            #expect(reqHeaders["x-client-header"] == "keep-me")
+            #expect(reqHeaders["authorization"] == "redacted")
+            #expect(respHeaders["x-final"] == "yes")
+            #expect(respHeaders["location"] == nil)
+            #expect(recorded["responseBody"] as? String == "{\"redirected\":true}")
+            #expect(!serializedSnapshots(snapshots).contains("redirect-tok"))
+        }
+
+        @Test("Static forwarding on empty 204 response with concurrent tasks preserves duration")
+        func staticForwardingEmpty204WithConcurrentTasksPreservesDuration() async throws {
+            let enteredBeforeDidComplete = ValueBox(false)
+            let releaseDidComplete = DispatchSemaphore(value: 0)
+            defer { releaseDidComplete.signal() }
+
+            let server = try LoopbackHTTPServer { req in
+                if req.target == "/empty-204" {
+                    return ServerResponsePlan(statusCode: 204, reason: "No Content", headers: [:], chunks: [])
+                }
+                return ServerResponsePlan(chunks: [Data("{\"ok\":true}".utf8)])
+            }
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(captureNetworkHeaders: true, captureNetworkBodies: true)
+            defer { sut.close() }
+
+            let delegate = ManualForwardingDelegate(postHog: nil)
+            delegate.onBeforeDidComplete = {
+                enteredBeforeDidComplete.value = true
+                _ = releaseDidComplete.wait(timeout: .now() + 5)
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            session.dataTask(with: URLRequest(url: server.url("/empty-204"))).resume()
+            await waitUntil(timeout: 5) { enteredBeforeDidComplete.value }
+            #expect(enteredBeforeDidComplete.value)
+
+            _ = try await performDataTask(URLRequest(url: server.url("/concurrent")))
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/concurrent") == true }
+            }
+            releaseDidComplete.signal()
+            #expect(await delegate.waitForCompletion())
+
+            await waitUntil(timeout: 5) {
+                self.networkRequests(from: snapshots).contains { ($0["name"] as? String)?.hasSuffix("/empty-204") == true }
+            }
+            await settleAsyncCapture(sut)
+
+            let empty204Records = networkRequests(from: snapshots).filter { ($0["name"] as? String)?.hasSuffix("/empty-204") == true }
+            #expect(empty204Records.count == 1)
+            #expect(empty204Records[0]["responseStatus"] as? Int == 204)
+            #expect(empty204Records[0]["responseBody"] == nil)
+            #expect(empty204Records[0]["duration"] != nil)
         }
 
         // MARK: - 4. Delegate & Static Forwarding Hooks

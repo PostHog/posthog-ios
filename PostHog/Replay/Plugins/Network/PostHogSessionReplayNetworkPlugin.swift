@@ -263,7 +263,8 @@
         }
 
         private func captureStartState() -> PostHogSessionReplayNetworkCaptureState? {
-            guard let state = currentCaptureState(),
+            guard isActive,
+                  let state = currentCaptureState(),
                   state.remoteNetworkTimingEnabled,
                   !state.explicitlyStopped
             else {
@@ -273,25 +274,38 @@
         }
 
         private func currentCaptureState() -> PostHogSessionReplayNetworkCaptureState? {
-            guard let postHog,
-                  isActive,
-                  postHog.isSetUp,
-                  !postHog.isOptOut(),
-                  postHog.config.sessionReplayConfig.captureNetworkTelemetry
+            let (currentPostHog, isStarted) = stateLock.withLock { (_postHog, _interceptor != nil) }
+            guard let currentPostHog,
+                  isStarted,
+                  currentPostHog.isSetUp,
+                  !currentPostHog.isOptOut(),
+                  currentPostHog.config.sessionReplayConfig.captureNetworkTelemetry
             else {
                 return nil
             }
-            return postHog.sessionReplayNetworkCaptureState()
+            return currentPostHog.sessionReplayNetworkCaptureState()
+        }
+
+        private func resolvedPayloadCapture(
+            state: PostHogSessionReplayNetworkCaptureState
+        ) -> PostHogRemoteNetworkPayloadCapture? {
+            guard let postHog else { return nil }
+            let config = postHog.config.sessionReplayConfig
+            return PostHogRemoteNetworkPayloadCapture.resolve(
+                local: (headers: config.captureNetworkHeaders, bodies: config.captureNetworkBodies),
+                remote: PostHogRemoteNetworkPayloadCapture(
+                    recordHeaders: state.remoteRecordHeaders,
+                    recordBody: state.remoteRecordBody
+                )
+            )
         }
 
         private func shouldCaptureNetworkHeaders(state: PostHogSessionReplayNetworkCaptureState) -> Bool {
-            guard let postHog else { return false }
-            return postHog.config.sessionReplayConfig.captureNetworkHeaders && state.remoteRecordHeaders
+            resolvedPayloadCapture(state: state)?.recordHeaders ?? false
         }
 
         private func shouldCaptureNetworkBodies(state: PostHogSessionReplayNetworkCaptureState) -> Bool {
-            guard let postHog else { return false }
-            return postHog.config.sessionReplayConfig.captureNetworkBodies && state.remoteRecordBody
+            resolvedPayloadCapture(state: state)?.recordBody ?? false
         }
 
         private func shouldCaptureNetworkRequest(_ request: URLRequest) -> Bool {

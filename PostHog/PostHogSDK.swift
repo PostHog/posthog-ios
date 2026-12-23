@@ -3919,15 +3919,23 @@ let maxRetryDelay = 30.0
                     sessionManager.startSession()
                 }
             #endif
-            installIntegrations()
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 if !startSessionRecordingOnOptIn {
-                    // install() starts recording; undo it if the app had stopped replay before opting out
-                    replayIntegration?.stop()
-                } else if !config.sessionReplay {
-                    // A recording the app started itself isn't part of the configured integrations
-                    installReplayIntegration()
+                    // install() starts recording; suppress reconcile while undoing it so an earlier
+                    // stopSessionRecording() keeps explicitlyStopped and its generations intact.
+                    replayNetworkLifecycle.withReconcileSuppressed {
+                        installIntegrations()
+                        replayIntegration?.stop()
+                    }
+                } else {
+                    installIntegrations()
+                    if !config.sessionReplay {
+                        // A recording the app started itself isn't part of the configured integrations
+                        installReplayIntegration()
+                    }
                 }
+            #else
+                installIntegrations()
             #endif
             // Start the buffer for this run, then notify the freshly installed crash writer of the
             // current context and any buffered steps (the buffer survives opt-out, so steps may exist).

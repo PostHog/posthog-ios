@@ -605,6 +605,73 @@
             #expect(recorded.all.count == countBeforeUnsubscribe)
         }
 
+        @Test("optIn after stopSessionRecording and optOut preserves explicitlyStopped and generations without transient active state")
+        func optInAfterStopAndOptOutPreservesExplicitlyStopped() {
+            let sut = makeNetworkLifecycleSdk(
+                cachedRemoteConfig: fullRemoteConfig(),
+                sessionReplay: true
+            )
+            defer { sut.close() }
+
+            let initial = sut.sessionReplayNetworkCaptureState()
+            #expect(initial.replayActive == true)
+            #expect(initial.optedOut == false)
+            #expect(initial.explicitlyStopped == false)
+
+            sut.stopSessionRecording()
+            let stopped = sut.sessionReplayNetworkCaptureState()
+            #expect(stopped.replayActive == false)
+            #expect(stopped.explicitlyStopped == true)
+            #expect(stopped.replayActivationGeneration == initial.replayActivationGeneration)
+            #expect(stopped.stopGeneration == initial.stopGeneration + 1)
+
+            sut.optOut()
+            let optedOut = sut.sessionReplayNetworkCaptureState()
+            #expect(optedOut.optedOut == true)
+            #expect(optedOut.replayActive == false)
+            #expect(optedOut.explicitlyStopped == true)
+            #expect(optedOut.replayActivationGeneration == stopped.replayActivationGeneration)
+            #expect(optedOut.stopGeneration == stopped.stopGeneration)
+
+            final class RecordedStates: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [PostHogSessionReplayNetworkCaptureState] = []
+
+                func append(_ state: PostHogSessionReplayNetworkCaptureState) {
+                    lock.withLock { items.append(state) }
+                }
+
+                var all: [PostHogSessionReplayNetworkCaptureState] {
+                    lock.withLock { items }
+                }
+            }
+
+            let recorded = RecordedStates()
+            let unsubscribe = sut.onSessionReplayNetworkCaptureStateChanged { state in
+                recorded.append(state)
+            }
+            defer { unsubscribe() }
+
+            sut.optIn()
+
+            let optInStates = recorded.all
+            #expect(!optInStates.isEmpty)
+            #expect(optInStates.allSatisfy { !$0.replayActive && $0.explicitlyStopped })
+            #expect(optInStates.allSatisfy {
+                $0.replayActivationGeneration == optedOut.replayActivationGeneration
+                    && $0.stopGeneration == optedOut.stopGeneration
+            })
+
+            let finalState = sut.sessionReplayNetworkCaptureState()
+            #expect(finalState.optedOut == false)
+            #expect(finalState.replayActive == false)
+            #expect(finalState.explicitlyStopped == true)
+            #expect(finalState.replayActivationGeneration == optedOut.replayActivationGeneration)
+            #expect(finalState.stopGeneration == optedOut.stopGeneration)
+            #expect(finalState.lifecycleGeneration == optedOut.lifecycleGeneration + 1)
+            #expect(optInStates.last == finalState)
+        }
+
         @Test("captureWrapperReplayNetworkRecord handles unknown start mirror fail-closed")
         func wrapperCaptureUnknownMirrorMatrix() async {
             let snapshots = ReplaySnapshots()

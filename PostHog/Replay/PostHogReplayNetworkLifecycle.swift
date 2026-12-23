@@ -84,6 +84,7 @@
         let startState: PostHogSessionReplayNetworkCaptureState
         let requestURL: URL?
         let rawRequestHeaders: [AnyHashable: Any]?
+        var requestContentType: String?
         let requestBodyInput: PostHogNetworkBodyInput
         let response: URLResponse?
         let responseBodyInput: PostHogNetworkBodyInput
@@ -108,6 +109,7 @@
         }
 
         private static let deferredNotificationsThreadKey = "com.posthog.replayNetworkDeferredNotifications"
+        private static let suppressedReconcileThreadKey = "com.posthog.replayNetworkSuppressedReconcile"
 
         struct PendingNotification {
             private weak var owner: PostHogReplayNetworkLifecycle?
@@ -170,6 +172,35 @@
                 }
             }
             return body()
+        }
+
+        /// Suppresses `reconcileNotification(postHog:)` mutations on the current thread while `body`
+        /// runs (for example, while `optIn()` installs and immediately stops replay after an earlier
+        /// `stopSessionRecording()`). Other threads are unaffected.
+        func withReconcileSuppressed<T>(_ body: () -> T) -> T {
+            let dictionary = Thread.current.threadDictionary
+            let ownerKey = ObjectIdentifier(self)
+            var suppressed = dictionary[Self.suppressedReconcileThreadKey] as? Set<ObjectIdentifier> ?? []
+            if suppressed.contains(ownerKey) {
+                return body()
+            }
+            suppressed.insert(ownerKey)
+            dictionary[Self.suppressedReconcileThreadKey] = suppressed
+            defer {
+                var updated = dictionary[Self.suppressedReconcileThreadKey] as? Set<ObjectIdentifier> ?? []
+                updated.remove(ownerKey)
+                if updated.isEmpty {
+                    dictionary.removeObject(forKey: Self.suppressedReconcileThreadKey)
+                } else {
+                    dictionary[Self.suppressedReconcileThreadKey] = updated
+                }
+            }
+            return body()
+        }
+
+        private var isReconcileSuppressedOnCurrentThread: Bool {
+            let suppressed = Thread.current.threadDictionary[Self.suppressedReconcileThreadKey] as? Set<ObjectIdentifier>
+            return suppressed?.contains(ObjectIdentifier(self)) == true
         }
 
         private struct RemoteNetworkFlags {
@@ -331,6 +362,19 @@
         func reconcileNotification(
             postHog: PostHogSDK
         ) -> (state: PostHogSessionReplayNetworkCaptureState, notification: PendingNotification) {
+            if isReconcileSuppressedOnCurrentThread {
+                return stateLock.withLock {
+                    let snapshot = lastEmittedState ?? makeStateLocked(flags: .disabled)
+                    let emptyNotification = PendingNotification(
+                        owner: self,
+                        stopHandlers: [],
+                        state: nil,
+                        sequence: stateSequence
+                    )
+                    return (state: snapshot, notification: emptyNotification)
+                }
+            }
+
             let inputs = postHog.snapshotReplayNetworkInputs()
             let currentlyActive = inputs.isSetUp && !inputs.isOptOut && inputs.isReplayActive
             let flags = Self.parseRemoteFlags(from: inputs.remoteConfig)
@@ -559,6 +603,7 @@
                 to: record.sample,
                 requestURL: record.requestURL,
                 rawRequestHeaders: record.rawRequestHeaders,
+                requestContentType: record.requestContentType,
                 requestBodyInput: record.requestBodyInput,
                 response: record.response,
                 responseBodyInput: record.responseBodyInput,
@@ -783,8 +828,8 @@
             let resolved = PostHogRemoteNetworkPayloadCapture.resolve(
                 local: (headers: config.captureNetworkHeaders, bodies: config.captureNetworkBodies),
                 remote: PostHogRemoteNetworkPayloadCapture(
-                    recordHeaders: currentState.remoteRecordHeaders,
-                    recordBody: currentState.remoteRecordBody
+                    recordHeaders: startState.remoteRecordHeaders && currentState.remoteRecordHeaders,
+                    recordBody: startState.remoteRecordBody && currentState.remoteRecordBody
                 )
             )
             return (headers: resolved.recordHeaders, bodies: resolved.recordBody)

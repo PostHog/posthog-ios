@@ -1115,5 +1115,31 @@
             #expect(updated.requestBody == nil)
             #expect(updated.responseBody == nil)
         }
+
+        @Test("apply preserves request Content-Type charset when captureHeaders is false and rawRequestHeaders is nil")
+        func applyPreservesRequestCharsetWithoutHeaders() throws {
+            let url = try #require(URL(string: "https://api.example.com/v1/note"))
+            let latin1Bytes = Data([0x63, 0x61, 0x66, 0xE9]) // "café" in ISO-8859-1
+
+            let updated = try #require(
+                PostHogNetworkPayloadCleaner.apply(
+                    to: makeSample(url: url.absoluteString),
+                    requestURL: url,
+                    rawRequestHeaders: nil,
+                    requestContentType: "text/plain; charset=iso-8859-1",
+                    requestBodyInput: .data(latin1Bytes),
+                    response: nil,
+                    responseBodyInput: .none,
+                    sawResponseBodyBytes: false,
+                    error: nil,
+                    captureHeaders: false,
+                    captureBodies: true,
+                    maskCallback: nil
+                )
+            )
+
+            #expect(updated.requestHeaders == nil)
+            #expect(updated.requestBody == "café")
+        }
     }
 #endif

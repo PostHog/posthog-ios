@@ -734,6 +734,43 @@
             #expect(recorded["responseBody"] == nil)
         }
 
+        @Test("Body-only capture preserves request Content-Type charset for dataTask and postHogData")
+        func bodyOnlyPreservesRequestCharset() async throws {
+            let server = try LoopbackHTTPServer()
+            defer { server.stop() }
+            let (sut, snapshots) = try makeSut(
+                captureNetworkHeaders: false,
+                captureNetworkBodies: true
+            )
+            defer { sut.close() }
+
+            let latin1Bytes = Data([0x63, 0x61, 0x66, 0xE9]) // "café" in ISO-8859-1
+            var dataTaskRequest = URLRequest(url: server.url("/charset-data-task"))
+            dataTaskRequest.httpMethod = "POST"
+            dataTaskRequest.setValue("text/plain; charset=iso-8859-1", forHTTPHeaderField: "Content-Type")
+            dataTaskRequest.httpBody = latin1Bytes
+
+            var postHogDataRequest = URLRequest(url: server.url("/charset-posthog-data"))
+            postHogDataRequest.httpMethod = "POST"
+            postHogDataRequest.setValue("text/plain; charset=iso-8859-1", forHTTPHeaderField: "Content-Type")
+            postHogDataRequest.httpBody = latin1Bytes
+
+            _ = try await performDataTask(dataTaskRequest)
+            _ = try await URLSession.shared.postHogData(for: postHogDataRequest, postHog: sut)
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 2 }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            for path in ["/charset-data-task", "/charset-posthog-data"] {
+                let record = try #require(byPath[path])
+                #expect(record["requestHeaders"] == nil)
+                #expect(record["requestBody"] as? String == "café")
+            }
+        }
+
         @Test("Remote network_timing false disables swizzled capture completely")
         func remoteNetworkTimingFalseRecordsNothing() async throws {
             let server = try LoopbackHTTPServer()
@@ -2233,6 +2270,97 @@
             let streamRecord = try #require(networkRequests(from: snapshots).first { ($0["name"] as? String)?.hasSuffix("/stream") == true })
             #expect((streamRecord["requestHeaders"] as? [String: String])?["accept"] == "application/json")
             #expect(streamRecord["responseBody"] == nil)
+        }
+
+        @Test("Mid-flight /config enabling recordHeaders and recordBody leaves in-flight requests without payloads")
+        func midFlightConfigEnableDoesNotFabricatePayloads() async throws {
+            let arrived = Counter()
+            let releaseDataTask = DispatchSemaphore(value: 0)
+            let releasePostHogData = DispatchSemaphore(value: 0)
+            defer {
+                releaseDataTask.signal()
+                releasePostHogData.signal()
+            }
+            let server = try LoopbackHTTPServer { req in
+                arrived.increment()
+                if req.target == "/mid-enable-data-task" {
+                    _ = releaseDataTask.wait(timeout: .now() + 5)
+                } else if req.target == "/mid-enable-posthog-data" {
+                    _ = releasePostHogData.wait(timeout: .now() + 5)
+                }
+                return ServerResponsePlan(
+                    headers: ["Content-Type": "application/json", "X-Response": "1"],
+                    chunks: [Data("{\"ok\":true}".utf8)]
+                )
+            }
+            defer { server.stop() }
+
+            let disabledRemoteConfig: [String: Any] = [
+                "sessionRecording": [
+                    "endpoint": "/s/",
+                    "networkPayloadCapture": [
+                        "recordHeaders": false,
+                        "recordBody": false,
+                    ],
+                ],
+                "capturePerformance": ["network_timing": true],
+            ]
+            stub(condition: isHost("ph.example.test") && pathStartsWith("/array/")) { _ in
+                HTTPStubsResponse(
+                    jsonObject: self.fullRemoteConfig,
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+            defer { HTTPStubs.removeAllStubs() }
+
+            let (sut, snapshots) = try makeSut(
+                host: "https://ph.example.test",
+                remoteConfig: disabledRemoteConfig,
+                captureNetworkHeaders: true,
+                captureNetworkBodies: true
+            )
+            defer { sut.close() }
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordHeaders == false)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordBody == false)
+
+            var dataTaskReq = URLRequest(url: server.url("/mid-enable-data-task"))
+            dataTaskReq.httpMethod = "POST"
+            dataTaskReq.setValue("1", forHTTPHeaderField: "X-Custom")
+            dataTaskReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            dataTaskReq.httpBody = Data("{\"mid\":true}".utf8)
+
+            var postHogDataReq = URLRequest(url: server.url("/mid-enable-posthog-data"))
+            postHogDataReq.httpMethod = "POST"
+            postHogDataReq.setValue("1", forHTTPHeaderField: "X-Custom")
+            postHogDataReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            postHogDataReq.httpBody = Data("{\"mid\":true}".utf8)
+
+            let dataTask = Task { try await self.performDataTask(dataTaskReq) }
+            let postHogTask = Task { try await URLSession.shared.postHogData(for: postHogDataReq, postHog: sut) }
+
+            await waitUntil(timeout: 5) { arrived.value == 2 }
+            await reloadRemoteConfigAndSettle(sut)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordHeaders == true)
+            #expect(sut.sessionReplayNetworkCaptureState().remoteRecordBody == true)
+            releaseDataTask.signal()
+            releasePostHogData.signal()
+            _ = try await dataTask.value
+            _ = try await postHogTask.value
+
+            await waitUntil(timeout: 5) { self.networkRequests(from: snapshots).count == 2 }
+            let byPath = Dictionary(uniqueKeysWithValues: networkRequests(from: snapshots).compactMap { record -> (String, [String: Any])? in
+                guard let name = record["name"] as? String, let path = URL(string: name)?.path else { return nil }
+                return (path, record)
+            })
+
+            for path in ["/mid-enable-data-task", "/mid-enable-posthog-data"] {
+                let record = try #require(byPath[path])
+                #expect(record["requestHeaders"] == nil)
+                #expect(record["responseHeaders"] == nil)
+                #expect(record["requestBody"] == nil)
+                #expect(record["responseBody"] == nil)
+            }
         }
 
         @Test("Pre-activation request emits timing-only when linked flag activates before completion")

@@ -5,6 +5,7 @@
         private struct ManualCaptureStartContext {
             let request: URLRequest?
             let rawRequestHeaders: [AnyHashable: Any]?
+            let requestContentType: String?
             let requestBodyInput: PostHogNetworkBodyInput
             let requestBodyLength: Int64?
             let isDownload: Bool
@@ -83,6 +84,9 @@
                 let rawRequestHeaders = (canCapturePayloadsAtStart && resolvedStartPayloads.recordHeaders)
                     ? request?.allHTTPHeaderFields
                     : nil
+                let requestContentType = (canCapturePayloadsAtStart && resolvedStartPayloads.recordBody)
+                    ? PostHogNetworkPayloadCleaner.contentType(from: request?.allHTTPHeaderFields)
+                    : nil
                 let requestBodyInput = URLSessionInterceptor.prepareRequestBodyInput(
                     request: request,
                     uploadBody: uploadBody,
@@ -95,6 +99,7 @@
                 let context = ManualCaptureStartContext(
                     request: request,
                     rawRequestHeaders: rawRequestHeaders,
+                    requestContentType: requestContentType,
                     requestBodyInput: requestBodyInput,
                     requestBodyLength: requestBodyLength,
                     isDownload: isDownload,
@@ -401,6 +406,7 @@
                     )
                 )
                 let canCaptureBodiesAtEnd = context.startState.replayActive
+                    && context.startState.remoteRecordBody
                     && sessionReplayConfig.captureNetworkTelemetry
                     && context.startState.remoteNetworkTimingEnabled
                     && endState.remoteNetworkTimingEnabled
@@ -443,6 +449,7 @@
                         startState: context.startState,
                         requestURL: effectiveURL,
                         rawRequestHeaders: context.rawRequestHeaders,
+                        requestContentType: context.requestContentType,
                         requestBodyInput: context.requestBodyInput,
                         response: response,
                         responseBodyInput: preparedResponse.input,

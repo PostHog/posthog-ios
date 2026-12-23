@@ -65,6 +65,7 @@
             let startState: PostHogSessionReplayNetworkCaptureState
             let requestURL: URL?
             let rawRequestHeaders: [AnyHashable: Any]?
+            let requestContentType: String?
             let requestBodyInput: PostHogNetworkBodyInput
             let requestBodyLength: Int64?
             let hasCompletionHandler: Bool
@@ -80,6 +81,7 @@
                 startState: PostHogSessionReplayNetworkCaptureState,
                 requestURL: URL?,
                 rawRequestHeaders: [AnyHashable: Any]?,
+                requestContentType: String?,
                 requestBodyInput: PostHogNetworkBodyInput,
                 requestBodyLength: Int64?,
                 hasCompletionHandler: Bool,
@@ -90,6 +92,7 @@
                 self.startState = startState
                 self.requestURL = requestURL
                 self.rawRequestHeaders = rawRequestHeaders
+                self.requestContentType = requestContentType
                 self.requestBodyInput = requestBodyInput
                 self.requestBodyLength = requestBodyLength
                 self.hasCompletionHandler = hasCompletionHandler
@@ -339,6 +342,9 @@
             let captureHeadersAtStart = resolvedStartState.replayActive && shouldCaptureHeaders(resolvedStartState)
             let captureBodiesAtStart = resolvedStartState.replayActive && shouldCaptureBodies(resolvedStartState)
             let rawRequestHeaders = captureHeadersAtStart ? request.allHTTPHeaderFields : nil
+            let requestContentType = captureBodiesAtStart
+                ? PostHogNetworkPayloadCleaner.contentType(from: request.allHTTPHeaderFields)
+                : nil
             let requestBodyLength = Self.knownRequestBodySize(request: request, uploadBody: uploadBody)
             let expectsDelegateCompletion = !hasCompletionHandler && (session?.delegate is PostHogURLSessionDelegate)
             let requestBodyInput = Self.prepareRequestBodyInput(
@@ -363,6 +369,7 @@
                     startState: resolvedStartState,
                     requestURL: url,
                     rawRequestHeaders: rawRequestHeaders,
+                    requestContentType: requestContentType,
                     requestBodyInput: requestBodyInput,
                     requestBodyLength: requestBodyLength,
                     hasCompletionHandler: hasCompletionHandler,
@@ -414,7 +421,9 @@
 
                 if let tracked {
                     let resolvedResponse: (input: PostHogNetworkBodyInput, sawBytes: Bool) =
-                        tracked.startState.replayActive ? preparedResponse : (.none, false)
+                        (tracked.startState.replayActive && tracked.startState.remoteRecordBody)
+                            ? preparedResponse
+                            : (.none, false)
                     self.finalize(
                         task: task,
                         tracked: tracked,
@@ -559,7 +568,7 @@
             canCaptureBodies: Bool,
             error: Error?
         ) -> (input: PostHogNetworkBodyInput, sawBytes: Bool) {
-            guard tracked.startState.replayActive else {
+            guard tracked.startState.replayActive, tracked.startState.remoteRecordBody else {
                 return (.none, false)
             }
             if tracked.isDownloadTask {
@@ -673,7 +682,10 @@
                 response: response,
                 shouldEvict: { !state.matchesGeneration(of: $0.startState) },
                 body: { tracked in
-                    guard tracked.startState.replayActive, !tracked.isDownloadTask else {
+                    guard tracked.startState.replayActive,
+                          tracked.startState.remoteRecordBody,
+                          !tracked.isDownloadTask
+                    else {
                         return
                     }
                     if case .disabled = tracked.responseBodyState {
@@ -738,6 +750,7 @@
                     startState: tracked.startState,
                     requestURL: effectiveURL,
                     rawRequestHeaders: tracked.rawRequestHeaders,
+                    requestContentType: tracked.requestContentType,
                     requestBodyInput: tracked.requestBodyInput,
                     response: effectiveResponse,
                     responseBodyInput: responseBodyInput,
@@ -794,7 +807,7 @@
                     task: task,
                     tracked: tracked,
                     completionDate: nil,
-                    responseBodyInput: .none,
+                    responseBodyInput: tracked.isDownloadTask ? .uncapturable : .none,
                     sawResponseBodyBytes: false,
                     error: task.error
                 )

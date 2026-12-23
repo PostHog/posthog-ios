@@ -264,7 +264,8 @@
         static func prepareRequestBody(
             input: PostHogNetworkBodyInput,
             url: URL?,
-            rawHeaders: [AnyHashable: Any]?
+            rawHeaders: [AnyHashable: Any]?,
+            contentTypeOverride: String? = nil
         ) -> PostHogPreparedBody {
             // Step 1: Absent, empty, or excluded bodies are omitted before the deny list.
             if input == .uncapturable {
@@ -280,7 +281,7 @@
                 return .none
             }
 
-            let requestContentType = contentType(from: rawHeaders)
+            let requestContentType = contentTypeOverride ?? contentType(from: rawHeaders)
             if isExcludedRequestContent(contentType: requestContentType, rawHeaders: rawHeaders) {
                 return .none
             }
@@ -391,6 +392,7 @@
             to sample: NetworkSample,
             requestURL: URL?,
             rawRequestHeaders: [AnyHashable: Any]?,
+            requestContentType: String? = nil,
             requestBodyInput: PostHogNetworkBodyInput,
             response: URLResponse?,
             responseBodyInput: PostHogNetworkBodyInput,
@@ -416,7 +418,12 @@
             }
 
             let preparedRequestBody: PostHogPreparedBody = captureBodies
-                ? prepareRequestBody(input: requestBodyInput, url: effectiveURL, rawHeaders: rawRequestHeaders)
+                ? prepareRequestBody(
+                    input: requestBodyInput,
+                    url: effectiveURL,
+                    rawHeaders: rawRequestHeaders,
+                    contentTypeOverride: requestContentType
+                )
                 : .none
             let preparedResponseBody: PostHogPreparedBody = captureBodies
                 ? prepareResponseBody(

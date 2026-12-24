@@ -80,6 +80,10 @@
         /// Enable capturing eligible HTTP request and response bodies up to 1,000,000 bytes in session replay
         /// when network telemetry is enabled and the project's remote session replay settings also enable payload capture.
         ///
+        /// For delegate-based `URLSession` tasks, subclass `PostHogURLSessionDelegate` or forward events via
+        /// `PostHogURLSessionDelegate.didReceive(data:for:)` and `PostHogURLSessionDelegate.didComplete(task:error:)`
+        /// to capture response bodies.
+        ///
         /// Default: false
         @objc public var captureNetworkBodies: Bool = false
 

@@ -33,8 +33,8 @@
             self.postHog = postHog
 
             let interceptor = URLSessionInterceptor(
-                getStartState: captureStartState,
-                getCurrentState: currentCaptureState,
+                getStartState: { [weak self] in self?.captureStartState() },
+                getCurrentState: { [weak self] in self?.currentCaptureState() },
                 shouldCaptureHeaders: { [weak self] state in
                     self?.shouldCaptureNetworkHeaders(state: state) ?? false
                 },

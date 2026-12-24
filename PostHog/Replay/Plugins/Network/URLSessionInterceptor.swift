@@ -480,6 +480,16 @@
                 return
             }
 
+            let isTrackedDelegateTask = tasksLock.withLock {
+                if let tracked = samplesByTask[task] {
+                    return !tracked.hasCompletionHandler
+                }
+                return pendingDelegateCreationTasks[task] != nil
+            }
+            guard isTrackedDelegateTask else {
+                return
+            }
+
             // Evaluate before leaving resume() so the async closure captures only the Bool, never taskDelegate.
             let expectsCompletion = forwardsDelegateCallbacks(taskDelegate)
             queue.async { [weak self] in

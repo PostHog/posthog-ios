@@ -5879,5 +5879,74 @@
             )
             #expect(captured["responseBody"] as? String == expectedPayload)
         }
+
+        @Test("taskResumed skips untracked and completion-handler tasks before probing forwardsDelegateCallbacks")
+        func taskResumedSkipsUntrackedAndCompletionHandlerTasks() async {
+            let activeState = PostHogSessionReplayNetworkCaptureState(
+                replayActive: true,
+                explicitlyStopped: false,
+                replayActivationGeneration: 1,
+                stopGeneration: 0,
+                lifecycleGeneration: 0,
+                remoteNetworkTimingEnabled: true,
+                remoteRecordHeaders: true,
+                remoteRecordBody: true
+            )
+            let forwardsCalls = Counter()
+            let probedDelegates = ValueBox<[ObjectIdentifier]>([])
+            let interceptor = URLSessionInterceptor(
+                getStartState: { activeState },
+                getCurrentState: { activeState },
+                shouldCaptureHeaders: { _ in true },
+                shouldCaptureBodies: { _ in true },
+                shouldCaptureRequest: { _ in true },
+                enqueuePostCopy: { _ in },
+                getSessionId: { _ in "s-task-resumed" },
+                forwardsDelegateCallbacks: { delegate in
+                    forwardsCalls.increment()
+                    if let delegate {
+                        var list = probedDelegates.value
+                        list.append(ObjectIdentifier(delegate))
+                        probedDelegates.value = list
+                    }
+                    return false
+                }
+            )
+
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            let url = URL(string: "https://example.test/task-resumed")!
+
+            // 1. Untracked task with URLSessionTaskDelegate does not call forwardsDelegateCallbacks.
+            let untrackedTask = session.dataTask(with: URLRequest(url: url))
+            let untrackedDelegate = NonForwardingTaskDelegate()
+            untrackedTask.delegate = untrackedDelegate
+            interceptor.taskResumed(task: untrackedTask)
+            #expect(forwardsCalls.value == 0)
+            #expect(probedDelegates.value.isEmpty)
+
+            // 2. Tracked task with hasCompletionHandler: true does not call forwardsDelegateCallbacks.
+            let completionTask = session.dataTask(with: URLRequest(url: url))
+            let completionDelegate = NonForwardingTaskDelegate()
+            completionTask.delegate = completionDelegate
+            interceptor.taskCreated(task: completionTask, session: session, hasCompletionHandler: true)
+            await interceptor.drainForTesting()
+            interceptor.taskResumed(task: completionTask)
+            #expect(forwardsCalls.value == 0)
+            #expect(probedDelegates.value.isEmpty)
+
+            // 3. Newly created delegate task (hasCompletionHandler: false) calls forwardsDelegateCallbacks
+            // even before drainForTesting() while only in pendingDelegateCreationTasks.
+            let delegateTask = session.dataTask(with: URLRequest(url: url))
+            let delegateTaskDelegate = NonForwardingTaskDelegate()
+            delegateTask.delegate = delegateTaskDelegate
+            interceptor.taskCreated(task: delegateTask, session: session, hasCompletionHandler: false)
+            let callsBeforeResume = forwardsCalls.value
+            interceptor.taskResumed(task: delegateTask)
+            #expect(forwardsCalls.value == callsBeforeResume + 1)
+            #expect(probedDelegates.value == [ObjectIdentifier(delegateTaskDelegate)])
+
+            await interceptor.drainForTesting()
+        }
     }
 #endif

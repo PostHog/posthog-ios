@@ -2555,6 +2555,119 @@ Whether `distinctId` represents an already-identified user.
 
 Defaults to `false`. Set to `true` when the host application has resolved the user’s identity outside the SDK (for example from a backend session token) and wants the iOS SDK to treat them as identified from the first event onward.
 
+### `PostHogCapturedNetworkRequest`
+
+```swift
+@objc(PostHogCapturedNetworkRequest) class PostHogCapturedNetworkRequest
+```
+
+A captured network request passed to the session replay request masking callback.
+
+#### Overview
+
+Mutate and return this object to customize what is recorded, or return `nil` to drop the request from replay.
+
+#### `PostHogCapturedNetworkRequest.init(url:method:statusCode:requestHeaders:responseHeaders:requestBody:responseBody:timestamp:duration:transferSize:)`
+
+```swift
+@objc init(url: String, method: String? = nil, statusCode: NSNumber? = nil, requestHeaders: [String : String]? = nil, responseHeaders: [String : String]? = nil, requestBody: String? = nil, responseBody: String? = nil, timestamp: Int64 = 0, duration: NSNumber? = nil, transferSize: NSNumber? = nil)
+```
+
+Creates a captured network request snapshot for inspection or modification before recording.
+
+##### Parameters
+
+- `url`: The request URL string.
+- `method`: The HTTP method, if available.
+- `statusCode`: The HTTP response status code, if available.
+- `requestHeaders`: Captured request headers, if any.
+- `responseHeaders`: Captured response headers, if any.
+- `requestBody`: Captured request body or marker string, if any.
+- `responseBody`: Captured response body or marker string, if any.
+- `timestamp`: The request start timestamp in epoch milliseconds.
+- `duration`: The request duration in milliseconds, if observed.
+- `transferSize`: The transfer size in bytes, if known.
+
+#### `PostHogCapturedNetworkRequest.duration`
+
+```swift
+@objc var duration: NSNumber?
+```
+
+The request duration in milliseconds, or `nil` when completion timing was not observed.
+
+#### `PostHogCapturedNetworkRequest.method`
+
+```swift
+@objc var method: String?
+```
+
+The HTTP method (for example, `"GET"` or `"POST"`), if available.
+
+#### `PostHogCapturedNetworkRequest.requestBody`
+
+```swift
+@objc var requestBody: String?
+```
+
+The captured request body string (or a size or deny-list marker), or `nil` when body capture is disabled or no body was captured.
+
+#### `PostHogCapturedNetworkRequest.requestHeaders`
+
+```swift
+@objc var requestHeaders: [String : String]?
+```
+
+The lowercased request headers with sensitive values redacted, or `nil` when header capture is disabled.
+
+#### `PostHogCapturedNetworkRequest.responseBody`
+
+```swift
+@objc var responseBody: String?
+```
+
+The captured response body string (or a size or deny-list marker), or `nil` when body capture is disabled or no body was captured.
+
+#### `PostHogCapturedNetworkRequest.responseHeaders`
+
+```swift
+@objc var responseHeaders: [String : String]?
+```
+
+The lowercased response headers with sensitive values redacted, or `nil` when header capture is disabled or no HTTP response was received.
+
+#### `PostHogCapturedNetworkRequest.statusCode`
+
+```swift
+@objc var statusCode: NSNumber?
+```
+
+The HTTP response status code, if a response was received.
+
+#### `PostHogCapturedNetworkRequest.timestamp`
+
+```swift
+@objc var timestamp: Int64
+```
+
+The request start timestamp in epoch milliseconds.
+
+#### `PostHogCapturedNetworkRequest.transferSize`
+
+```swift
+@objc var transferSize: NSNumber?
+```
+
+The transfer size in bytes, or `nil` when unknown or omitted.
+
+#### `PostHogCapturedNetworkRequest.url`
+
+```swift
+@objc var url: String
+```
+
+The request URL string with any embedded userinfo credentials and URL fragment already stripped.
+
 ### `PostHogConfig`
 
 ```swift
@@ -4741,6 +4854,34 @@ How session replay captures each screenshot. See `PostHogSessionReplayCaptureMet
 
 Default: `.standard`
 
+#### `PostHogSessionReplayConfig.captureNetworkBodies`
+
+```swift
+@objc var captureNetworkBodies: Bool
+```
+
+Enable capturing eligible HTTP request and response bodies up to 1,000,000 bytes in session replay when network telemetry is enabled and the project’s remote session replay settings also enable payload capture.
+
+##### Discussion
+
+For delegate-based `URLSession` tasks, subclass `PostHogURLSessionDelegate` or forward events via `PostHogURLSessionDelegate.didReceive(data:for:)` and `PostHogURLSessionDelegate.didComplete(task:error:)` to capture response bodies.
+
+Default: false
+
+#### `PostHogSessionReplayConfig.captureNetworkHeaders`
+
+```swift
+@objc var captureNetworkHeaders: Bool
+```
+
+Enable capturing HTTP request and response headers in session replay when network telemetry is enabled and the project’s remote session replay settings also enable header capture.
+
+##### Discussion
+
+Sensitive headers are redacted to `"redacted"` before `maskCapturedNetworkRequest` runs.
+
+Default: false
+
 #### `PostHogSessionReplayConfig.captureNetworkTelemetry`
 
 ```swift
@@ -4784,6 +4925,18 @@ Enable masking of all sandboxed system views These may include UIImagePickerCont
 ```
 
 Enable masking of all text and text input fields The project’s session replay settings can also turn this on, but not off. Default: true
+
+#### `PostHogSessionReplayConfig.maskCapturedNetworkRequest`
+
+```swift
+@objc var maskCapturedNetworkRequest: (@Sendable (PostHogCapturedNetworkRequest) -> PostHogCapturedNetworkRequest?)?
+```
+
+Optional callback invoked on a background thread for each captured network request after mandatory cleaning: own-ingestion filtering, URL credential and fragment stripping, sensitive-header redaction, body eligibility, host deny list, and the 1,000,000-byte cap.
+
+##### Discussion
+
+Replaces the default body-content scrubber when set. Return the modified request to record it, or `nil` to drop it.
 
 #### `PostHogSessionReplayConfig.sampleRate`
 
@@ -5062,6 +5215,136 @@ Delegate responsible for managing survey presentation in your app. Handles surve
 ##### Discussion
 
 Defaults to `PostHogSurveysDefaultDelegate` which provides a standard survey UI.
+
+### `PostHogURLSessionDelegate`
+
+```swift
+@objc(PostHogURLSessionDelegate) class PostHogURLSessionDelegate
+```
+
+A `URLSessionDataDelegate` base class that forwards response chunks and task completion to PostHog session replay so delegate-based requests can record network bodies and duration.
+
+#### Overview
+
+Subclass this delegate and call `super` from `urlSession(_:dataTask:didReceive:)` and `urlSession(_:task:didCompleteWithError:)`, or call the static forwarding methods directly from an existing delegate or networking monitor.
+
+#### `PostHogURLSessionDelegate.init()`
+
+```swift
+override init()
+```
+
+Creates a delegate that forwards events to all active session replay network plugins.
+
+#### `PostHogURLSessionDelegate.init(postHog:)`
+
+```swift
+@objc init(postHog: PostHogSDK?)
+```
+
+Creates a delegate that forwards events to a specific `PostHogSDK` instance, or to all active session replay network plugins when `postHog` is `nil`.
+
+##### Parameters
+
+- `postHog`: The SDK instance to notify, or `nil` to notify all active instances.
+
+#### `PostHogURLSessionDelegate.urlSession(_:dataTask:didReceive:)`
+
+```swift
+func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data)
+```
+
+Forwards received response data for a delegate-based `URLSessionDataTask` to session replay.
+
+##### Parameters
+
+- `session`: The session containing the data task.
+- `dataTask`: The data task that received bytes.
+- `data`: The response body chunk received by the task.
+
+#### `PostHogURLSessionDelegate.urlSession(_:task:didCompleteWithError:)`
+
+```swift
+func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?)
+```
+
+Forwards task completion for a delegate-based `URLSessionTask` to session replay.
+
+##### Parameters
+
+- `session`: The session containing the task.
+- `task`: The task that finished executing.
+- `error`: An error object indicating why the task failed, or `nil` if it succeeded.
+
+#### `PostHogURLSessionDelegate.didComplete(task:error:)`
+
+```swift
+@objc(didCompleteTask:error:) static func didComplete(task: URLSessionTask, error: Error?)
+```
+
+Forwards completion of a delegate-based `URLSessionTask` to all active session replay network plugins.
+
+##### Parameters
+
+- `task`: The `URLSessionTask` that completed.
+- `error`: The transport error, if the task failed.
+
+##### Discussion
+
+Thread-safe and safe to call for completion-handler, already-finished, or untracked tasks (no-op).
+
+#### `PostHogURLSessionDelegate.didComplete(task:error:postHog:)`
+
+```swift
+@objc(didCompleteTask:error:postHog:) static func didComplete(task: URLSessionTask, error: Error?, postHog: PostHogSDK?)
+```
+
+Forwards completion of a delegate-based `URLSessionTask` to the specified `PostHogSDK` instance, or to all active instances when `postHog` is `nil`.
+
+##### Parameters
+
+- `task`: The `URLSessionTask` that completed.
+- `error`: The transport error, if the task failed.
+- `postHog`: The SDK instance to notify, or `nil` to notify all active instances.
+
+##### Discussion
+
+Thread-safe and safe to call for completion-handler, already-finished, or untracked tasks (no-op).
+
+#### `PostHogURLSessionDelegate.didReceive(data:for:)`
+
+```swift
+@objc(didReceiveData:forTask:) static func didReceive(data: Data, for task: URLSessionTask)
+```
+
+Forwards a received response body chunk for a delegate-based `URLSessionTask` to all active session replay network plugins.
+
+##### Parameters
+
+- `data`: The response body chunk received for `task`.
+- `task`: The `URLSessionTask` that received the data.
+
+##### Discussion
+
+Thread-safe and safe to call for completion-handler, download, or untracked tasks (no-op).
+
+#### `PostHogURLSessionDelegate.didReceive(data:for:postHog:)`
+
+```swift
+@objc(didReceiveData:forTask:postHog:) static func didReceive(data: Data, for task: URLSessionTask, postHog: PostHogSDK?)
+```
+
+Forwards a received response body chunk for a delegate-based `URLSessionTask` to the specified `PostHogSDK` instance, or to all active instances when `postHog` is `nil`.
+
+##### Parameters
+
+- `data`: The response body chunk received for `task`.
+- `task`: The `URLSessionTask` that received the data.
+- `postHog`: The SDK instance to notify, or `nil` to notify all active instances.
+
+##### Discussion
+
+Thread-safe and safe to call for completion-handler, download, or untracked tasks (no-op).
 
 ### `PostHogSurveysDelegate`
 

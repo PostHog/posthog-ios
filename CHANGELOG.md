@@ -1,5 +1,11 @@
 ## Next
 
+## 4.8.0
+
+### Minor Changes
+
+- 7d3351d: Add opt-in session replay network header and body capture via `PostHogSessionReplayConfig.captureNetworkHeaders`, `captureNetworkBodies` (both default `false`, also requiring the matching project settings), `maskCapturedNetworkRequest` with `PostHogCapturedNetworkRequest`, and `PostHogURLSessionDelegate` for forwarding delegate-based `URLSession` response bodies and completion timing.
+
 ## 4.7.0
 
 ### Minor Changes

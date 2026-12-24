@@ -5543,8 +5543,11 @@
             let interceptor = try #require(sut.sessionReplayNetworkPlugin().flatMap {
                 Mirror(reflecting: $0).descendant("_interceptor") as? URLSessionInterceptor
             })
+            await settleAsyncCapture(sut)
             // Wait for the 2.0s expectedDelegateCleanupGraceInterval triggered by the replacement downloadTask completion.
-            await waitUntil(timeout: 3.5) { interceptor.trackedTaskCountForTesting == 0 }
+            await waitUntil(timeout: 3.5) {
+                interceptor.trackedTaskCountForTesting == 0 && !interceptor.hasScheduledDeferredFinishForTesting
+            }
             await settleAsyncCapture(sut)
 
             #expect(sut.isSessionReplayActive())

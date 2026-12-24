@@ -42,6 +42,50 @@ import Foundation
             get { _autoCapture }
             set { _autoCapture = newValue }
         }
+
+        /// Whether to report when the system likely killed the app for using too much memory.
+        ///
+        /// The system ends such an app with a signal no crash handler can catch, so the SDK infers it
+        /// on the next launch: the previous run was in the foreground and didn't crash, exit, get
+        /// updated, or end with a reboot. It's reported as a fatal `OutOfMemory` `$exception` with no
+        /// stack trace and `$exception_source` `ios.low_memory_kill`, with the app's memory state at
+        /// the last memory warning, if there was one.
+        ///
+        /// This is a heuristic: a kill by the system watchdog, for example because the main thread
+        /// was blocked for too long, is reported the same way. Kills while a debugger was attached
+        /// aren't reported.
+        ///
+        /// From iOS 27, when the app is built with Xcode 27 or later, MetricKit reports out-of-memory
+        /// terminations with a stack trace whether or not this is enabled, and the SDK doesn't infer them.
+        ///
+        /// Both kinds of report have the app's memory at the last memory warning, if there was one. These use
+        /// the same names as the Android SDK but iOS's own measures, so don't compare values across platforms:
+        /// - `$memory_footprint_bytes`: the app's memory footprint (`phys_footprint`), the figure the system
+        ///   compares against the app's memory limit. On Android it's the app's total PSS.
+        /// - `$memory_available_bytes`: how much more the app can allocate before reaching its limit
+        ///   (`os_proc_available_memory`). On Android it's the memory still available on the whole device.
+        /// - `$memory_pressure`: `warning` or `critical`, from the system's memory pressure events. A UIKit
+        ///   memory warning has no level of its own, so it keeps an earlier `critical` until pressure is
+        ///   back to normal.
+        /// - `$memory_pressure_events` and `$memory_pressure_at`: how many warnings the run got, and when the
+        ///   last one arrived.
+        ///
+        /// Only works while exception autocapture is on: `autoCapture` must be `true`, and exception
+        /// autocapture must not be turned off in your PostHog project settings. There's no separate project
+        /// setting for this option. Only iOS and tvOS apps; it does nothing in app extensions or in iPhone
+        /// and iPad apps running on a Mac.
+        ///
+        /// Default: `false`.
+        @available(watchOS, unavailable, message: "Low memory kill detection is not available on watchOS")
+        @available(visionOS, unavailable, message: "Low memory kill detection is not available on visionOS")
+        @available(macOS, unavailable, message: "Low memory kill detection is not available on macOS")
+        @available(macCatalyst, unavailable, message: "Low memory kill detection is not available on Mac Catalyst")
+        @objc public var captureLowMemoryKills: Bool {
+            get { _captureLowMemoryKills }
+            set { _captureLowMemoryKills = newValue }
+        }
+
+        private var _captureLowMemoryKills: Bool = false
     #endif
 
     // MARK: - In-App Detection Configuration

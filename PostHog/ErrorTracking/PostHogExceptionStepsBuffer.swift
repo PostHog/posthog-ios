@@ -132,6 +132,7 @@ final class PostHogCrashCustomDataWriter {
     private let persist: ((Data) -> Void)?
     private var context: [String: Any] = [:]
     private var steps: [[String: Any]] = []
+    private var memory: [String: Any]?
     /// `context` + `steps`, encoded once per change so a touch update doesn't re-encode them.
     private var encodedContext: Data?
     private var encodedTouches: Data?
@@ -164,6 +165,15 @@ final class PostHogCrashCustomDataWriter {
         }
     }
 
+    /// Update the memory state at the last memory warning, saved under `PostHogTerminationReport.memoryKey`.
+    func setMemory(_ memory: [String: Any]) {
+        lock.withLock {
+            guard !optedOut else { return }
+            self.memory = memory
+            writeLocked(contextChanged: true)
+        }
+    }
+
     /// Replace the pending replay touches, or remove them with `nil`. Rewrites only the in-memory `customData`, never
     /// the disk copy, and encodes only the touches.
     func setReplayTouches(_ touches: [String: Any]?) {
@@ -183,6 +193,7 @@ final class PostHogCrashCustomDataWriter {
             optedOut = true
             context = [Self.optedOutKey: true]
             steps = []
+            memory = nil
             encodedTouches = nil
             writeLocked(contextChanged: true)
         }
@@ -193,6 +204,8 @@ final class PostHogCrashCustomDataWriter {
         if contextChanged || encodedContext == nil {
             var payload = context
             payload[PostHogExceptionStepFields.stepsKey] = steps
+            payload[PostHogTerminationReport.memoryKey] = memory
+            payload[PostHogProcessContextStore.launchIdKey] = PostHogRunStateTracker.processLaunchId
             guard let encoded = try? JSONSerialization.data(withJSONObject: payload) else {
                 hedgeLog("Failed to serialize exception steps customData")
                 return

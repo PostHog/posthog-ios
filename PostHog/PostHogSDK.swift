@@ -475,6 +475,10 @@ let maxRetryDelay = 30.0
                 ).deliver()
             #endif
 
+            #if (os(iOS) || os(macOS) || os(tvOS)) && (!SWIFT_PACKAGE || CrashReporting)
+                PostHogErrorTrackingAutoCaptureIntegration.removeUnusedKillData(self)
+            #endif
+
             if !config.optOut {
                 // don't install integrations if in opt-out state. They subscribe to lifecycle events after
                 // sessionManager.setup above on purpose: subscribers fire in subscription order, and the
@@ -4886,11 +4890,17 @@ let maxRetryDelay = 30.0
     /// mutation runs under `setupLock` like every other `installedIntegrations` access.
     func removeIntegration(_ integration: PostHogIntegration) {
         let id = ObjectIdentifier(integration)
-        setupLock.withLock {
+        let removed = setupLock.withLock { () -> Bool in
+            // A stale instance, e.g. replaced by opt-out and opt-in, must not uninstall: it would clear the
+            // process-wide install state its replacement holds.
+            guard installedIntegrations.contains(where: { ObjectIdentifier($0) == id }) else { return false }
             integration.uninstall(self)
             installedIntegrations.removeAll { ObjectIdentifier($0) == id }
+            return true
         }
-        hedgeLog("Integration \(type(of: integration)) removed")
+        if removed {
+            hedgeLog("Integration \(type(of: integration)) removed")
+        }
     }
 
     /// Installs a single integration after initial setup, tracking it for teardown. Twin of

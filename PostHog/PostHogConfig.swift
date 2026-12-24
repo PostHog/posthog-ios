@@ -587,6 +587,11 @@ public typealias BeforeSendBlock = @Sendable (PostHogEvent) -> PostHogEvent?
             if errorTrackingConfig.autoCapture {
                 integrations.append(PostHogErrorTrackingAutoCaptureIntegration())
             }
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                if errorTrackingConfig.captureLowMemoryKills, !errorTrackingConfig.autoCapture {
+                    hedgeLog("captureLowMemoryKills is ignored: it requires errorTrackingConfig.autoCapture")
+                }
+            #endif
         #endif
 
         if captureScreenViews {

@@ -27,8 +27,27 @@ import Foundation
         private var contextChangedToken: RegistrationToken?
         private var exceptionStepsChangedToken: RegistrationToken?
         private var pendingReplayTouchesChangedToken: RegistrationToken?
-        private var remoteConfigLoadedToken: RegistrationToken?
+        /// Written from main (the live config callback) and from `uninstall`, which may run off main.
+        private var remoteConfigLoadedToken: RegistrationToken? {
+            get { remoteConfigTokenLock.withLock { _remoteConfigLoadedToken } }
+            set {
+                // Released outside the lock: dropping a token unsubscribes, which takes the event's own lock.
+                let old = remoteConfigTokenLock.withLock { () -> RegistrationToken? in
+                    let old = _remoteConfigLoadedToken
+                    _remoteConfigLoadedToken = newValue
+                    return old
+                }
+                _ = old
+            }
+        }
+
+        private var _remoteConfigLoadedToken: RegistrationToken?
+        private let remoteConfigTokenLock = NSLock()
         private var processContextStore: PostHogProcessContextStore?
+        private var runStateTracker: PostHogRunStateTracker?
+        private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
+        /// Serializes sending or dropping the saved pending kills.
+        private let pendingKillLock = NSLock()
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
         #endif
@@ -44,18 +63,18 @@ import Foundation
             // `hasFetchedRemoteConfig` but stores none, so pair it with a data-present check;
             // `hasFetchedRemoteConfig` also flips last (after the config is stored and applied), so
             // the pairing never reads a half-applied live config.
-            let hasRemoteConfig = postHog.remoteConfig?.hasCachedRemoteConfig == true
-                || (postHog.remoteConfig?.hasFetchedRemoteConfig == true
-                    && postHog.remoteConfig?.getRemoteConfig() != nil)
-            if hasRemoteConfig,
-               postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false
-            {
+            if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
                 // The native handler can't be torn down once enabled, so a crash during a prior
                 // default-on first-launch window may have left a report on disk. Config now says
                 // autocapture is disabled, so purge it rather than let a later re-enable transmit
                 // a crash that happened while the project was opted out.
                 purgePendingCrashReportIfNeeded()
-                purgeProcessContexts(postHog)
+                // An app extension may share its host's storage, where the host keeps its own kill data.
+                if Self.ownsKillData, !isExtension(), let appFolderUrl = postHog.storage?.appFolderUrl {
+                    purgeProcessContexts(postHog)
+                    PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                    PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                }
 
                 // The disable verdict may have come purely from a disk-cached config. If the live
                 // /config has not landed yet, watch for it: a fresh response that re-enables
@@ -73,13 +92,18 @@ import Foundation
                 if let crashReporter = setupCrashReporter() {
                     self.crashReporter = crashReporter
                     self.postHog = postHog
+                    // Read before the crash report below is purged: a crash explains the previous run's end.
+                    let hasPendingCrashReport = crashReporter.hasPendingCrashReport()
                     // Note: Order here matters, we need to process any pending crash report before enabling the crash reporter
                     processPendingCrashReportIfNeeded(reporter: crashReporter)
                     enableCrashReporter(reporter: crashReporter)
 
                     // Own the crash `customData`: compose context + steps and write them to the reporter.
                     // `crashReporter` is effectively immortal once enabled, so a strong capture is safe.
-                    let processContextStore = startMemoryExceptionReporting(postHog)
+                    // Kill detection goes first: the store deletes a context left under this process's ID,
+                    // which may be the killed run's.
+                    let detectsLowMemoryKills = startLowMemoryKillDetection(postHog, hasPendingCrashReport: hasPendingCrashReport)
+                    let processContextStore = startMemoryExceptionReporting(postHog, detectsLowMemoryKills: detectsLowMemoryKills)
                     let crashCustomData = PostHogCrashCustomDataWriter(
                         write: { crashReporter.customData = $0 },
                         persist: processContextStore.map { store in { store.write($0) } }
@@ -91,23 +115,23 @@ import Foundation
                     exceptionStepsChangedToken = postHog.onExceptionStepsChanged.subscribe { [weak crashCustomData] steps in
                         crashCustomData?.setSteps(steps)
                     }
+                    if processContextStore != nil {
+                        let monitor = PostHogMemoryPressureMonitor { [weak crashCustomData] memory in
+                            crashCustomData?.setMemory(memory)
+                        }
+                        monitor.start()
+                        memoryPressureMonitor = monitor
+                    }
                     #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                         pendingReplayTouchesChangedToken = postHog.onPendingReplayTouchesChanged.subscribe { [weak crashCustomData] touches in
                             crashCustomData?.setReplayTouches(touches)
                         }
                     #endif
 
-                    // If remote config was not yet loaded at install time, subscribe so we can
-                    // remove the integration if the freshly-loaded config disables autocapture.
-                    if postHog.remoteConfig?.hasFetchedRemoteConfig == false {
-                        remoteConfigLoadedToken = postHog.remoteConfig?.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in
-                            guard let self, let postHog else { return }
-                            self.remoteConfigLoadedToken = nil
-                            if postHog.remoteConfig?.isAutocaptureExceptionsEnabled() == false {
-                                postHog.removeIntegration(self)
-                            }
-                        }
-                    }
+                    #if TESTING
+                        Self.beforeWatchingRemoteConfigForTesting?(postHog)
+                    #endif
+                    watchLiveRemoteConfig(postHog)
                 }
             }
         }
@@ -119,6 +143,12 @@ import Foundation
                     memoryExceptionReporter?.stop()
                     memoryExceptionReporter = nil
                 #endif
+                memoryPressureMonitor?.stop()
+                memoryPressureMonitor = nil
+                // The saved state goes, so a later kill of this process isn't reported.
+                // Saved pending kills stay: they were recorded with consent, and are sent once it's given again.
+                runStateTracker?.stop()
+                runStateTracker = nil
                 remoteConfigLoadedToken = nil
                 contextChangedToken = nil
                 exceptionStepsChangedToken = nil
@@ -175,12 +205,17 @@ import Foundation
             return reporter
         }
 
-        /// Starts out-of-memory reporting (iOS 27+). Returns the store the crash context must also
-        /// be written to, or nil where there is no such reporting.
-        private func startMemoryExceptionReporting(_ postHog: PostHogSDK) -> PostHogProcessContextStore? {
+        /// Starts out-of-memory reporting: MetricKit on iOS 27+, or saving the crash context for low memory
+        /// kill detection. Returns the store the crash context must also be written to, or nil where there is
+        /// no such reporting.
+        private func startMemoryExceptionReporting(_ postHog: PostHogSDK, detectsLowMemoryKills: Bool) -> PostHogProcessContextStore? {
+            guard let appFolderUrl = postHog.storage?.appFolderUrl else { return nil }
+            let makeStore = {
+                PostHogProcessContextStore(directory: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+            }
             #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
-                if #available(iOS 27.0, *), let appFolderUrl = postHog.storage?.appFolderUrl {
-                    let store = PostHogProcessContextStore(directory: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+                if #available(iOS 27.0, *) {
+                    let store = makeStore()
                     let reporter = PostHogMemoryExceptionReporter(postHog: postHog, contextStore: store)
                     reporter.start()
                     memoryExceptionReporter = reporter
@@ -188,13 +223,181 @@ import Foundation
                     return store
                 }
             #endif
-            return nil
+            guard detectsLowMemoryKills else { return nil }
+            let store = makeStore()
+            processContextStore = store
+            return store
+        }
+
+        private static func captureLowMemoryKillsSetting(_ postHog: PostHogSDK) -> Bool {
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                postHog.config.errorTrackingConfig.captureLowMemoryKills
+            #else
+                false
+            #endif
+        }
+
+        /// Whether this process saves kill data (process contexts and run state), so it may delete it.
+        private static var ownsKillData: Bool {
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                if #available(iOS 27.0, *) { return true }
+            #endif
+            return supportsLowMemoryKillDetection
+        }
+
+        private static var supportsLowMemoryKillDetection: Bool {
+            #if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+                // An extension's process is killed whenever the system no longer needs it. An iPhone or iPad
+                // app on a Mac has no iOS memory limit, so a force quit would look like a kill.
+                !isExtension() && !PostHogContext.isIOSAppOnMac
+            #else
+                false
+            #endif
+        }
+
+        /// Reports the previous run's end if it looks like a low memory kill, then starts recording this run.
+        /// Returns whether this run is recorded.
+        private func startLowMemoryKillDetection(_ postHog: PostHogSDK, hasPendingCrashReport: Bool) -> Bool {
+            guard let appFolderUrl = postHog.storage?.appFolderUrl else { return false }
+            #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                if #available(iOS 27.0, *) {
+                    // MetricKit reports these kills with a stack trace, so nothing is inferred.
+                    if !isExtension() {
+                        PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                        PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                    }
+                    return false
+                }
+            #endif
+            // An app extension may share its host's storage, so it leaves the host's saved state alone.
+            guard Self.supportsLowMemoryKillDetection else {
+                if Self.captureLowMemoryKillsSetting(postHog) {
+                    hedgeLog("captureLowMemoryKills is ignored: low memory kills are not detected in app extensions or iOS apps running on a Mac")
+                }
+                return false
+            }
+            guard Self.captureLowMemoryKillsSetting(postHog) else {
+                // Without this setting nothing saves or prunes contexts here, and they hold identity and properties.
+                PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+                PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                purgeProcessContexts(postHog)
+                return false
+            }
+
+            let current = PostHogRunStateTracker.currentState()
+            let tracker = PostHogRunStateTracker(directory: appFolderUrl, current: current)
+            runStateTracker = tracker
+            let lifecycle = DI.main.appLifecyclePublisher
+            // UIKit's state can only be read on main. Off main, it's sampled there once it can be.
+            let previous = tracker.start(isActive: { Thread.isMainThread && lifecycle.isActive })
+            if !Thread.isMainThread {
+                DispatchQueue.main.async { [weak tracker] in
+                    tracker?.setInitialForeground(lifecycle.isActive)
+                }
+            }
+            if let previous,
+               PostHogLowMemoryKillDetector.wasLowMemoryKill(previous: previous, current: current, hasPendingCrashReport: hasPendingCrashReport)
+            {
+                // Taken now: the context store created next deletes a context left under this process's ID.
+                let contexts = appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName)
+                // Without a saved context there's no one to attribute the kill to, so it's never sent.
+                if let saved = PostHogProcessContextStore.takeContext(in: contexts, pid: previous.pid, launchId: previous.launchId) {
+                    // Whichever was written last is closest to when the process was killed.
+                    // Compares time intervals: see `takeContext(pid:notAfter:)` on `Date` comparisons in Xcode 27.2.
+                    let timestamp = Date(timeIntervalSinceReferenceDate: max(previous.updatedAt.timeIntervalSinceReferenceDate,
+                                                                             saved.lastWritten.timeIntervalSinceReferenceDate))
+                    // Saved until the project's setting decides: an opt-out or the app ending before then must not lose it.
+                    pendingKillLock.withLock {
+                        PostHogLowMemoryKillDetector.savePendingKill(saved.context, timestamp: timestamp, in: appFolderUrl)
+                    }
+                }
+            }
+            #if TESTING
+                Self.beforeReportingKillForTesting?(postHog)
+            #endif
+            reportPendingKillsIfResolved(postHog)
+            return true
+        }
+
+        /// Sends or drops the saved pending kills once the project's autocapture setting is known. Until then they
+        /// wait: with no cached config, a first live `/config` may still turn autocapture off.
+        private func reportPendingKillsIfResolved(_ postHog: PostHogSDK) {
+            guard runStateTracker != nil, let appFolderUrl = postHog.storage?.appFolderUrl,
+                  let enabled = postHog.remoteConfig?.autocaptureExceptionsSetting()
+            else { return }
+            pendingKillLock.withLock {
+                let kills = PostHogLowMemoryKillDetector.loadPendingKills(in: appFolderUrl)
+                guard !kills.isEmpty else { return }
+                guard enabled else {
+                    PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                    hedgeLog("Low memory kill of a previous run not reported: exception autocapture is off in remote config")
+                    return
+                }
+                // Opted out since install: the kills wait for the next opt-in.
+                guard !postHog.isOptOut() else { return }
+                PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+                let properties = PostHogLowMemoryKillDetector.exceptionProperties()
+                for kill in kills {
+                    if PostHogTerminationReport.capture(properties, saved: kill.context, timestamp: kill.timestamp, postHog: postHog) {
+                        hedgeLog("Low memory kill of a previous run reported")
+                    }
+                }
+            }
+        }
+
+        /// Deletes saved kill data at setup when nothing will use it: `autoCapture` is off, or low memory kill
+        /// detection is off where it's the only user (before iOS 27). Runs even on an opted-out launch, when
+        /// the integration doesn't install. Leaves it alone where another process sharing the storage may own it.
+        static func removeUnusedKillData(_ postHog: PostHogSDK) {
+            // An app extension may share storage with a host whose settings differ.
+            guard ownsKillData, !isExtension(), let appFolderUrl = postHog.storage?.appFolderUrl else { return }
+            var unused = !postHog.config.errorTrackingConfig.autoCapture
+            if !unused, !captureLowMemoryKillsSetting(postHog) {
+                unused = true
+                #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
+                    // These contexts are MetricKit's, which doesn't depend on this setting.
+                    if #available(iOS 27.0, *) { unused = false }
+                #endif
+            }
+            guard unused else { return }
+            PostHogRunStateTracker.removeSavedState(in: appFolderUrl)
+            PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+            try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
         }
 
         /// Saved contexts hold identity and event properties, so they go when autocapture is disabled.
         private func purgeProcessContexts(_ postHog: PostHogSDK) {
             guard let appFolderUrl = postHog.storage?.appFolderUrl else { return }
             try? FileManager.default.removeItem(at: appFolderUrl.appendingPathComponent(PostHogProcessContextStore.directoryName))
+        }
+
+        /// Removes the integration if the live `/config` disables exception autocapture.
+        ///
+        /// Subscribes first, then checks the config already stored: a response that landed while `install`
+        /// ran may have been announced before the subscription existed. The check is dispatched rather than run
+        /// here, since removing the integration from inside `install` would leave it tracked. Even when setup
+        /// runs off main, `removeIntegration` waits on `setupLock`, which `install` and the registration that
+        /// follows it hold, so the removal always happens after registration.
+        private func watchLiveRemoteConfig(_ postHog: PostHogSDK) {
+            guard let remoteConfig = postHog.remoteConfig else { return }
+            remoteConfigLoadedToken = remoteConfig.onRemoteConfigLoaded.subscribe { [weak self, weak postHog] _ in
+                guard let self, let postHog else { return }
+                self.remoteConfigLoadedToken = nil
+                self.applyRemoteConfig(postHog)
+            }
+            DispatchQueue.main.async { [weak self, weak postHog] in
+                guard let self, let postHog else { return }
+                self.applyRemoteConfig(postHog)
+            }
+        }
+
+        private func applyRemoteConfig(_ postHog: PostHogSDK) {
+            guard self.postHog === postHog else { return }
+            reportPendingKillsIfResolved(postHog)
+            // Only an applied config counts: before one is applied the setting reads as off by default.
+            if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
+                postHog.removeIntegration(self)
+            }
         }
 
         private func processPendingCrashReportIfNeeded(reporter: PHPLCrashReporter) {
@@ -365,6 +568,8 @@ import Foundation
     #if TESTING
         extension PostHogErrorTrackingAutoCaptureIntegration {
             var crashReporterForTesting: PHPLCrashReporter? { crashReporter }
+            nonisolated(unsafe) static var beforeWatchingRemoteConfigForTesting: ((PostHogSDK) -> Void)?
+            nonisolated(unsafe) static var beforeReportingKillForTesting: ((PostHogSDK) -> Void)?
         }
     #endif
 #else

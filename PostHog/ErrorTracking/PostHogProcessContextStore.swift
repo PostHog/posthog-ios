@@ -13,6 +13,8 @@ import Foundation
 /// lets that report be tied back to the person and session it happened in.
 final class PostHogProcessContextStore {
     static let directoryName = "posthog.processContexts"
+    /// The launch that saved a context, so it's matched to that run and not another with the same process ID.
+    static let launchIdKey = "$launch_id"
     static let maxAge: TimeInterval = 7 * 24 * 60 * 60
     /// Every launch leaves a context, and most are never claimed.
     static let maxFiles = 20
@@ -98,6 +100,29 @@ final class PostHogProcessContextStore {
             try? FileManager.default.removeItem(at: url)
             return context
         }
+    }
+
+    /// Returns and removes the context saved by launch `launchId` under `pid`, with when it was last written.
+    ///
+    /// Static, so it runs before a store for this process deletes a file left under the same process ID.
+    static func takeContext(in directory: URL, pid: Int32, launchId: String) -> (context: [String: Any], lastWritten: Date)? {
+        let url = directory.appendingPathComponent("\(pid).json")
+        guard let lastWritten = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
+            return nil
+        }
+        // Runs before the store's own pruning, so its age limit is applied here too.
+        guard Date().timeIntervalSince(lastWritten) <= maxAge else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url),
+              let context = fromJSONData(data),
+              context[launchIdKey] as? String == launchId
+        else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: url)
+        return (context, lastWritten)
     }
 
     private func takePendingBlob() -> Data? {

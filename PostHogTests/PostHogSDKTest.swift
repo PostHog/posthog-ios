@@ -995,11 +995,15 @@ final class PostHogSDKTests {
         sut.close()
     }
 
-    @Test("logs leave a flag with an empty variant out of the active flag keys")
+    @Test("logs list only enabled flags, leaving out disabled flags and empty variants")
     func emptyVariantIsNotActiveOnLogs() {
         server.flagsResponseHandler = { _ in
             HTTPStubsResponse(
-                jsonObject: ["flags": ["empty-variant": ["key": "empty-variant", "enabled": true, "variant": ""]]],
+                jsonObject: ["flags": [
+                    "on": ["key": "on", "enabled": true],
+                    "off": ["key": "off", "enabled": false],
+                    "empty-variant": ["key": "empty-variant", "enabled": true, "variant": ""],
+                ]],
                 statusCode: 200,
                 headers: nil
             )
@@ -1018,14 +1022,14 @@ final class PostHogSDKTests {
         sut.captureLog("sample")
 
         #expect(sut.isFeatureEnabled("empty-variant") == false)
-        #expect(keys.value == [])
+        #expect(keys.value == ["on"])
 
         sut.reset()
         sut.close()
     }
 
-    @Test("captured events leave a flag with an empty variant out of $active_feature_flags")
-    func emptyVariantIsNotActiveOnEvents() throws {
+    @Test("captured events keep an empty variant in $feature/<key> and omit $active_feature_flags")
+    func emptyVariantStaysOnEventsWithoutActiveFeatureFlags() throws {
         server.flagsResponseHandler = { _ in
             HTTPStubsResponse(
                 jsonObject: ["flags": [
@@ -1043,7 +1047,8 @@ final class PostHogSDKTests {
 
         let event = try #require(getBatchedEvents(server).first)
         #expect(event.properties["$feature/empty-variant"] as? String == "")
-        #expect(event.properties["$active_feature_flags"] as? [String] == ["on"])
+        #expect(event.properties["$feature/on"] as? Bool == true)
+        #expect(event.properties["$active_feature_flags"] == nil)
 
         sut.reset()
         sut.close()
@@ -1218,6 +1223,7 @@ final class PostHogSDKTests {
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$feature/string-value"] == nil)
         #expect(event.properties["$geoip_disable"] as? Bool == true)
 
         sut.reset()
@@ -1238,6 +1244,7 @@ final class PostHogSDKTests {
         let normal = try #require(events.first { $0.event == "normal event" })
         let flagCall = try #require(events.first { $0.event == "$feature_flag_called" })
         #expect(flagCall.properties["$active_feature_flags"] == nil)
+        #expect(flagCall.properties["$feature/string-value"] == nil)
 
         let timezone = try #require(normal.properties["$timezone"] as? String)
         #expect(flagCall.properties["$timezone"] as? String == timezone)
@@ -1277,6 +1284,7 @@ final class PostHogSDKTests {
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$feature/string-value"] == nil)
         for (key, value) in registered {
             #expect(event.properties[key] as? AnyHashable == value, "\(key)")
         }
@@ -1310,6 +1318,7 @@ final class PostHogSDKTests {
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$feature/string-value"] == nil)
         for (key, value) in registered {
             #expect(event.properties[key] as? AnyHashable == value, "\(key)")
         }
@@ -1445,7 +1454,7 @@ final class PostHogSDKTests {
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$feature_flag_has_experiment"] as? Bool == true)
         #expect(event.properties["$feature/bool-value"] as? Bool == true)
-        #expect(event.properties["$active_feature_flags"] != nil)
+        #expect(event.properties["$active_feature_flags"] == nil)
         #expect(event.properties["$is_identified"] != nil)
         #expect(event.properties["$recording_status"] as? String == "disabled")
 
@@ -1468,7 +1477,8 @@ final class PostHogSDKTests {
         let event = try #require(events.first)
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$feature_flag_has_experiment"] == nil)
-        #expect(event.properties["$active_feature_flags"] != nil)
+        #expect(event.properties["$feature/number-value"] as? Bool == true)
+        #expect(event.properties["$active_feature_flags"] == nil)
 
         sut.reset()
         sut.close()
@@ -1489,7 +1499,7 @@ final class PostHogSDKTests {
         #expect(event.event == "$feature_flag_called")
         #expect(event.properties["$feature_flag_has_experiment"] as? Bool == false)
         #expect(event.properties["$feature/string-value"] as? String == "test")
-        #expect(event.properties["$active_feature_flags"] != nil)
+        #expect(event.properties["$active_feature_flags"] == nil)
 
         sut.reset()
         sut.close()
@@ -1936,8 +1946,8 @@ final class PostHogSDKTests {
         sut.close()
     }
 
-    @Test("add active feature flags as part of the event")
-    func addActiveFeatureFlagsToEvent() throws {
+    @Test("events carry $feature/<key> values but no $active_feature_flags")
+    func eventsCarryFeatureFlagValuesWithoutActiveFeatureFlags() throws {
         let sut = getSut()
 
         sut.reloadFeatureFlags()
@@ -1950,10 +1960,8 @@ final class PostHogSDKTests {
         #expect(events.count == 1)
         let event = try #require(events.first)
 
-        let activeFlags = event.properties["$active_feature_flags"] as? [Any] ?? []
-        #expect(activeFlags.contains { $0 as? String == "bool-value" } == true)
-        #expect(activeFlags.contains { $0 as? String == "disabled-flag" } == false)
-
+        #expect(event.properties["$active_feature_flags"] == nil)
+        #expect(event.properties["$feature_flag_payloads"] == nil)
         #expect(event.properties["$feature/bool-value"] as? Bool == true)
         #expect(event.properties["$feature/disabled-flag"] as? Bool == false)
 

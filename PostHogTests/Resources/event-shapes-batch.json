@@ -8,10 +8,6 @@
 
         },
         "properties" : {
-          "$active_feature_flags" : [
-            "beta",
-            "checkout-redesign"
-          ],
           "$app_language" : "<environment-string>",
           "$app_namespace" : "<environment-string>",
           "$device_manufacturer" : "Apple",
@@ -65,10 +61,6 @@
 
         },
         "properties" : {
-          "$active_feature_flags" : [
-            "beta",
-            "checkout-redesign"
-          ],
           "$anon_distinct_id" : "anonymous-123",
           "$app_language" : "<environment-string>",
           "$app_namespace" : "<environment-string>",
@@ -113,10 +105,6 @@
 
         },
         "properties" : {
-          "$active_feature_flags" : [
-            "beta",
-            "checkout-redesign"
-          ],
           "$app_language" : "<environment-string>",
           "$app_namespace" : "<environment-string>",
           "$device_manufacturer" : "Apple",
@@ -162,10 +150,6 @@
 
         },
         "properties" : {
-          "$active_feature_flags" : [
-            "beta",
-            "checkout-redesign"
-          ],
           "$app_language" : "<environment-string>",
           "$app_namespace" : "<environment-string>",
           "$device_manufacturer" : "Apple",
@@ -210,10 +194,6 @@
 
         },
         "properties" : {
-          "$active_feature_flags" : [
-            "beta",
-            "checkout-redesign"
-          ],
           "$app_language" : "<environment-string>",
           "$app_namespace" : "<environment-string>",
           "$debug_images" : [

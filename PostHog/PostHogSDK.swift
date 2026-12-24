@@ -156,9 +156,62 @@ let maxRetryDelay = 30.0
 
         /// Sends replay plugin records as a `$snapshot` now, with any touches still batched. Dropped when replay
         /// isn't installed.
-        func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func captureReplayEvents(_ records: [Any], sessionId: String, date: Date) {
             replayIntegration?.captureEvents(records, sessionId: sessionId, date: date)
         }
+
+        @discardableResult
+        func captureReplayNetworkEvents(
+            _ records: [Any],
+            sessionId: String,
+            date: Date,
+            transform: @escaping ([Any]) -> [Any]?,
+            onComplete: @escaping () -> Void
+        ) -> Bool {
+            guard let replayIntegration else {
+                return false
+            }
+            replayIntegration.captureEvents(
+                records,
+                sessionId: sessionId,
+                date: date,
+                transform: transform,
+                onComplete: onComplete
+            )
+            return true
+        }
+
+        private let replayNetworkLifecycle = PostHogReplayNetworkLifecycle()
+        private var remoteConfigNetworkLifecycleTokens: [RegistrationToken] = []
+
+        func sessionReplayNetworkPlugin() -> PostHogSessionReplayNetworkPlugin? {
+            replayIntegration?.networkPlugin()
+        }
+
+        func reconcileReplayNetworkLifecycle() {
+            _ = replayNetworkLifecycle.reconcile(postHog: self)
+        }
+
+        @discardableResult
+        func enqueueNetworkPostCopyRecord(_ record: PostHogPendingNetworkRecord) -> Bool {
+            replayNetworkLifecycle.enqueue(record, postHog: self)
+        }
+
+        func subscribeToReplayNetworkStops(_ handler: @escaping @Sendable () -> Void) -> UUID {
+            replayNetworkLifecycle.subscribeToStops(handler)
+        }
+
+        func unsubscribeFromReplayNetworkStops(_ token: UUID) {
+            replayNetworkLifecycle.unsubscribeFromStops(token)
+        }
+
+        #if TESTING
+            func drainNetworkPostCopyQueueForTesting() async {
+                await replayNetworkLifecycle.drainForTesting()
+            }
+        #endif
 
         /// Fired with the replay touches waiting to be sent, or `nil` once they are sent or dropped. The error-tracking
         /// autocapture integration subscribes to keep them in the crash report, so a crash before the send doesn't lose them.
@@ -205,6 +258,16 @@ let maxRetryDelay = 30.0
         toggleHedgeLog(enabled)
     }
 
+    private func withSetupLockAndDeferredReplayNotifications<T>(_ body: () -> T) -> T {
+        #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+            return replayNetworkLifecycle.withDeferredNotifications {
+                setupLock.withLock(body)
+            }
+        #else
+            return setupLock.withLock(body)
+        #endif
+    }
+
     /// Initializes this SDK instance with the provided configuration.
     ///
     /// Call this once, as early as possible in app startup. Calls made before setup completes are ignored.
@@ -212,7 +275,7 @@ let maxRetryDelay = 30.0
     ///
     /// - Parameter config: The configuration to install.
     @objc public func setup(_ config: PostHogConfig) {
-        setupLock.withLock {
+        withSetupLockAndDeferredReplayNotifications {
             toggleHedgeLog(config.debug)
             if enabled {
                 hedgeLog("Setup called despite already being setup!")
@@ -327,6 +390,19 @@ let maxRetryDelay = 30.0
                 }
             }
 
+            #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                remoteConfigNetworkLifecycleTokens = [
+                    theRemoteConfig.onRemoteConfigLoaded.subscribe { [weak self] _ in
+                        guard let self else { return }
+                        self.replayNetworkLifecycle.reconcileAsync(postHog: self)
+                    },
+                    theRemoteConfig.onFeatureFlagsLoaded.subscribe { [weak self] _ in
+                        guard let self else { return }
+                        self.replayNetworkLifecycle.reconcileAsync(postHog: self)
+                    },
+                ]
+            #endif
+
             optOutLock.withLock {
                 // Skipped when the layer above the SDK keeps its own consent store: config.optOut is
                 // the truth, and a value this SDK stored on an earlier launch must not outrank it.
@@ -392,6 +468,11 @@ let maxRetryDelay = 30.0
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 // Launched opted out: optIn() starts replay only when the config does
                 startSessionRecordingOnOptIn = config.sessionReplay
+                replayNetworkLifecycle.recordSetup(
+                    remoteConfig: theRemoteConfig.getRemoteConfig(),
+                    isOptOut: config.optOut,
+                    isReplayActive: false
+                ).deliver()
             #endif
 
             if !config.optOut {
@@ -1122,6 +1203,7 @@ let maxRetryDelay = 30.0
             surveyIntegrations.forEach { $0.endSurveyReset() }
         #endif
         #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+            replayNetworkLifecycle.onReset(postHog: self)
             // The new session was checked against the screen before clear() dropped the trigger group activation.
             replayIntegration?.recheckTriggerGroupsScreen()
         #endif
@@ -3836,7 +3918,7 @@ let maxRetryDelay = 30.0
         // The consent decision, its write and the integration transition run as one setupLock section,
         // so a concurrent optOut() can't land between them and leave integrations out of step with consent.
         // setupLock is taken before optOutLock, the same order setup() uses.
-        let didOptIn = setupLock.withLock { () -> Bool in
+        let didOptIn = withSetupLockAndDeferredReplayNotifications { () -> Bool in
             // close() may have run since the check above
             guard enabled, _config.optOut else {
                 return false
@@ -3851,20 +3933,32 @@ let maxRetryDelay = 30.0
             }
 
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                replayNetworkLifecycle.recordOptIn(
+                    remoteConfig: _remoteConfig?.getRemoteConfig(),
+                    isReplayActive: false
+                ).deliver()
                 // Replay restarts in a new session (a no-op under React Native, which owns the session id)
                 if startSessionRecordingOnOptIn {
                     sessionManager.startSession()
                 }
             #endif
-            installIntegrations()
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 if !startSessionRecordingOnOptIn {
-                    // install() starts recording; undo it if the app had stopped replay before opting out
-                    replayIntegration?.stop()
-                } else if !config.sessionReplay {
-                    // A recording the app started itself isn't part of the configured integrations
-                    installReplayIntegration()
+                    // install() starts recording; suppress reconcile while undoing it so an earlier
+                    // stopSessionRecording() keeps explicitlyStopped and its generations intact.
+                    replayNetworkLifecycle.withReconcileSuppressed {
+                        installIntegrations()
+                        replayIntegration?.stop()
+                    }
+                } else {
+                    installIntegrations()
+                    if !config.sessionReplay {
+                        // A recording the app started itself isn't part of the configured integrations
+                        installReplayIntegration()
+                    }
                 }
+            #else
+                installIntegrations()
             #endif
             // Start the buffer for this run, then notify the freshly installed crash writer of the
             // current context and any buffered steps (the buffer survives opt-out, so steps may exist).
@@ -3906,7 +4000,7 @@ let maxRetryDelay = 30.0
         }
 
         // Same atomic section as optIn()
-        let didOptOut = setupLock.withLock { () -> Bool in
+        let didOptOut = withSetupLockAndDeferredReplayNotifications { () -> Bool in
             guard enabled, !_config.optOut else {
                 return false
             }
@@ -3919,6 +4013,11 @@ let maxRetryDelay = 30.0
                 }
             }
 
+            #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                replayNetworkLifecycle.recordOptOut(
+                    remoteConfig: _remoteConfig?.getRemoteConfig()
+                ).deliver()
+            #endif
             uninstallIntegrations()
             #if os(iOS)
                 remoteConfig?.forgetSessionRecordingScreen()
@@ -3952,7 +4051,7 @@ let maxRetryDelay = 30.0
             return
         }
 
-        setupLock.withLock {
+        withSetupLockAndDeferredReplayNotifications {
             enabled = false
             wrapperSendLock.withLock { setupGeneration += 1 }
             featureFlagsListenersLock.withLock {
@@ -3961,6 +4060,9 @@ let maxRetryDelay = 30.0
             }
             featureFlagsLoadedToken = nil
             pushRemoteConfigToken = nil
+            #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                remoteConfigNetworkLifecycleTokens = []
+            #endif
             PostHogSDK.projectTokens.remove(config.projectToken)
 
             queue?.flush()
@@ -3994,6 +4096,9 @@ let maxRetryDelay = 30.0
             config.storageManager?.reset(keepAnonymousId: config.reuseAnonymousId)
             config.storageManager = nil
             remoteConfig = nil
+            #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+                replayNetworkLifecycle.recordClose().deliver()
+            #endif
             storage = nil
             #if !os(watchOS)
                 self.reachability?.stopNotifier()
@@ -4064,11 +4169,15 @@ let maxRetryDelay = 30.0
 
             // The intent and the start it describes run as one setupLock section, so a concurrent
             // stopSessionRecording() lands wholly before or after it and the two stay in step.
-            setupLock.withLock {
+            withSetupLockAndDeferredReplayNotifications {
                 // Re-checked under the lock in case optOut() or close() ran since the checks above.
                 // Recorded before the gates below, which can hold the start (e.g. an event trigger).
                 guard enabled, !_config.optOut else { return }
                 startSessionRecordingOnOptIn = true
+                replayNetworkLifecycle.recordExplicitStart(
+                    remoteConfig: _remoteConfig?.getRemoteConfig(),
+                    isReplayActive: isSessionReplayActiveLocked()
+                ).deliver()
 
                 // replay integration was not previously installed (probably disabled in config), attempt to install it
                 installReplayIntegration()
@@ -4124,18 +4233,19 @@ let maxRetryDelay = 30.0
             }
 
             // A stop while opted out is ignored, like a start. Same atomic section as startSessionRecording()
-            let stopped = setupLock.withLock { () -> Bool in
+            let hadIntegration = withSetupLockAndDeferredReplayNotifications { () -> Bool in
                 guard enabled, !_config.optOut else { return false }
                 startSessionRecordingOnOptIn = false
-                guard let replayIntegration else { return false }
+                replayNetworkLifecycle.recordExplicitStop(
+                    remoteConfig: _remoteConfig?.getRemoteConfig()
+                ).deliver()
+                guard let replayIntegration = _replayIntegration else { return false }
                 replayIntegration.stop()
                 return true
             }
-            guard stopped else {
-                return
+            if hadIntegration {
+                replayQueue?.flush()
             }
-
-            replayQueue?.flush()
         }
 
         /// Captures the current native window for a first-party wrapper SDK
@@ -4208,6 +4318,142 @@ let maxRetryDelay = 30.0
             PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig?.getRemoteConfig())
         }
 
+        /// Whether the project's remote config enables network header capture for session replay
+        /// (`sessionRecording.networkPayloadCapture.recordHeaders`). Does not read the local
+        /// `captureNetworkHeaders` flag. Returns `false` when no remote config is cached or the value
+        /// is not the JSON boolean `true`.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkHeadersEnabledRemotely() -> Bool {
+            PostHogRemoteNetworkPayloadCapture.parse(from: remoteConfig?.getRemoteConfig()).recordHeaders
+        }
+
+        /// Whether the project's remote config enables network body capture for session replay
+        /// (`sessionRecording.networkPayloadCapture.recordBody`). Does not read the local
+        /// `captureNetworkBodies` flag. Returns `false` when no remote config is cached or the value
+        /// is not the JSON boolean `true`.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkBodiesEnabledRemotely() -> Bool {
+            PostHogRemoteNetworkPayloadCapture.parse(from: remoteConfig?.getRemoteConfig()).recordBody
+        }
+
+        /// Returns the current session replay network capture state and generation counters, reconciling
+        /// against live replay and remote config state.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func sessionReplayNetworkCaptureState() -> PostHogSessionReplayNetworkCaptureState {
+            replayNetworkLifecycle.reconcile(postHog: self)
+        }
+
+        /// Subscribes to live changes in `PostHogSessionReplayNetworkCaptureState`.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        ///
+        /// - Parameter listener: Callback invoked with each new state snapshot.
+        /// - Returns: An idempotent unsubscribe closure.
+        @_spi(PostHogInternal) public func onSessionReplayNetworkCaptureStateChanged(
+            _ listener: @escaping @Sendable (PostHogSessionReplayNetworkCaptureState) -> Void
+        ) -> (@Sendable () -> Void) {
+            replayNetworkLifecycle.subscribeToStateChanges(listener)
+        }
+
+        /// Validates a wrapper-captured `rrweb/network@1` request entry against current replay state,
+        /// generation counters, and remote payload toggles, then emits it as a `$snapshot` event.
+        ///
+        /// Pass `startHeadersDisableGeneration` and `startBodyDisableGeneration` from
+        /// `PostHogSessionReplayNetworkCaptureState` when the request started to enforce
+        /// `true -> false -> true` toggle invalidation across the bridge.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        ///
+        /// - Parameters:
+        ///   - requestItem: Cleaned request payload dictionary to place in `payload.requests`.
+        ///   - timestamp: Request start timestamp used for the replay record and `$snapshot` event.
+        ///   - sessionId: Optional session ID associated with the request; defaults to the current session ID.
+        ///   - startMirrorState: Replay state mirrored on the wrapper when the request started.
+        ///   - startReplayActivationGeneration: Wrapper's activation generation when the request started.
+        ///   - startStopGeneration: Wrapper's stop generation when the request started.
+        ///   - startLifecycleGeneration: Wrapper's lifecycle generation when the request started.
+        ///   - startHeadersDisableGeneration: Optional header disable generation captured when the request started.
+        ///     When provided, headers are stripped if it no longer matches the current state.
+        ///   - startBodyDisableGeneration: Optional body disable generation captured when the request started.
+        ///     When provided, bodies are stripped if it no longer matches the current state.
+        /// - Returns: `true` if the record passed the synchronous gate and was handed to replay capture.
+        @_spi(PostHogInternal) @discardableResult public func captureWrapperReplayNetworkRecord(
+            _ requestItem: [String: Any],
+            timestamp: Date,
+            sessionId: String? = nil,
+            startMirrorState: PostHogWrapperNetworkStartMirrorState,
+            startReplayActivationGeneration: Int? = nil,
+            startStopGeneration: Int? = nil,
+            startLifecycleGeneration: Int? = nil,
+            startHeadersDisableGeneration: UInt64? = nil,
+            startBodyDisableGeneration: UInt64? = nil
+        ) -> Bool {
+            replayNetworkLifecycle.validateAndCaptureWrapperRecord(
+                requestItem,
+                timestamp: timestamp,
+                sessionId: sessionId,
+                startMirrorState: startMirrorState,
+                startReplayActivationGeneration: startReplayActivationGeneration,
+                startStopGeneration: startStopGeneration,
+                startLifecycleGeneration: startLifecycleGeneration,
+                startHeadersDisableGeneration: startHeadersDisableGeneration,
+                startBodyDisableGeneration: startBodyDisableGeneration,
+                postHog: self
+            )
+        }
+
+        struct ReplayNetworkInputs {
+            let isSetUp: Bool
+            let isOptOut: Bool
+            let isReplayActive: Bool
+            let remoteConfig: [String: Any]?
+        }
+
+        func snapshotReplayNetworkInputs() -> ReplayNetworkInputs {
+            struct LockedSnapshot {
+                let isSetUp: Bool
+                let isOptOut: Bool
+                let isReplayActive: Bool
+                let remoteConfig: PostHogRemoteConfig?
+            }
+            let snapshot = setupLock.withLock {
+                LockedSnapshot(
+                    isSetUp: enabled,
+                    isOptOut: enabled ? _config.optOut : true,
+                    isReplayActive: isSessionReplayActiveLocked(),
+                    remoteConfig: enabled ? _remoteConfig : nil
+                )
+            }
+            return ReplayNetworkInputs(
+                isSetUp: snapshot.isSetUp,
+                isOptOut: snapshot.isOptOut,
+                isReplayActive: snapshot.isReplayActive,
+                remoteConfig: snapshot.remoteConfig?.getRemoteConfig()
+            )
+        }
+
+        private func isSessionReplayActiveLocked() -> Bool {
+            guard enabled, !_config.optOut else {
+                return false
+            }
+            return isSessionReplayActive(replayIntegration: _replayIntegration, remoteConfig: _remoteConfig)
+        }
+
+        private func isSessionReplayActive(
+            replayIntegration: PostHogReplayIntegration?,
+            remoteConfig: PostHogRemoteConfig?
+        ) -> Bool {
+            guard let replayIntegration, let remoteConfig else {
+                return false
+            }
+            return replayIntegration.isActive()
+                && !sessionManager.getSessionId(readOnly: true).isNilOrEmpty
+                && remoteConfig.isSessionReplayFlagActive()
+        }
+
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers
         /// that evaluate trigger groups themselves. `0` means no minimum, `nil` goes back to the remote
         /// config value, and a negative value is ignored. Takes effect at once and survives session changes.
@@ -4252,13 +4498,7 @@ let maxRetryDelay = 30.0
                 return false
             }
 
-            guard let replayIntegration, let remoteConfig else {
-                return false
-            }
-
-            return replayIntegration.isActive()
-                && !sessionManager.getSessionId(readOnly: true).isNilOrEmpty
-                && remoteConfig.isSessionReplayFlagActive()
+            return isSessionReplayActive(replayIntegration: replayIntegration, remoteConfig: remoteConfig)
         }
     #endif
 
@@ -4604,6 +4844,7 @@ let maxRetryDelay = 30.0
             #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
                 if let replayIntegration = integration as? PostHogReplayIntegration {
                     self.replayIntegration = replayIntegration
+                    reconcileReplayNetworkLifecycle()
                 }
             #endif
 
@@ -4632,6 +4873,7 @@ let maxRetryDelay = 30.0
 
             installedIntegrations.append(integration)
             replayIntegration = integration
+            reconcileReplayNetworkLifecycle()
             // install() already ran start(), whose crash-context snapshot saw `replayIntegration == nil`
             // and stamped "disabled"; re-snapshot now that the property is set.
             notifyContextDidChange()

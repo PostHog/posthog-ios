@@ -105,4 +105,29 @@ struct PostHogCallbackIsolationTests {
         let variant = await Task.detached { loaded?.variants["swift6-variant"] as? String }.value
         #expect(variant == "original")
     }
+
+    #if os(iOS) && (!SWIFT_PACKAGE || SessionReplay)
+        @Test("Network payload capture config and URLSession delegate work from main-actor Swift 6 code")
+        func networkPayloadCaptureConfigAndDelegate() {
+            let config = PostHogConfig(projectToken: "phc_swift6_\(UUID().uuidString)", host: "http://127.0.0.1:9")
+            config.sessionReplayConfig.captureNetworkHeaders = true
+            config.sessionReplayConfig.captureNetworkBodies = true
+            config.sessionReplayConfig.maskCapturedNetworkRequest = { request in
+                request.requestBody = nil
+                return request
+            }
+
+            let request = PostHogCapturedNetworkRequest(
+                url: "https://example.com/api",
+                requestBody: "secret"
+            )
+            let masked = config.sessionReplayConfig.maskCapturedNetworkRequest?(request)
+            let delegate = PostHogURLSessionDelegate()
+
+            #expect(config.sessionReplayConfig.captureNetworkHeaders)
+            #expect(config.sessionReplayConfig.captureNetworkBodies)
+            #expect(masked?.requestBody == nil)
+            #expect(delegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:didCompleteWithError:))))
+        }
+    #endif
 }

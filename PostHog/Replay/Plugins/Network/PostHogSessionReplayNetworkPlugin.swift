@@ -10,10 +10,22 @@
 
     /// Session replay plugin that captures network requests using URLSession swizzling.
     final class PostHogSessionReplayNetworkPlugin: PostHogSessionReplayPlugin {
-        private var interceptor: URLSessionInterceptor?
+        private let stateLock = NSLock()
+        private var _interceptor: URLSessionInterceptor?
         private var registrationId: UUID?
-        private weak var postHog: PostHogSDK?
-        private var isActive = false
+        private var stopSubscriptionToken: UUID?
+        private weak var _postHog: PostHogSDK?
+        private var _isActive = false
+
+        private var postHog: PostHogSDK? {
+            get { stateLock.withLock { _postHog } }
+            set { stateLock.withLock { _postHog = newValue } }
+        }
+
+        private var isActive: Bool {
+            get { stateLock.withLock { _isActive } }
+            set { stateLock.withLock { _isActive = newValue } }
+        }
 
         required init() { /**/ }
 
@@ -21,44 +33,128 @@
             self.postHog = postHog
 
             let interceptor = URLSessionInterceptor(
-                shouldCapture: shouldCaptureNetworkSample,
+                getStartState: { [weak self] in self?.captureStartState() },
+                getCurrentState: { [weak self] in self?.currentCaptureState() },
+                shouldCaptureHeaders: { [weak self] state in
+                    self?.shouldCaptureNetworkHeaders(state: state) ?? false
+                },
+                shouldCaptureBodies: { [weak self] state in
+                    self?.shouldCaptureNetworkBodies(state: state) ?? false
+                },
                 shouldCaptureRequest: { [weak self] request in
                     self?.shouldCaptureNetworkRequest(request) ?? false
                 },
-                onCapture: handleNetworkSample,
+                enqueuePostCopy: { [weak self] record in
+                    self?.postHog?.enqueueNetworkPostCopyRecord(record)
+                },
                 getSessionId: { [weak self] date in
                     self?.postHog?.sessionManager.getSessionId(at: date)
+                },
+                forwardsDelegateCallbacks: { [weak self] delegate in
+                    guard let postHog = self?.postHog,
+                          let phDelegate = delegate as? PostHogURLSessionDelegate
+                    else {
+                        return false
+                    }
+                    return phDelegate.targets(postHog)
                 }
             )
 
             do {
-                registrationId = try URLSessionInstrumentation.shared.register(
-                    taskCreated: { [weak interceptor] task, session in
-                        interceptor?.taskCreated(task: task, session: session)
+                let id = try URLSessionInstrumentation.shared.register(
+                    taskCreatedWithContext: { [weak interceptor] task, session, uploadBody, hasCompletionHandler, isDownloadTask in
+                        interceptor?.taskCreated(
+                            task: task,
+                            session: session,
+                            uploadBody: uploadBody,
+                            hasCompletionHandler: hasCompletionHandler,
+                            isDownloadTask: isDownloadTask
+                        )
                     },
-                    taskCompleted: { [weak interceptor] task, error in
-                        interceptor?.taskCompleted(task: task, error: error)
+                    taskCompletedWithData: { [weak interceptor] task, data, error, isDownloadTask in
+                        interceptor?.taskCompleted(
+                            task: task,
+                            responseData: data,
+                            error: error,
+                            isDownloadTask: isDownloadTask
+                        )
+                    },
+                    taskDataReceived: { [weak interceptor] task, data in
+                        interceptor?.didReceive(data: data, for: task)
+                    },
+                    taskDelegateCompleted: { [weak interceptor] task, error in
+                        interceptor?.didComplete(task: task, error: error)
+                    },
+                    onTaskResumed: { [weak interceptor] task in
+                        interceptor?.taskResumed(task: task)
                     }
                 )
-                self.interceptor = interceptor
+                let stopToken = postHog.subscribeToReplayNetworkStops { [weak interceptor] in
+                    interceptor?.handleReplayStopped()
+                }
+                stateLock.withLock {
+                    registrationId = id
+                    stopSubscriptionToken = stopToken
+                    _interceptor = interceptor
+                    _isActive = true
+                }
                 hedgeLog("[Session Replay] Network telemetry plugin started")
-                isActive = true
             } catch {
                 hedgeLog("[Session Replay] Failed to initialize network telemetry: \(error)")
             }
         }
 
         func stop() {
-            if let registrationId {
-                URLSessionInstrumentation.shared.unregister(registrationId)
+            struct StoppedState {
+                let id: UUID?
+                let stopToken: UUID?
+                let postHog: PostHogSDK?
+                let interceptor: URLSessionInterceptor?
             }
-            registrationId = nil
-            interceptor?.stop()
-            interceptor = nil
-            postHog = nil
-            isActive = false
+
+            let stopped = stateLock.withLock { () -> StoppedState in
+                let current = StoppedState(
+                    id: registrationId,
+                    stopToken: stopSubscriptionToken,
+                    postHog: _postHog,
+                    interceptor: _interceptor
+                )
+                registrationId = nil
+                stopSubscriptionToken = nil
+                _interceptor = nil
+                _postHog = nil
+                _isActive = false
+                return current
+            }
+            if let stopToken = stopped.stopToken, let currentPostHog = stopped.postHog {
+                currentPostHog.unsubscribeFromReplayNetworkStops(stopToken)
+            }
+            if let id = stopped.id {
+                URLSessionInstrumentation.shared.unregister(id)
+            }
+            stopped.interceptor?.stop()
             hedgeLog("[Session Replay] Network telemetry plugin stopped")
         }
+
+        func didReceive(data: Data, for task: URLSessionTask) {
+            stateLock.withLock { _interceptor }?.didReceive(data: data, for: task)
+        }
+
+        func didComplete(task: URLSessionTask, error: Error?) {
+            stateLock.withLock { _interceptor }?.didComplete(task: task, error: error)
+        }
+
+        #if TESTING
+            func drainForTesting() async {
+                let (interceptor, currentPostHog) = stateLock.withLock { (_interceptor, _postHog) }
+                if let interceptor {
+                    await interceptor.drainForTesting()
+                }
+                if let currentPostHog {
+                    await currentPostHog.drainNetworkPostCopyQueueForTesting()
+                }
+            }
+        #endif
 
         func resume() {
             guard !isActive else { return }
@@ -79,15 +175,13 @@
                 return false
             }
 
-            // When capturePerformance is a boolean, use it directly
-            if let isEnabled = capturePerformanceValue as? Bool {
-                return isEnabled
+            // Short-circuit when capturePerformance is JSON true
+            if PostHogRemoteNetworkPayloadCapture.isTrue(capturePerformanceValue) {
+                return true
             }
             // When enabled, capturePerformance is an object, check network_timing key
-            if let perfConfig = capturePerformanceValue as? [String: Any],
-               let networkTiming = perfConfig["network_timing"] as? Bool
-            {
-                return networkTiming
+            if let perfConfig = capturePerformanceValue as? [String: Any] {
+                return PostHogRemoteNetworkPayloadCapture.isTrue(perfConfig["network_timing"])
             }
             // fallback to disabled
             return false
@@ -111,8 +205,13 @@
         }
 
         private static func matchesAPIHost(_ url: URL, apiHost: URL) -> Bool {
-            url.scheme?.lowercased() == apiHost.scheme?.lowercased()
-                && url.host?.lowercased() == apiHost.host?.lowercased()
+            guard let urlHost = PostHogNetworkPayloadCleaner.normalizeHostname(url.host),
+                  let apiHostName = PostHogNetworkPayloadCleaner.normalizeHostname(apiHost.host)
+            else {
+                return false
+            }
+            return url.scheme?.lowercased() == apiHost.scheme?.lowercased()
+                && urlHost == apiHostName
                 && effectivePort(for: url) == effectivePort(for: apiHost)
         }
 
@@ -179,31 +278,65 @@
             return trimmedPath.hasPrefix("/") ? trimmedPath : "/\(trimmedPath)"
         }
 
-        private func shouldCaptureNetworkSample() -> Bool {
-            guard let postHog else { return false }
-            return isActive && postHog.config.sessionReplayConfig.captureNetworkTelemetry && postHog.isSessionReplayActive()
+        private func captureStartState() -> PostHogSessionReplayNetworkCaptureState? {
+            guard isActive,
+                  let state = currentCaptureState(),
+                  state.remoteNetworkTimingEnabled,
+                  !state.explicitlyStopped
+            else {
+                return nil
+            }
+            return state
+        }
+
+        private func currentCaptureState() -> PostHogSessionReplayNetworkCaptureState? {
+            let (currentPostHog, isStarted) = stateLock.withLock { (_postHog, _interceptor != nil) }
+            guard let currentPostHog,
+                  isStarted,
+                  currentPostHog.isSetUp,
+                  !currentPostHog.isOptOut(),
+                  currentPostHog.config.sessionReplayConfig.captureNetworkTelemetry
+            else {
+                return nil
+            }
+            return currentPostHog.sessionReplayNetworkCaptureState()
+        }
+
+        private func resolvedPayloadCapture(
+            state: PostHogSessionReplayNetworkCaptureState
+        ) -> PostHogRemoteNetworkPayloadCapture? {
+            guard let postHog else { return nil }
+            let config = postHog.config.sessionReplayConfig
+            return PostHogRemoteNetworkPayloadCapture.resolve(
+                local: (headers: config.captureNetworkHeaders, bodies: config.captureNetworkBodies),
+                remote: PostHogRemoteNetworkPayloadCapture(
+                    recordHeaders: state.remoteRecordHeaders,
+                    recordBody: state.remoteRecordBody
+                )
+            )
+        }
+
+        private func shouldCaptureNetworkHeaders(state: PostHogSessionReplayNetworkCaptureState) -> Bool {
+            resolvedPayloadCapture(state: state)?.recordHeaders ?? false
+        }
+
+        private func shouldCaptureNetworkBodies(state: PostHogSessionReplayNetworkCaptureState) -> Bool {
+            resolvedPayloadCapture(state: state)?.recordBody ?? false
         }
 
         private func shouldCaptureNetworkRequest(_ request: URLRequest) -> Bool {
-            guard let postHog else { return false }
+            guard let postHog,
+                  PostHogNetworkPayloadCleaner.isSupportedHTTPURL(request.url),
+                  !PostHogNetworkPayloadCleaner.isWebSocketUpgradeRequest(request)
+            else {
+                return false
+            }
 
             return !Self.shouldIgnoreNetworkRequest(
                 url: request.url,
                 apiHost: postHog.config.host,
                 snapshotEndpoint: postHog.config.snapshotEndpoint
             )
-        }
-
-        private func handleNetworkSample(sample: NetworkSample) {
-            guard let postHog else { return }
-
-            let timestamp = sample.timeOrigin
-
-            let payloadData: [String: Any] = ["requests": [sample.toDict()]]
-            let pluginData: [String: Any] = ["plugin": "rrweb/network@1", "payload": payloadData]
-            let record: [String: Any] = ["type": 6, "data": pluginData, "timestamp": timestamp.toMillis()]
-
-            postHog.captureReplayEvents([record], sessionId: sample.sessionId, date: timestamp)
         }
     }
 #endif

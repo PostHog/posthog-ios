@@ -11,10 +11,32 @@
     import Foundation
     internal import PostHogObjCExceptionSupport
 
+    enum URLSessionUploadBodySource: Equatable {
+        case none
+        case data(Data)
+        case uncapturable // fromFile:, withStreamedRequest:
+    }
+
     final class URLSessionInstrumentation {
         typealias RequestModifier = (URLRequest) -> URLRequest
         typealias TaskCreatedHandler = (URLSessionTask, URLSession?) -> Void
         typealias TaskCompletedHandler = (URLSessionTask, Error?) -> Void
+        typealias TaskCreatedWithContextHandler = (
+            URLSessionTask,
+            URLSession?,
+            URLSessionUploadBodySource,
+            _ hasCompletionHandler: Bool,
+            _ isDownloadTask: Bool
+        ) -> Void
+        typealias TaskCompletedWithDataHandler = (
+            URLSessionTask,
+            Data?,
+            Error?,
+            _ isDownloadTask: Bool
+        ) -> Void
+        typealias TaskDataReceivedHandler = (URLSessionTask, Data) -> Void
+        typealias TaskDelegateCompletedHandler = (URLSessionTask, Error?) -> Void
+        typealias TaskResumedHandler = (URLSessionTask) -> Void
 
         static let shared = URLSessionInstrumentation()
 
@@ -24,6 +46,11 @@
             let requestModifier: RequestModifier?
             let taskCreated: TaskCreatedHandler?
             let taskCompleted: TaskCompletedHandler?
+            let taskCreatedWithContext: TaskCreatedWithContextHandler?
+            let taskCompletedWithData: TaskCompletedWithDataHandler?
+            let taskDataReceived: TaskDataReceivedHandler?
+            let taskDelegateCompleted: TaskDelegateCompletedHandler?
+            let onTaskResumed: TaskResumedHandler?
         }
 
         private let lock = NSLock()
@@ -37,12 +64,43 @@
             taskCreated: TaskCreatedHandler? = nil,
             taskCompleted: TaskCompletedHandler? = nil
         ) throws -> UUID {
-            let id = UUID()
-            let registration = Registration(
-                requestModifier: requestModifier,
-                taskCreated: taskCreated,
-                taskCompleted: taskCompleted
+            try register(
+                Registration(
+                    requestModifier: requestModifier,
+                    taskCreated: taskCreated,
+                    taskCompleted: taskCompleted,
+                    taskCreatedWithContext: nil,
+                    taskCompletedWithData: nil,
+                    taskDataReceived: nil,
+                    taskDelegateCompleted: nil,
+                    onTaskResumed: nil
+                )
             )
+        }
+
+        func register(
+            taskCreatedWithContext: TaskCreatedWithContextHandler? = nil,
+            taskCompletedWithData: TaskCompletedWithDataHandler? = nil,
+            taskDataReceived: TaskDataReceivedHandler? = nil,
+            taskDelegateCompleted: TaskDelegateCompletedHandler? = nil,
+            onTaskResumed: TaskResumedHandler? = nil
+        ) throws -> UUID {
+            try register(
+                Registration(
+                    requestModifier: nil,
+                    taskCreated: nil,
+                    taskCompleted: nil,
+                    taskCreatedWithContext: taskCreatedWithContext,
+                    taskCompletedWithData: taskCompletedWithData,
+                    taskDataReceived: taskDataReceived,
+                    taskDelegateCompleted: taskDelegateCompleted,
+                    onTaskResumed: onTaskResumed
+                )
+            )
+        }
+
+        private func register(_ registration: Registration) throws -> UUID {
+            let id = UUID()
 
             let shouldInstallSwizzler = lock.withLock {
                 let shouldInstall = registrations.isEmpty
@@ -59,11 +117,25 @@
                     modifyRequest: { [weak self] request in
                         self?.modifyRequest(request) ?? request
                     },
-                    onTaskCreated: { [weak self] task, session in
-                        self?.notifyTaskCreated(task: task, session: session)
+                    onTaskCreated: { [weak self] task, session, uploadBody, hasCompletionHandler, isDownloadTask in
+                        self?.notifyTaskCreated(
+                            task: task,
+                            session: session,
+                            uploadBody: uploadBody,
+                            hasCompletionHandler: hasCompletionHandler,
+                            isDownloadTask: isDownloadTask
+                        )
                     },
-                    onTaskCompleted: { [weak self] task, error in
-                        self?.notifyTaskCompleted(task: task, error: error)
+                    onTaskCompleted: { [weak self] task, data, error, isDownloadTask in
+                        self?.notifyTaskCompleted(
+                            task: task,
+                            data: data,
+                            error: error,
+                            isDownloadTask: isDownloadTask
+                        )
+                    },
+                    onTaskResumed: { [weak self] task in
+                        self?.notifyTaskResumed(task: task)
                     }
                 )
                 swizzler.swizzle()
@@ -93,6 +165,18 @@
             swizzlerToRemove?.unswizzle()
         }
 
+        func notifyTaskDataReceived(task: URLSessionTask, data: Data) {
+            notifyHandlers(\.taskDataReceived) { handler in
+                handler(task, data)
+            }
+        }
+
+        func notifyTaskDelegateCompleted(task: URLSessionTask, error: Error?) {
+            notifyHandlers(\.taskDelegateCompleted) { handler in
+                handler(task, error)
+            }
+        }
+
         private func modifyRequest(_ request: URLRequest) -> URLRequest {
             guard URLProtocol.property(forKey: Self.requestModifiedKey, in: request) == nil else {
                 return request
@@ -118,15 +202,38 @@
             return mutableRequest as URLRequest
         }
 
-        private func notifyTaskCreated(task: URLSessionTask, session: URLSession?) {
+        private func notifyTaskCreated(
+            task: URLSessionTask,
+            session: URLSession?,
+            uploadBody: URLSessionUploadBodySource,
+            hasCompletionHandler: Bool,
+            isDownloadTask: Bool
+        ) {
             notifyHandlers(\.taskCreated) { handler in
                 handler(task, session)
             }
+            notifyHandlers(\.taskCreatedWithContext) { handler in
+                handler(task, session, uploadBody, hasCompletionHandler, isDownloadTask)
+            }
         }
 
-        private func notifyTaskCompleted(task: URLSessionTask, error: Error?) {
+        private func notifyTaskCompleted(
+            task: URLSessionTask,
+            data: Data?,
+            error: Error?,
+            isDownloadTask: Bool
+        ) {
             notifyHandlers(\.taskCompleted) { handler in
                 handler(task, error)
+            }
+            notifyHandlers(\.taskCompletedWithData) { handler in
+                handler(task, data, error, isDownloadTask)
+            }
+        }
+
+        private func notifyTaskResumed(task: URLSessionTask) {
+            notifyHandlers(\.onTaskResumed) { handler in
+                handler(task)
             }
         }
 
@@ -147,6 +254,8 @@
     class URLSessionSwizzler {
         typealias DataCompletionHandler = (Data?, URLResponse?, Error?) -> Void
         typealias DownloadCompletionHandler = (URL?, URLResponse?, Error?) -> Void
+        typealias TaskCreatedCallback = (URLSessionTask, URLSession?, URLSessionUploadBodySource, Bool, Bool) -> Void
+        typealias TaskCompletedCallback = (URLSessionTask, Data?, Error?, Bool) -> Void
 
         private let dataTaskWithURLRequestAndCompletion: DataTaskWithURLRequestAndCompletion
         private let dataTaskWithURLRequest: DataTaskWithURLRequest
@@ -169,8 +278,9 @@
 
         init(
             modifyRequest: @escaping (URLRequest) -> URLRequest,
-            onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-            onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+            onTaskCreated: @escaping TaskCreatedCallback,
+            onTaskCompleted: @escaping TaskCompletedCallback,
+            onTaskResumed: ((URLSessionTask) -> Void)? = nil
         ) throws {
             dataTaskWithURLRequestAndCompletion = try DataTaskWithURLRequestAndCompletion.build(
                 modifyRequest: modifyRequest,
@@ -219,7 +329,7 @@
             )
             downloadTaskWithURL = try DownloadTaskWithURL.build(modifyRequest: modifyRequest)
 
-            taskResume = try TaskResume.build(modifyRequest: modifyRequest)
+            taskResume = try TaskResume.build(modifyRequest: modifyRequest, onTaskResumed: onTaskResumed)
         }
 
         func swizzle() {
@@ -277,18 +387,29 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
+            private let onTaskResumed: ((URLSessionTask) -> Void)?
 
-            static func build(modifyRequest: @escaping (URLRequest) -> URLRequest) throws -> TaskResume {
+            static func build(
+                modifyRequest: @escaping (URLRequest) -> URLRequest,
+                onTaskResumed: ((URLSessionTask) -> Void)? = nil
+            ) throws -> TaskResume {
                 try TaskResume(
                     selector: selector,
                     klass: URLSessionTask.self,
-                    modifyRequest: modifyRequest
+                    modifyRequest: modifyRequest,
+                    onTaskResumed: onTaskResumed
                 )
             }
 
-            private init(selector: Selector, klass: AnyClass, modifyRequest: @escaping (URLRequest) -> URLRequest) throws {
+            private init(
+                selector: Selector,
+                klass: AnyClass,
+                modifyRequest: @escaping (URLRequest) -> URLRequest,
+                onTaskResumed: ((URLSessionTask) -> Void)? = nil
+            ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
+                self.onTaskResumed = onTaskResumed
                 super.init()
             }
 
@@ -296,6 +417,7 @@
                 typealias Signature = @convention(block) (URLSessionTask) -> Void
                 swizzle(method) { previousImplementation -> Signature in { task in
                     self.modifyTaskRequests(task)
+                    self.onTaskResumed?(task)
                     previousImplementation(task, Self.selector)
                 }
                 }
@@ -334,13 +456,13 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
-            private let onTaskCompleted: (URLSessionTask, Error?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
+            private let onTaskCompleted: TaskCompletedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws -> DataTaskWithURLRequestAndCompletion {
                 try DataTaskWithURLRequestAndCompletion(
                     selector: selector,
@@ -355,8 +477,8 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -375,18 +497,19 @@
                         var taskReference: URLSessionDataTask?
                         let newCompletionHandler: DataCompletionHandler = { data, response, error in
                             if let task = taskReference {
-                                self.onTaskCompleted(task, error)
+                                self.onTaskCompleted(task, data, error, false)
                             }
                             completionHandler?(data, response, error)
                         }
 
                         task = previousImplementation(session, Self.selector, modifiedRequest, newCompletionHandler)
                         taskReference = task
+                        self.onTaskCreated(task, session, .none, true, false)
                     } else {
                         task = previousImplementation(session, Self.selector, modifiedRequest, completionHandler)
+                        self.onTaskCreated(task, session, .none, false, false)
                     }
 
-                    self.onTaskCreated(task, session)
                     return task
                 }
                 }
@@ -403,11 +526,11 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws -> DataTaskWithURLRequest {
                 try DataTaskWithURLRequest(
                     selector: selector,
@@ -421,7 +544,7 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -433,7 +556,7 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest) -> URLSessionDataTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest -> URLSessionDataTask in
                     let task = previousImplementation(session, Self.selector, self.modifyRequest(urlRequest))
-                    self.onTaskCreated(task, session)
+                    self.onTaskCreated(task, session, .none, false, false)
                     return task
                 }
                 }
@@ -524,13 +647,13 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
-            private let onTaskCompleted: (URLSessionTask, Error?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
+            private let onTaskCompleted: TaskCompletedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws -> UploadTaskWithRequestAndDataAndCompletion {
                 try UploadTaskWithRequestAndDataAndCompletion(
                     selector: selector,
@@ -545,8 +668,8 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -559,24 +682,26 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest, Data?, DataCompletionHandler?) -> URLSessionUploadTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest, bodyData, completionHandler -> URLSessionUploadTask in
                     let modifiedRequest = self.modifyRequest(urlRequest)
+                    let uploadBody: URLSessionUploadBodySource = bodyData.map(URLSessionUploadBodySource.data) ?? .none
                     let task: URLSessionUploadTask
 
                     if completionHandler != nil {
                         var taskReference: URLSessionUploadTask?
                         let newCompletionHandler: DataCompletionHandler = { data, response, error in
                             if let task = taskReference {
-                                self.onTaskCompleted(task, error)
+                                self.onTaskCompleted(task, data, error, false)
                             }
                             completionHandler?(data, response, error)
                         }
 
                         task = previousImplementation(session, Self.selector, modifiedRequest, bodyData, newCompletionHandler)
                         taskReference = task
+                        self.onTaskCreated(task, session, uploadBody, true, false)
                     } else {
                         task = previousImplementation(session, Self.selector, modifiedRequest, bodyData, completionHandler)
+                        self.onTaskCreated(task, session, uploadBody, false, false)
                     }
 
-                    self.onTaskCreated(task, session)
                     return task
                 }
                 }
@@ -593,13 +718,13 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
-            private let onTaskCompleted: (URLSessionTask, Error?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
+            private let onTaskCompleted: TaskCompletedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws -> UploadTaskWithRequestAndFileAndCompletion {
                 try UploadTaskWithRequestAndFileAndCompletion(
                     selector: selector,
@@ -614,8 +739,8 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -634,18 +759,19 @@
                         var taskReference: URLSessionUploadTask?
                         let newCompletionHandler: DataCompletionHandler = { data, response, error in
                             if let task = taskReference {
-                                self.onTaskCompleted(task, error)
+                                self.onTaskCompleted(task, data, error, false)
                             }
                             completionHandler?(data, response, error)
                         }
 
                         task = previousImplementation(session, Self.selector, modifiedRequest, fileURL, newCompletionHandler)
                         taskReference = task
+                        self.onTaskCreated(task, session, .uncapturable, true, false)
                     } else {
                         task = previousImplementation(session, Self.selector, modifiedRequest, fileURL, completionHandler)
+                        self.onTaskCreated(task, session, .uncapturable, false, false)
                     }
 
-                    self.onTaskCreated(task, session)
                     return task
                 }
                 }
@@ -662,11 +788,11 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws -> UploadTaskWithStreamedRequest {
                 try UploadTaskWithStreamedRequest(
                     selector: selector,
@@ -680,7 +806,7 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -692,7 +818,7 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest) -> URLSessionUploadTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest -> URLSessionUploadTask in
                     let task = previousImplementation(session, Self.selector, self.modifyRequest(urlRequest))
-                    self.onTaskCreated(task, session)
+                    self.onTaskCreated(task, session, .uncapturable, false, false)
                     return task
                 }
                 }
@@ -709,11 +835,11 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws -> UploadTaskWithRequestAndData {
                 try UploadTaskWithRequestAndData(
                     selector: selector,
@@ -727,7 +853,7 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -739,7 +865,7 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest, Data) -> URLSessionUploadTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest, bodyData -> URLSessionUploadTask in
                     let task = previousImplementation(session, Self.selector, self.modifyRequest(urlRequest), bodyData)
-                    self.onTaskCreated(task, session)
+                    self.onTaskCreated(task, session, .data(bodyData), false, false)
                     return task
                 }
                 }
@@ -756,11 +882,11 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws -> UploadTaskWithRequestAndFile {
                 try UploadTaskWithRequestAndFile(
                     selector: selector,
@@ -774,7 +900,7 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -786,7 +912,7 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest, URL) -> URLSessionUploadTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest, fileURL -> URLSessionUploadTask in
                     let task = previousImplementation(session, Self.selector, self.modifyRequest(urlRequest), fileURL)
-                    self.onTaskCreated(task, session)
+                    self.onTaskCreated(task, session, .uncapturable, false, false)
                     return task
                 }
                 }
@@ -805,13 +931,13 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
-            private let onTaskCompleted: (URLSessionTask, Error?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
+            private let onTaskCompleted: TaskCompletedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws -> DownloadTaskWithRequestAndCompletion {
                 try DownloadTaskWithRequestAndCompletion(
                     selector: selector,
@@ -826,8 +952,8 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void,
-                onTaskCompleted: @escaping (URLSessionTask, Error?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback,
+                onTaskCompleted: @escaping TaskCompletedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -846,18 +972,19 @@
                         var taskReference: URLSessionDownloadTask?
                         let newCompletionHandler: DownloadCompletionHandler = { url, response, error in
                             if let task = taskReference {
-                                self.onTaskCompleted(task, error)
+                                self.onTaskCompleted(task, nil, error, true)
                             }
                             completionHandler?(url, response, error)
                         }
 
                         task = previousImplementation(session, Self.selector, modifiedRequest, newCompletionHandler)
                         taskReference = task
+                        self.onTaskCreated(task, session, .none, true, true)
                     } else {
                         task = previousImplementation(session, Self.selector, modifiedRequest, completionHandler)
+                        self.onTaskCreated(task, session, .none, false, true)
                     }
 
-                    self.onTaskCreated(task, session)
                     return task
                 }
                 }
@@ -912,11 +1039,11 @@
 
             private let method: FoundMethod
             private let modifyRequest: (URLRequest) -> URLRequest
-            private let onTaskCreated: (URLSessionTask, URLSession?) -> Void
+            private let onTaskCreated: TaskCreatedCallback
 
             static func build(
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws -> DownloadTaskWithRequest {
                 try DownloadTaskWithRequest(
                     selector: selector,
@@ -930,7 +1057,7 @@
                 selector: Selector,
                 klass: AnyClass,
                 modifyRequest: @escaping (URLRequest) -> URLRequest,
-                onTaskCreated: @escaping (URLSessionTask, URLSession?) -> Void
+                onTaskCreated: @escaping TaskCreatedCallback
             ) throws {
                 method = try Self.findMethod(with: selector, in: klass)
                 self.modifyRequest = modifyRequest
@@ -942,7 +1069,7 @@
                 typealias Signature = @convention(block) (URLSession, URLRequest) -> URLSessionDownloadTask
                 swizzle(method) { previousImplementation -> Signature in { session, urlRequest -> URLSessionDownloadTask in
                     let task = previousImplementation(session, Self.selector, self.modifyRequest(urlRequest))
-                    self.onTaskCreated(task, session)
+                    self.onTaskCreated(task, session, .none, false, true)
                     return task
                 }
                 }

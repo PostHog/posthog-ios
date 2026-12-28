@@ -297,4 +297,4 @@ The adapter declares `unbounded_retries` because durable ingestion retains trans
 
 [Harness 1.32.0](https://github.com/PostHog/posthog-sdk-test-harness/actions/runs/44046405330) was published from commit `dde638562d33572b5c8ac3a2eafc98b92ffa2261` with specs commit `53e9bc16d14f973809f80049864866d5b6d9bdff`. It replaces `max_retries_respected` with positive durable recovery coverage for this profile. Queued batching remains tested. This custom macOS hybrid workflow consumes Compose directly, not a reusable harness action.
 
-The unfiltered profile contains 47 cases (30 capture and 17 flags). Check the current CI report and adapter logs for actual results: the compliance job is advisory, so a green check alone does not establish compliance. An existing intermittent UUID observation/flush timing issue is disclosed, not fixed.
+The unfiltered profile contains 47 cases (30 capture and 17 flags). The compliance job fails when any harness test fails; its report and adapter logs show which. An existing intermittent UUID observation/flush timing issue is disclosed, not fixed.

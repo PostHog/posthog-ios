@@ -321,6 +321,67 @@ final class PostHogAppLifeCycleIntegrationTest {
                 #expect(opens.map { $0.properties["from_background"] as? Bool } == [false, true])
             }
         #endif
+        #if os(macOS)
+            @Test("setup during macOS launch preserves cold launch even though the app is already active")
+            @MainActor
+            func preservesColdLaunchDuringMacOSLaunch() async throws {
+                setVersionDefaults()
+                let center = NotificationCenter()
+                // NSApplication.isActive is already true while a front-launched
+                // macOS app is still launching, before didBecomeActiveNotification
+                // is posted. That must not count as having become active.
+                let publisher = ApplicationLifecyclePublisher(notificationCenter: center, isActive: { true })
+                #expect(publisher.isActive)
+                #expect(!publisher.hasBecomeActive)
+                DI.main.appLifecyclePublisher = publisher
+                let sut = getSut(flushAt: 100)
+                defer { sut.close() }
+
+                center.post(name: NSApplication.didFinishLaunchingNotification, object: nil)
+                center.post(name: lifecycleNotifications.active, object: nil)
+                center.post(name: lifecycleNotifications.background, object: nil)
+                center.post(name: lifecycleNotifications.active, object: nil)
+                sut.flush()
+
+                let events = try await getServerEvents(server)
+                #expect(events.map(\.event) == [
+                    "Application Installed",
+                    "Application Opened",
+                    "Application Backgrounded",
+                    "Application Opened",
+                ])
+                let opens = events.filter { $0.event == "Application Opened" }
+                #expect(opens.map { $0.properties["from_background"] as? Bool } == [false, true])
+            }
+
+            @Test("late active setup then opt-out resign opt-in preserves warm open on macOS")
+            @MainActor
+            func lateActiveSetupOptOutResignOptInWarmOpen() async throws {
+                setVersionDefaults()
+                let center = NotificationCenter()
+                var active = true
+                let publisher = ApplicationLifecyclePublisher(notificationCenter: center, isActive: { active })
+                DI.main.appLifecyclePublisher = publisher
+                let sut = getSut(flushAt: 100)
+                defer { sut.close() }
+
+                // Resign happens while unsubscribed; it still proves the app
+                // had been active, so the next open is a warm one.
+                sut.optOut()
+                active = false
+                center.post(name: lifecycleNotifications.background, object: nil)
+                #expect(publisher.hasBecomeActive)
+                sut.optIn()
+                active = true
+                center.post(name: lifecycleNotifications.active, object: nil)
+                sut.flush()
+
+                let events = try await getServerEvents(server)
+                let opens = events.filter { $0.event == "Application Opened" }
+                #expect(opens.count == 1)
+                #expect(opens.first?.properties["from_background"] as? Bool == true)
+            }
+        #endif
     #endif
 
     @Test("installs lifecycle integration even when event capture is disabled")

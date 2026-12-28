@@ -29,6 +29,8 @@ protocol AppLifecyclePublishing: AnyObject {
     var isActive: Bool { get }
     /// Whether the app has already been active, including before a consumer subscribes.
     /// Off-main reads use observed activations without synchronously querying the UI.
+    /// On macOS all reads rely on observed lifecycle transitions rather than
+    /// querying `NSApplication.isActive`, which is already true during launch.
     var hasBecomeActive: Bool { get }
 }
 
@@ -82,12 +84,18 @@ final class ApplicationLifecyclePublisher: AppLifecyclePublishing {
         }
     #endif
 
+    #if os(macOS)
+        /// Injectable so tests can reproduce a front-launched app whose
+        /// `NSApplication.isActive` is true before activation is posted.
+        private var isAppActive: () -> Bool = { NSApplication.shared.isActive }
+    #endif
+
     var isActive: Bool {
         guard Thread.isMainThread else { return false }
         #if os(iOS) || os(tvOS) || os(visionOS)
             return applicationState() == .active
         #elseif os(macOS)
-            return NSApplication.shared.isActive
+            return isAppActive()
         #elseif os(watchOS)
             return WKApplication.shared().applicationState == .active
         #else
@@ -99,12 +107,24 @@ final class ApplicationLifecyclePublisher: AppLifecyclePublishing {
         if stateLock.withLock({ hasObservedActivation }) {
             return true
         }
-        let isActive = self.isActive
+        #if os(macOS)
+            // NSApplication.isActive is already true while a front-launched app
+            // is still launching, before didBecomeActiveNotification is posted,
+            // so seeding from it would mark a cold launch as already active and
+            // the first activation (and its Application Opened event) would be
+            // skipped. Only observed activations count on macOS. A publisher
+            // created after a real activation still resolves correctly: the app
+            // must resign active before it can become active again, and that
+            // resign is observed first.
+            return false
+        #else
+            let isActive = self.isActive
 
-        return stateLock.withLock {
-            hasObservedActivation = hasObservedActivation || isActive
-            return hasObservedActivation
-        }
+            return stateLock.withLock {
+                hasObservedActivation = hasObservedActivation || isActive
+                return hasObservedActivation
+            }
+        #endif
     }
 
     init(notificationCenter defaultCenter: NotificationCenter = .default) {
@@ -163,8 +183,23 @@ final class ApplicationLifecyclePublisher: AppLifecyclePublishing {
         }
     #endif
 
+    #if TESTING && os(macOS)
+        convenience init(notificationCenter: NotificationCenter, isActive: @escaping () -> Bool) {
+            self.init(notificationCenter: notificationCenter)
+            self.isAppActive = isActive
+        }
+    #endif
+
     @objc private func appDidEnterBackground() {
-        stateLock.withLock { isBackgrounded = true }
+        stateLock.withLock {
+            #if os(macOS)
+                // didResignActiveNotification only fires after the app was
+                // active, so a resign proves an earlier activation even if
+                // it happened while no consumer was subscribed.
+                hasObservedActivation = true
+            #endif
+            isBackgrounded = true
+        }
         onDidEnterBackground.invoke(())
     }
 

@@ -146,7 +146,7 @@ class RequestInterceptor: URLProtocol {
         let urlString = url.absoluteString
         if isFlagsRequest(request) || urlString.contains("/i/v1/analytics/events") || urlString.contains("/i/v1/ai/events")
             || urlString.contains("/e/") || urlString.contains("/s/"),
-            !urlString.contains("/config")
+           !urlString.contains("/config")
         {
             print("[INTERCEPTOR] Can handle: \(urlString)")
             return true

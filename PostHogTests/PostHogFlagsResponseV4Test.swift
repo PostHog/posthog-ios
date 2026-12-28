@@ -3,6 +3,7 @@
 //  PostHogTests
 //
 
+import CryptoKit
 import Foundation
 @testable import PostHog
 import Testing
@@ -49,6 +50,15 @@ struct PostHogFlagsResponseV4Test {
         let sent = (record["metadata"] as? [String: Any])?["payload"]
         let decoded = try (sent as? String).map(parse)
         #expect(isEqual(decoded, payload), "\(id)")
+    }
+
+    @Test("the fixtures are unchanged", arguments: ["readers", "value_evaluation"])
+    func fixtureDigests(name: String) throws {
+        let files = try #require(try loadFixture("source")["files"] as? [String: [String: String]])
+        let file = try #require(files.first { $0.key.hasSuffix("\(name).json") })
+        let url = try #require(Bundle.test.url(forResource: "fixture_flag_rules_v2_\(name)", withExtension: "json"))
+        let digest = try SHA256.hash(data: Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+        #expect(digest == file.value["sha256"])
     }
 
     @Test("reads the contract's reader fixtures")

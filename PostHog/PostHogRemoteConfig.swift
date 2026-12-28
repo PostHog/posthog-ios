@@ -598,7 +598,10 @@ class PostHogRemoteConfig {
                         let cachedFeatureFlagsPayloads = self.getCachedFeatureFlagPayload() ?? [:]
 
                         let newFeatureFlags = cachedFeatureFlags.merging(featureFlags) { _, new in new }
-                        let newFeatureFlagsPayloads = cachedFeatureFlagsPayloads.merging(featureFlagPayloads) { _, new in new }
+                        // A detailed record replaces the flag's payload too, also when it carries none.
+                        let retainedPayloads = flagsV4 == nil ? cachedFeatureFlagsPayloads
+                            : cachedFeatureFlagsPayloads.filter { featureFlags[$0.key] == nil }
+                        let newFeatureFlagsPayloads = retainedPayloads.merging(featureFlagPayloads) { _, new in new }
 
                         loadedFeatureFlags = newFeatureFlags
                         if let flagsV4 {

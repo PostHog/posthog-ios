@@ -547,12 +547,16 @@ enum PostHogFeatureFlagsTest {
         @Test("on a partial response, a failed record keeps the cached value and an unreadable one reads as false")
         func partialResponse() async {
             let sut = track(PostHogSDK.with(config))
-            await load(#"{"a": {"value": "blue"}, "b": {"value": "blue"}, "c": {"value": "blue"}}"#, into: sut)
+            let blue = #"{"value": "blue", "metadata": {"payload": "1"}}"#
+            await load(#"{"a": \#(blue), "b": \#(blue), "c": \#(blue)}"#, into: sut)
             await load(#"{"a": {"value": null, "failed": true}, "b": {"value": ["red"]}}"#, errors: true, into: sut)
 
             #expect(sut.getFeatureFlag("a", sendFeatureFlagEvent: false) as? String == "blue")
             #expect(sut.getFeatureFlag("b", sendFeatureFlagEvent: false) as? Bool == false)
             #expect(sut.getFeatureFlag("c", sendFeatureFlagEvent: false) as? String == "blue")
+            for (key, payload) in ["a": 1, "b": nil, "c": 1] {
+                #expect(sut.getFeatureFlagResult(key, sendFeatureFlagEvent: false)?.payload as? Int == payload)
+            }
         }
     }
 

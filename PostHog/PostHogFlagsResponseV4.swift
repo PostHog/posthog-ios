@@ -83,7 +83,7 @@ enum PostHogFlagsResponseV4 {
             record["value"] = NSNull()
         } else {
             let variant = sentValue as? String
-            record["enabled"] = variant != nil || valuePayload != nil || (isBool(sentValue) && sentValue as? Bool == true)
+            record["enabled"] = variant != nil || valuePayload != nil || sentValue as? Bool == true
             record["variant"] = variant
             record["value"] = sentValue
             // A number or object value is its own payload; one sent beside it is ignored.

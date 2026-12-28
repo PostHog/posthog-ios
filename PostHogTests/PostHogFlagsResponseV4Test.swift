@@ -15,9 +15,13 @@ struct PostHogFlagsResponseV4Test {
         try JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
     }
 
-    private func loadFixture(_ name: String) throws -> [String: Any] {
+    private func fixtureData(_ name: String) throws -> Data {
         let url = try #require(Bundle.test.url(forResource: "fixture_flag_rules_v2_\(name)", withExtension: "json"))
-        return try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try Data(contentsOf: url)
+    }
+
+    private func loadFixture(_ name: String) throws -> [String: Any] {
+        try #require(try JSONSerialization.jsonObject(with: fixtureData(name)) as? [String: Any])
     }
 
     /// Compares as JSON text, so that a boolean doesn't equal `0` or `1`.
@@ -56,8 +60,7 @@ struct PostHogFlagsResponseV4Test {
     func fixtureDigests(name: String) throws {
         let files = try #require(try loadFixture("source")["files"] as? [String: [String: String]])
         let file = try #require(files.first { $0.key.hasSuffix("\(name).json") })
-        let url = try #require(Bundle.test.url(forResource: "fixture_flag_rules_v2_\(name)", withExtension: "json"))
-        let digest = try SHA256.hash(data: Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+        let digest = try SHA256.hash(data: fixtureData(name)).map { String(format: "%02x", $0) }.joined()
         #expect(digest == file.value["sha256"])
     }
 

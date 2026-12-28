@@ -70,14 +70,12 @@ class AdapterState {
     var posthogSDK: PostHogSDK?
     var capturedEvents: [[String: Any]] = []
     var totalEventsCaptured = 0
-    var apiKey: String?
-    var host: String?
+    var config: PostHogConfig?
 
     func reset() {
         capturedEvents = []
         totalEventsCaptured = 0
-        apiKey = nil
-        host = nil
+        config = nil
         RequestInterceptor.reset()
         sdkLogRecorder.reset()
     }
@@ -132,7 +130,7 @@ app.get("health") { req async throws -> Response in
         "capabilities": [
             "capture_v1", "capture_ai_v1", "encoding_gzip", "event_options",
             "disable_geoip", "generated_payloads", "log_capture", "property_layers", "fail_open",
-            "unbounded_retries",
+            "unbounded_retries", "flags_response_v4", "feature_flag_payloads",
         ],
     ]
 
@@ -242,8 +240,7 @@ app.post("init") { req async throws -> Response in
         PostHogSDK.shared.register(superProperties.mapValues(\.value))
     }
     state.posthogSDK = PostHogSDK.shared
-    state.apiKey = initReq.apiKey
-    state.host = host
+    state.config = config
 
     print("[ADAPTER] PostHog SDK initialized")
 
@@ -384,127 +381,83 @@ func paddedProperties(_ properties: [String: Any], toBytes targetBytes: Int, mar
     return padded
 }
 
-func fetchFlagsWithRetry(flagsURL: URL, payload: [String: Any]) async throws -> Data {
-    let body = try JSONSerialization.data(withJSONObject: payload)
-    var lastStatus = 0
+struct FlagRequest: Content {
+    let key: String
+    let distinctId: String
+    let personProperties: [String: AnyCodable]?
+    let groups: [String: String]?
+    let groupProperties: [String: [String: AnyCodable]]?
+    let disableGeoip: Bool?
 
-    for _ in 0 ..< 3 {
-        var flagsRequest = URLRequest(url: flagsURL)
-        flagsRequest.httpMethod = "POST"
-        flagsRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        flagsRequest.httpBody = body
+    enum CodingKeys: String, CodingKey {
+        case key
+        case distinctId = "distinct_id"
+        case personProperties = "person_properties"
+        case groups
+        case groupProperties = "group_properties"
+        case disableGeoip = "disable_geoip"
+    }
+}
 
-        let (data, response) = try await URLSession.shared.data(for: flagsRequest)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if (200 ..< 300).contains(statusCode) {
-            return data
-        }
+/// Points the SDK at the requested user and context, then loads their flags from the server.
+///
+/// - Returns: Whether the flags loaded.
+func loadFlags(for flagReq: FlagRequest, sdk: PostHogSDK, config: PostHogConfig) async -> Bool {
+    // identify() would also send an event, which a server SDK's flag call doesn't.
+    config.storageManager?.setDistinctId(flagReq.distinctId)
+    config.disableGeoIp = flagReq.disableGeoip ?? false
+    RequestInterceptor.flagKeysToEvaluate = [flagReq.key]
 
-        lastStatus = statusCode
-        guard statusCode == 502 || statusCode == 504 else {
-            break
-        }
+    sdk.resetPersonPropertiesForFlags(reloadFeatureFlags: false)
+    sdk.setPersonPropertiesForFlags(flagReq.personProperties?.mapValues(\.value) ?? [:], reloadFeatureFlags: false)
+    sdk.resetGroupPropertiesForFlags(reloadFeatureFlags: false)
+    for (type, properties) in flagReq.groupProperties ?? [:] {
+        sdk.setGroupPropertiesForFlags(type, properties: properties.mapValues(\.value), reloadFeatureFlags: false)
+    }
+    // Last, because a new group also reloads the flags. The SDK has no other way to set one.
+    for (type, key) in flagReq.groups ?? [:] {
+        sdk.group(type: type, key: key)
     }
 
-    throw Abort(.internalServerError, reason: "flags request failed with status \(lastStatus)")
+    return await withCheckedContinuation { continuation in
+        sdk.reloadFeatureFlags { continuation.resume(returning: !$0.errorsLoading) }
+    }
 }
 
 // Feature flag evaluation endpoint
 app.post("get_feature_flag") { req async throws -> Response in
-    struct FlagRequest: Content {
-        let key: String
-        let distinctId: String
-        let personProperties: [String: AnyCodable]?
-        let groups: [String: AnyCodable]?
-        let groupProperties: [String: AnyCodable]?
-        let disableGeoip: Bool?
-        let forceRemote: Bool?
-
-        enum CodingKeys: String, CodingKey {
-            case key
-            case distinctId = "distinct_id"
-            case personProperties = "person_properties"
-            case groups
-            case groupProperties = "group_properties"
-            case disableGeoip = "disable_geoip"
-            case forceRemote = "force_remote"
-        }
-    }
-
     let flagReq = try req.content.decode(FlagRequest.self)
     print("[ADAPTER] POST /get_feature_flag - key: \(flagReq.key), distinct_id: \(flagReq.distinctId)")
 
-    guard let sdk = state.posthogSDK else {
+    guard let sdk = state.posthogSDK, let config = state.config else {
         throw Abort(.badRequest, reason: "SDK not initialized. Call /init first.")
     }
 
-    guard let apiKey = state.apiKey, let host = state.host else {
-        throw Abort(.badRequest, reason: "SDK not initialized. Call /init first.")
-    }
-
-    var personProperties: [String: Any] = ["distinct_id": flagReq.distinctId]
-    if let requestedPersonProperties = flagReq.personProperties {
-        for (key, value) in requestedPersonProperties {
-            personProperties[key] = value.value
-        }
-    }
-
-    var groups: [String: Any] = [:]
-    if let requestedGroups = flagReq.groups {
-        for (key, value) in requestedGroups {
-            groups[key] = value.value
-        }
-    }
-
-    var groupProperties: [String: Any] = [:]
-    if let requestedGroupProperties = flagReq.groupProperties {
-        for (key, value) in requestedGroupProperties {
-            groupProperties[key] = value.value
-        }
-    }
-
-    let flagsPayload: [String: Any] = [
-        "api_key": apiKey,
-        "distinct_id": flagReq.distinctId,
-        "person_properties": personProperties,
-        "groups": groups,
-        "group_properties": groupProperties,
-        "geoip_disable": flagReq.disableGeoip ?? false,
-        "flag_keys_to_evaluate": [flagReq.key],
-    ]
-
-    guard let flagsURL = URL(string: host.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/flags/?v=2") else {
-        throw Abort(.internalServerError, reason: "Invalid host URL: \(host)")
-    }
-    let data = try await fetchFlagsWithRetry(flagsURL: flagsURL, payload: flagsPayload)
-    let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    let flags = decoded?["featureFlags"] as? [String: Any] ?? decoded?["flags"] as? [String: Any]
-    let value = flags?[flagReq.key] ?? false
+    let loaded = await loadFlags(for: flagReq, sdk: sdk, config: config)
+    let value = sdk.getFeatureFlag(flagReq.key, sendFeatureFlagEvent: true)
     print("[ADAPTER] Flag \(flagReq.key) resolved to: \(String(describing: value))")
 
-    let flagDetails = (decoded?["flags"] as? [String: Any])?[flagReq.key] as? [String: Any]
-    let flagMetadata = flagDetails?["metadata"] as? [String: Any]
+    // Let the $feature_flag_called request finish here, so it can't reach the next test.
+    sdk.flush()
+    await RequestInterceptor.waitForFlushSettle(stabilityWindow: 0.1)
 
-    var callProperties: [String: Any] = [
-        "$feature_flag": flagReq.key,
-        "$feature_flag_response": value,
-        "$feature/\(flagReq.key)": value,
-    ]
-    if let hasExperiment = flagMetadata?["has_experiment"] as? Bool {
-        callProperties["$feature_flag_has_experiment"] = hasExperiment
+    let result: [String: Any] = ["success": loaded, "value": value ?? NSNull()]
+    return try await result.encodeResponse(for: req)
+}
+
+// Feature flag payload endpoint
+app.post("get_feature_flag_payload") { req async throws -> Response in
+    let flagReq = try req.content.decode(FlagRequest.self)
+    print("[ADAPTER] POST /get_feature_flag_payload - key: \(flagReq.key), distinct_id: \(flagReq.distinctId)")
+
+    guard let sdk = state.posthogSDK, let config = state.config else {
+        throw Abort(.badRequest, reason: "SDK not initialized. Call /init first.")
     }
 
-    sdk.capture(
-        "$feature_flag_called",
-        distinctId: flagReq.distinctId,
-        properties: callProperties
-    )
-    sdk.flush()
-    await RequestInterceptor.waitForFlushSettle()
+    let loaded = await loadFlags(for: flagReq, sdk: sdk, config: config)
+    let payload = sdk.getFeatureFlagResult(flagReq.key, sendFeatureFlagEvent: false)?.payload
 
-    var result: [String: Any] = ["success": true]
-    result["value"] = value
-
+    let result: [String: Any] = ["success": loaded, "value": payload ?? NSNull()]
     return try await result.encodeResponse(for: req)
 }
 

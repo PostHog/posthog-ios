@@ -472,6 +472,90 @@ enum PostHogFeatureFlagsTest {
         }
     }
 
+    @Suite("Test typed flag records")
+    class TestTypedFlagRecords: BaseTestClass {
+        private func load(_ flags: String, errors: Bool = false, into sut: PostHogSDK) async {
+            let body = #"{"flags": \#(flags), "errorsWhileComputingFlags": \#(errors)}"#
+            server.flagsResponseHandler = { _ in
+                HTTPStubsResponse(data: Data(body.utf8), statusCode: 200, headers: nil)
+            }
+            await withCheckedContinuation { continuation in
+                sut.reloadFeatureFlags { _ in continuation.resume() }
+            }
+        }
+
+        @Test("getters read typed values, also after a restart")
+        func gettersReadTypedValues() async throws {
+            config.disableRemoteConfigForTesting = true
+            let first = track(PostHogSDK.with(config))
+            await load("""
+            {"on": {"value": true, "metadata": {"payload": "\\"sent\\""}},
+             "off": {"value": false}, "none": {"value": null},
+             "text": {"value": "blue", "metadata": {"payload": null}},
+             "number": {"value": 1.5, "metadata": {"payload": "\\"ignored\\""}},
+             "object": {"value": {"name": "a", "count": 2}},
+             "failed": {"value": true, "failed": true}, "unreadable": {"value": "red", "metadata": {"id": "1"}}}
+            """, into: first)
+
+            func expectValues(_ sut: PostHogSDK) throws {
+                func result(_ key: String) -> PostHogFeatureFlagResult? {
+                    sut.getFeatureFlagResult(key, sendFeatureFlagEvent: false)
+                }
+                #expect(result("on")?.enabled == true)
+                #expect(result("on")?.payload as? String == "sent")
+                #expect(result("text")?.variant == "blue")
+                for key in ["off", "none", "unreadable"] {
+                    let disabled = try #require(result(key))
+                    #expect(!disabled.enabled)
+                    #expect(disabled.payload == nil)
+                }
+                #expect(result("number")?.enabled == true)
+                #expect(result("number")?.variant == nil)
+                #expect(result("number")?.payload as? Double == 1.5)
+                #expect(result("object")?.enabled == true)
+                #expect(result("object")?.payloadAs(TestPayload.self) == TestPayload(name: "a", count: 2))
+                #expect(result("failed") == nil)
+            }
+            try expectValues(first)
+            first.close()
+            try expectValues(track(PostHogSDK.with(config)))
+        }
+
+        @Test("a typed record sends the same $feature_flag_called as an older record")
+        func sameEventAsOlderRecord() async throws {
+            let metadata = #""metadata": {"id": 5, "version": 3, "has_experiment": true, "payload": null"#
+            let reason = #""reason": {"code": "condition_match", "condition_index": 0, "description": "Matched"}"#
+            var sent = [[String: Any]]()
+            for flags in [
+                #"{"garden": {"key": "garden", "enabled": true, "variant": "blue", \#(reason), \#(metadata)}}}"#,
+                #"{"garden": {"key": "garden", "value": "blue", \#(reason), \#(metadata), "config_version": 2, "rule_id": "rule-1"}}}"#,
+            ] {
+                let sut = track(PostHogSDK.with(config))
+                await load(flags, into: sut)
+                server.reset(batchCount: 1)
+                #expect(sut.getFeatureFlag("garden") as? String == "blue")
+                sut.flush()
+                let events = try await getServerEvents(server)
+                let call = try #require(events.first { $0.event == "$feature_flag_called" })
+                sent.append(call.properties.filter { $0.key.hasPrefix("$feature") })
+                sut.close()
+            }
+            #expect(sent[0]["$feature_flag_reason"] as? String == "Matched")
+            #expect(NSDictionary(dictionary: sent[0]).isEqual(to: sent[1]))
+        }
+
+        @Test("on a partial response, a failed record keeps the cached value and an unreadable one reads as false")
+        func partialResponse() async {
+            let sut = track(PostHogSDK.with(config))
+            await load(#"{"a": {"value": "blue"}, "b": {"value": "blue"}, "c": {"value": "blue"}}"#, into: sut)
+            await load(#"{"a": {"value": null, "failed": true}, "b": {"value": ["red"]}}"#, errors: true, into: sut)
+
+            #expect(sut.getFeatureFlag("a", sendFeatureFlagEvent: false) as? String == "blue")
+            #expect(sut.getFeatureFlag("b", sendFeatureFlagEvent: false) as? Bool == false)
+            #expect(sut.getFeatureFlag("c", sendFeatureFlagEvent: false) as? String == "blue")
+        }
+    }
+
     @Suite("Test getFeatureFlag")
     class TestGetFeatureFlagValue: BaseTestClass {
         @Test("Returns true for enabled Bool flag")

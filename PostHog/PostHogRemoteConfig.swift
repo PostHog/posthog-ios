@@ -81,6 +81,8 @@ class PostHogRemoteConfig {
     /// notification, from an earlier generation carries the discarded identity's flags, so it is
     /// dropped: it doesn't write the cache or reach `onFeatureFlagsLoaded`.
     private var featureFlagsResetGeneration = 0
+    // Protected by featureFlagsLock. Logs the older /flags response shape once.
+    private var loggedUntypedFlagRecords = false
 
     private let personPropertiesForFlagsLock = NSLock()
     private var personPropertiesForFlags: [String: Any] = [:]
@@ -1378,7 +1380,12 @@ class PostHogRemoteConfig {
     }
 
     private func normalizeResponse(_ data: inout [String: Any]) {
-        if let flagsV4 = data["flags"] as? [String: Any] {
+        if let sentFlags = data["flags"] as? [String: Any] {
+            let (flagsV4, hasUntypedRecords) = PostHogFlagsResponseV4.readFlags(sentFlags)
+            if hasUntypedRecords {
+                logUntypedFlagRecordsOnce()
+            }
+            data["flags"] = flagsV4
             var featureFlags = [String: Any]()
             var featureFlagsPayloads = [String: Any]()
             for (key, value) in flagsV4 {
@@ -1408,6 +1415,18 @@ class PostHogRemoteConfig {
             }
             data["featureFlags"] = featureFlags
             data["featureFlagPayloads"] = featureFlagsPayloads
+        } else if let featureFlags = data["featureFlags"] as? [String: Any], !featureFlags.isEmpty {
+            logUntypedFlagRecordsOnce()
+        }
+    }
+
+    private func logUntypedFlagRecordsOnce() {
+        let shouldLog = featureFlagsLock.withLock { () -> Bool in
+            defer { loggedUntypedFlagRecords = true }
+            return !loggedUntypedFlagRecords
+        }
+        if shouldLog {
+            hedgeLog("The server doesn't support /flags?v=4. Feature flags are read from the older response.")
         }
     }
 

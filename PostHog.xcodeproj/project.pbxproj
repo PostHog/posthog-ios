@@ -15,6 +15,7 @@
 		936AE27CCD93789510712CE3 /* PostHogCaptureExceptionStackTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DFB2B82E9C8F0578768B04C /* PostHogCaptureExceptionStackTest.swift */; };
 		ABCD00000000000000000106 /* PostHogFeatureFlagsTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000206; };
 		ABCD00000000000000000107 /* PostHogFeatureFlagsV3Test.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000207; };
+		F1A6E4000000000000000102 /* PostHogFlagsResponseV4Test.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A6E4000000000000000202 /* PostHogFlagsResponseV4Test.swift */; };
 		ABCD00000000000000000108 /* PostHogFileBackedQueueAlignmentTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000208; };
 		ABCD00000000000000000109 /* PostHogFileBackedQueueConcurrencyTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000209; };
 		EFAA01000000000000000001 /* SurveyProgressStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFAA01000000000000000002 /* SurveyProgressStore.swift */; };
@@ -127,6 +128,7 @@
 		E1A0B0203A0D000100000001 /* CwlCatchException in Frameworks */ = {isa = PBXBuildFile; productRef = E1A0B0213A0D000100000001 /* CwlCatchException */; };
 		690FF0F52AF0F06100A0B06B /* PostHogSDKTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 690FF0F42AF0F06100A0B06B /* PostHogSDKTest.swift */; };
 		69261D132AD5685B00232EC7 /* PostHogRemoteConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69261D122AD5685B00232EC7 /* PostHogRemoteConfig.swift */; };
+		F1A6E4000000000000000101 /* PostHogFlagsResponseV4.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A6E4000000000000000201 /* PostHogFlagsResponseV4.swift */; };
 		69261D192AD9673500232EC7 /* PostHogUploadInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69261D182AD9673500232EC7 /* PostHogUploadInfo.swift */; };
 		A1C0DE0000000000000000E2 /* PostHogAiEventCap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0DE0000000000000000E1 /* PostHogAiEventCap.swift */; };
 		69261D1B2AD9678C00232EC7 /* PostHogEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69261D1A2AD9678C00232EC7 /* PostHogEvent.swift */; };
@@ -401,6 +403,9 @@
 		DA5AA7192CE245D2004EFB99 /* UIApplication+.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA5AA7132CE245CD004EFB99 /* UIApplication+.swift */; };
 		DA5B85882CD21CBB00686389 /* AutocaptureEventProcessing.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA5B85872CD21CBB00686389 /* AutocaptureEventProcessing.swift */; };
 		DA5E52E22E09930600159D20 /* fixture_survey_unknown_type.json in Resources */ = {isa = PBXBuildFile; fileRef = DA5E52E12E09930600159D20 /* fixture_survey_unknown_type.json */; };
+		F1A6E4000000000000000105 /* fixture_flag_rules_v2_source.json in Resources */ = {isa = PBXBuildFile; fileRef = F1A6E4000000000000000205 /* fixture_flag_rules_v2_source.json */; };
+		F1A6E4000000000000000104 /* fixture_flag_rules_v2_value_evaluation.json in Resources */ = {isa = PBXBuildFile; fileRef = F1A6E4000000000000000204 /* fixture_flag_rules_v2_value_evaluation.json */; };
+		F1A6E4000000000000000103 /* fixture_flag_rules_v2_readers.json in Resources */ = {isa = PBXBuildFile; fileRef = F1A6E4000000000000000203 /* fixture_flag_rules_v2_readers.json */; };
 		DA5E52E32E09930600159D20 /* fixture_survey_unknown_question_type.json in Resources */ = {isa = PBXBuildFile; fileRef = DA5E52E02E09930600159D20 /* fixture_survey_unknown_question_type.json */; };
 		DA5E52EB2E0996C400159D20 /* PostHogSurveyEnumsTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA5E52EA2E0996C400159D20 /* PostHogSurveyEnumsTest.swift */; };
 		DA641B392F6D873600BAD1E9 /* PostHogReplayQueueTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA641B382F6D873600BAD1E9 /* PostHogReplayQueueTest.swift */; };
@@ -915,6 +920,7 @@
 		4DFB2B82E9C8F0578768B04C /* PostHogCaptureExceptionStackTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogCaptureExceptionStackTest.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000206 /* PostHogFeatureFlagsTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFeatureFlagsTest.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000207 /* PostHogFeatureFlagsV3Test.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFeatureFlagsV3Test.swift; sourceTree = "<group>"; };
+		F1A6E4000000000000000202 /* PostHogFlagsResponseV4Test.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFlagsResponseV4Test.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000208 /* PostHogFileBackedQueueAlignmentTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFileBackedQueueAlignmentTest.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000209 /* PostHogFileBackedQueueConcurrencyTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFileBackedQueueConcurrencyTest.swift; sourceTree = "<group>"; };
 		EFAA01000000000000000002 /* SurveyProgressStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurveyProgressStore.swift; sourceTree = "<group>"; };
@@ -1049,6 +1055,7 @@
 		690FF0F42AF0F06100A0B06B /* PostHogSDKTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSDKTest.swift; sourceTree = "<group>"; };
 		690FF1732AF3CE8A00A0B06B /* PostHogExampleWatchOS.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; name = PostHogExampleWatchOS.xcodeproj; path = PostHogExampleWatchOS/PostHogExampleWatchOS.xcodeproj; sourceTree = "<group>"; };
 		69261D122AD5685B00232EC7 /* PostHogRemoteConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogRemoteConfig.swift; sourceTree = "<group>"; };
+		F1A6E4000000000000000201 /* PostHogFlagsResponseV4.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogFlagsResponseV4.swift; sourceTree = "<group>"; };
 		69261D182AD9673500232EC7 /* PostHogUploadInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogUploadInfo.swift; sourceTree = "<group>"; };
 		A1C0DE0000000000000000E1 /* PostHogAiEventCap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogAiEventCap.swift; sourceTree = "<group>"; };
 		69261D1A2AD9678C00232EC7 /* PostHogEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogEvent.swift; sourceTree = "<group>"; };
@@ -1316,6 +1323,9 @@
 		DA5B85872CD21CBB00686389 /* AutocaptureEventProcessing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutocaptureEventProcessing.swift; sourceTree = "<group>"; };
 		DA5E52E02E09930600159D20 /* fixture_survey_unknown_question_type.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = fixture_survey_unknown_question_type.json; sourceTree = "<group>"; };
 		DA5E52E12E09930600159D20 /* fixture_survey_unknown_type.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = fixture_survey_unknown_type.json; sourceTree = "<group>"; };
+		F1A6E4000000000000000205 /* fixture_flag_rules_v2_source.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = fixture_flag_rules_v2_source.json; sourceTree = "<group>"; };
+		F1A6E4000000000000000204 /* fixture_flag_rules_v2_value_evaluation.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = fixture_flag_rules_v2_value_evaluation.json; sourceTree = "<group>"; };
+		F1A6E4000000000000000203 /* fixture_flag_rules_v2_readers.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = fixture_flag_rules_v2_readers.json; sourceTree = "<group>"; };
 		DA5E52EA2E0996C400159D20 /* PostHogSurveyEnumsTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogSurveyEnumsTest.swift; sourceTree = "<group>"; };
 		DA641B382F6D873600BAD1E9 /* PostHogReplayQueueTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostHogReplayQueueTest.swift; sourceTree = "<group>"; };
 		DA684CB52FABD1B9001CE4EA /* FPSCounterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FPSCounterView.swift; sourceTree = "<group>"; };
@@ -1933,6 +1943,7 @@
 				3AE3FB4D2993D1D600AFFC18 /* PostHogStorageManager.swift */,
 				3AE3FB48299391DF00AFFC18 /* PostHogStorage.swift */,
 				69261D122AD5685B00232EC7 /* PostHogRemoteConfig.swift */,
+				F1A6E4000000000000000201 /* PostHogFlagsResponseV4.swift */,
 				69261D182AD9673500232EC7 /* PostHogUploadInfo.swift */,
 				A1C0DE0000000000000000E1 /* PostHogAiEventCap.swift */,
 				69261D1C2AD967CD00232EC7 /* PostHogFileBackedQueue.swift */,
@@ -1980,6 +1991,7 @@
 				4DFB2B82E9C8F0578768B04C /* PostHogCaptureExceptionStackTest.swift */,
 				ABCD00000000000000000206 /* PostHogFeatureFlagsTest.swift */,
 				ABCD00000000000000000207 /* PostHogFeatureFlagsV3Test.swift */,
+				F1A6E4000000000000000202 /* PostHogFlagsResponseV4Test.swift */,
 				ABCD00000000000000000208 /* PostHogFileBackedQueueAlignmentTest.swift */,
 				ABCD00000000000000000209 /* PostHogFileBackedQueueConcurrencyTest.swift */,
 				B74800000000000000000004 /* PostHogTests-Bridging-Header.h */,
@@ -2958,6 +2970,9 @@
 				0C73719F6590EB6B34D3EF2C /* fixture_surveys_array_with_malformed.json */,
 				DA5E52E02E09930600159D20 /* fixture_survey_unknown_question_type.json */,
 				DA5E52E12E09930600159D20 /* fixture_survey_unknown_type.json */,
+				F1A6E4000000000000000205 /* fixture_flag_rules_v2_source.json */,
+				F1A6E4000000000000000204 /* fixture_flag_rules_v2_value_evaluation.json */,
+				F1A6E4000000000000000203 /* fixture_flag_rules_v2_readers.json */,
 				DAA0222F2D78158600197660 /* fixture_survey_conditions_event_repeated.json */,
 				DAA022362D78162900197660 /* fixture_survey_conditions_event.json */,
 				DAA022382D78163F00197660 /* fixture_survey_conditions_device_type.json */,
@@ -3514,6 +3529,9 @@
 				DAA022452D78202100197660 /* fixture_survey_url_match_type_regex.json in Resources */,
 				DAA0223F2D7818D800197660 /* fixture_survey_conditions_event_repeated.json in Resources */,
 				DA5E52E22E09930600159D20 /* fixture_survey_unknown_type.json in Resources */,
+				F1A6E4000000000000000105 /* fixture_flag_rules_v2_source.json in Resources */,
+				F1A6E4000000000000000104 /* fixture_flag_rules_v2_value_evaluation.json in Resources */,
+				F1A6E4000000000000000103 /* fixture_flag_rules_v2_readers.json in Resources */,
 				DA5E52E32E09930600159D20 /* fixture_survey_unknown_question_type.json in Resources */,
 				DAA5EE372D4368A900D437E0 /* fixture_survey_question_rating.json in Resources */,
 				DAA5EE382D4368A900D437E0 /* fixture_survey_question_single_choice.json in Resources */,
@@ -3865,6 +3883,7 @@
 				5CA51F0E2B5C9A0100000003 /* PostHogScreenNameSanitizer.swift in Sources */,
 				DAB565CA2D142F8F0088F720 /* PostHogNoMaskViewModifier.swift in Sources */,
 				69261D132AD5685B00232EC7 /* PostHogRemoteConfig.swift in Sources */,
+				F1A6E4000000000000000101 /* PostHogFlagsResponseV4.swift in Sources */,
 				DA9AE8F42D89AFD7002F1B44 /* BottomSection.swift in Sources */,
 				699C5FE62C20178E007DB818 /* UUIDUtils.swift in Sources */,
 				D53D57A93B4EA103E8E99819 /* BundleUtils.swift in Sources */,
@@ -3955,6 +3974,7 @@
 				936AE27CCD93789510712CE3 /* PostHogCaptureExceptionStackTest.swift in Sources */,
 				ABCD00000000000000000106 /* PostHogFeatureFlagsTest.swift in Sources */,
 				ABCD00000000000000000107 /* PostHogFeatureFlagsV3Test.swift in Sources */,
+				F1A6E4000000000000000102 /* PostHogFlagsResponseV4Test.swift in Sources */,
 				ABCD00000000000000000108 /* PostHogFileBackedQueueAlignmentTest.swift in Sources */,
 				ABCD00000000000000000109 /* PostHogFileBackedQueueConcurrencyTest.swift in Sources */,
 				B74800000000000000000001 /* PostHogPushNotificationSwizzlingTest.swift in Sources */,

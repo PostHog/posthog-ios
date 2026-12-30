@@ -102,7 +102,12 @@ class RRScreenshotFrame {
                     let toPixels = context.userSpaceToDeviceSpaceTransform
                     let toPoints = toPixels.inverted()
                     UIColor.black.setFill()
-                    for rect in masks {
+                    let bounds = CGRect(origin: .zero, size: image.size)
+                    for mask in masks where mask.size != .zero {
+                        // A view presented at a NaN place measures as a rect so large that scaling it to pixels overflows,
+                        // which would paint nothing.
+                        let rect = mask.isFinite ? mask.intersection(bounds) : bounds
+                        guard !rect.isEmpty else { continue }
                         let covered = toNative.map { rect.applying($0).integral.applying($0.inverted()) } ?? rect
                         UIRectFill(covered.applying(toPixels).integral.applying(toPoints))
                     }

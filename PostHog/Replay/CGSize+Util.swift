@@ -16,4 +16,12 @@
             return true
         }
     }
+
+    extension CGPoint {
+        var isFinite: Bool { x.isFinite && y.isFinite }
+    }
+
+    extension CGRect {
+        var isFinite: Bool { origin.isFinite && size.width.isFinite && size.height.isFinite }
+    }
 #endif

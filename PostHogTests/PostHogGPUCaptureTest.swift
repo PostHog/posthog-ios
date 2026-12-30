@@ -578,6 +578,219 @@
             #expect(try maskedPixels(image, rects).points(where: Self.isMagenta).isEmpty)
         }
 
+        // MARK: - Non-finite geometry
+
+        /// Animates `keyPath` to `value` until the test ends, and waits for the presentation layer to show it.
+        private func present(_ value: CGFloat, at keyPath: String, of layer: CALayer, forKey key: String? = "held") async throws {
+            let animation = CABasicAnimation(keyPath: keyPath)
+            animation.fromValue = value
+            animation.toValue = value
+            animation.duration = 1000
+            layer.add(animation, forKey: key)
+            CATransaction.flush()
+            func isPresented() -> Bool {
+                guard let presented = layer.presentation()?.value(forKeyPath: keyPath) as? CGFloat else { return false }
+                return value.isNaN ? presented.isNaN : presented == value
+            }
+            await waitUntil(isPresented)
+            try #require(isPresented())
+        }
+
+        private func solidView(_ frame: CGRect, _ color: UIColor) -> UIView {
+            let view = UIView(frame: frame)
+            view.backgroundColor = color
+            return view
+        }
+
+        /// `animationKeys()` doesn't list an animation added without a key.
+        @Test("A layer an animation gives a NaN position or bounds is drawn with its sublayers where its model is",
+              arguments: ["position.x", "position.y", "bounds.origin.x", "bounds.origin.y", "bounds.size.width", "bounds.size.height"], ["held", nil])
+        func layerPresentedWithNaNIsDrawnFromItsModel(keyPath: String, key: String?) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let broken = solidView(CGRect(x: 20, y: 20, width: 80, height: 80), .red)
+            broken.addSubview(solidView(CGRect(x: 20, y: 20, width: 40, height: 40), .blue))
+            window.addSubview(broken)
+            try await present(.nan, at: keyPath, of: broken.layer, forKey: key)
+            try #require((broken.layer.animationKeys() == nil) == (key == nil))
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[30, 30] == .red)
+            #expect(pixels[60, 60] == .blue)
+            #expect(pixels[110, 110] == .white)
+        }
+
+        @Test("A window an animation gives a NaN position or bounds is drawn", arguments: ["position.x", "bounds.origin.x", "bounds.size.width"])
+        func windowPresentedWithNaNIsDrawn(keyPath: String) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            window.addSubview(solidView(CGRect(x: 20, y: 20, width: 80, height: 80), .blue))
+            try await present(.nan, at: keyPath, of: window.layer)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[60, 60] == .blue)
+        }
+
+        @Test("A Metal layer with infinite bounds, which its model can have without an animation, doesn't stop the frame",
+              arguments: [CGSize(width: CGFloat.infinity, height: 80), CGSize(width: 80, height: CGFloat.infinity)])
+        func metalLayerWithInfiniteBoundsKeepsTheFrame(size: CGSize) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let metal = MetalView(frame: CGRect(x: 20, y: 20, width: 80, height: 80))
+            window.addSubview(metal)
+            window.addSubview(solidView(CGRect(x: 20, y: 160, width: 80, height: 80), .blue))
+            metal.layer.bounds.size = size
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[60, 200] == .blue)
+        }
+
+        @Test("A Metal layer an animation gives NaN or infinite bounds draws its placeholder where its model is", arguments: [.nan, .infinity] as [CGFloat])
+        func metalLayerPresentedWithNonFiniteBoundsDrawsPlaceholder(width: CGFloat) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let metal = MetalView(frame: CGRect(x: 20, y: 20, width: 80, height: 80))
+            window.addSubview(metal)
+            try await present(width, at: "bounds.size.width", of: metal.layer)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels.count(in: metal.frame) { $0 != .white } == 80 * 80)
+        }
+
+        @Test("A mask layer an animation gives a NaN position masks from where its model is")
+        func maskLayerPresentedWithNaNMasksFromItsModel() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let masked = solidView(CGRect(x: 20, y: 20, width: 80, height: 80), .red)
+            let mask = CALayer()
+            mask.frame = CGRect(x: 0, y: 0, width: 40, height: 80)
+            mask.backgroundColor = UIColor.black.cgColor
+            masked.layer.mask = mask
+            window.addSubview(masked)
+            try await present(.nan, at: "position.x", of: mask)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[40, 60] == .red)
+            #expect(pixels[80, 60] == .white)
+        }
+
+        @Test("A NaN layer under a geometry-flipped parent, where masks are placed by asking Core Animation, keeps the masks in place")
+        func layerPresentedWithNaNUnderFlippedParentKeepsMasks() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
+            fixture.window.addSubview(solidView(secret, .magenta))
+            let reporter = PostHogMaskReporterUIView(frame: secret)
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            let flipped = CALayer()
+            flipped.frame = fixture.window.bounds
+            flipped.isGeometryFlipped = true
+            let broken = CALayer()
+            broken.frame = CGRect(x: 0, y: 0, width: 0, height: 300)
+            flipped.addSublayer(broken)
+            fixture.window.layer.addSublayer(flipped)
+            try await present(.nan, at: "position.x", of: broken)
+
+            let pixels = try await expectFullyMasked(capture(fixture))
+            #expect(pixels.count(in: secret, where: Self.isBlack) == 80 * 80)
+        }
+
+        @Test("A masked view inside a layer an animation gives a NaN position, or given one itself, is masked where it's drawn",
+              arguments: [false, true], [1, 3] as [CGFloat])
+        func maskedTextPresentedWithNaNIsMasked(onLabel: Bool, scale: CGFloat) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let container = solidView(CGRect(x: 10, y: 10, width: 160, height: 160), .white)
+            let label = UILabel(frame: CGRect(x: 10, y: 10, width: 140, height: 60))
+            label.font = .systemFont(ofSize: 40, weight: .black)
+            label.text = "Secret"
+            label.textColor = .magenta
+            container.addSubview(label)
+            fixture.window.addSubview(container)
+            try await present(.nan, at: "position.x", of: onLabel ? label.layer : container.layer)
+
+            PostHogInlineMask.textColorForTesting = .blue
+            defer { PostHogInlineMask.textColorForTesting = nil }
+            let pixels = try await Pixels(capture(fixture, scale: scale).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+        }
+
+        @Test("A view or postHogMask extent that masks content beside it still masks it when an animation gives it a NaN position or bounds",
+              arguments: ["ph-no-capture", "postHogMask"], ["position.x", "position.y", "bounds.origin.x", "bounds.origin.y", "bounds.size.width", "bounds.size.height"])
+        func maskBesideItsContentPresentedWithNaNStillMasks(kind: String, keyPath: String) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
+            fixture.window.addSubview(solidView(secret, .magenta))
+            let mask = kind == "postHogMask" ? PostHogMaskReporterUIView(frame: secret) : noCaptureView(secret, color: .clear)
+            fixture.window.addSubview(mask)
+            defer { mask.removeFromSuperview() }
+            try await present(.nan, at: keyPath, of: mask.layer)
+
+            for scale in [1, 3] as [CGFloat] {
+                let pixels = try await Pixels(capture(fixture, scale: scale).image)
+                #expect(pixels.count(where: Self.isMagenta) == 0, "scale \(scale)")
+                #expect(pixels[Int(180 * scale), Int(280 * scale)] == .white, "scale \(scale): masked more than the view covers")
+            }
+            let (image, rects, _) = try settledCapture(fixture.window, band: .motion)
+            try expectMagentaMasked(image, rects)
+        }
+
+        @Test("A portal an animation gives a NaN position draws its source on itself, and not where the source sits", arguments: ["position.x", "position.y", "bounds.origin.x", "bounds.origin.y", "bounds.size.width", "bounds.size.height"])
+        func portalPresentedWithNaNStillHidesItsSource(keyPath: String) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let source = solidView(CGRect(x: 20, y: 20, width: 120, height: 60), .magenta)
+            window.addSubview(source)
+            let portal = try makeLensPortal(showing: source, frame: CGRect(x: 40, y: 180, width: 120, height: 60))
+            window.layer.addSublayer(portal)
+            try await present(.nan, at: keyPath, of: portal)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels.count(in: source.frame, where: Self.isMagenta) == 0)
+            #expect(pixels.count(in: portal.frame, where: Self.isMagenta) > 0)
+        }
+
+        @Test("A full-window cover an animation gives a NaN position or bounds still covers what's behind it", arguments: ["position.x", "position.y", "bounds.origin.x", "bounds.origin.y", "bounds.size.width", "bounds.size.height"])
+        func coverPresentedWithNaNStillCovers(keyPath: String) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let presenter = CoveredController()
+            window.rootViewController = presenter
+            defer { window.rootViewController = nil }
+            presenter.view = solidView(window.bounds, .magenta)
+            let cover = UIViewController()
+            cover.view = solidView(window.bounds, .white)
+            presenter.cover = cover
+            window.addSubview(cover.view)
+            window.layoutIfNeeded()
+            try await present(.nan, at: keyPath, of: cover.view.layer)
+
+            try await expectNoUnmaskedMagenta(window, mirror: mirror, expect: .hidden)
+        }
+
+        @Test("A layer a finite animation moves is drawn where the animation presents it", arguments: ["held", nil])
+        func layerPresentedWithFinitePositionIsDrawn(key: String?) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let moving = solidView(CGRect(x: 20, y: 20, width: 40, height: 40), .blue)
+            window.addSubview(moving)
+            try await present(140, at: "position.x", of: moving.layer, forKey: key)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[140, 40] == .blue)
+            #expect(pixels[40, 40] == .white)
+        }
+
         // MARK: - Layer candidates from the mirror walk
 
         /// A layer of the class SwiftUI draws `Text` into on iOS 26, taken out of a hosting view: the class can't be

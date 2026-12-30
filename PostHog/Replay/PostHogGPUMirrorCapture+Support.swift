@@ -300,7 +300,14 @@
 
         /// The presentation copy when `isPresentationSafe` allows one, else the model layer.
         static func presented(_ layer: CALayer) -> CALayer {
-            (isPresentationSafe(type(of: layer)) ? layer.presentation() : nil) ?? layer
+            isPresentationSafe(type(of: layer)) ? finitePresentation(of: layer) : layer
+        }
+
+        /// The presentation copy, or the model layer when there's none or an animation gave it a position or bounds that
+        /// aren't finite: a CALayer throws when a NaN is set on it. The model's can't be NaN for the same reason.
+        static func finitePresentation(of layer: CALayer) -> CALayer {
+            guard let presentation = layer.presentation(), presentation.position.isFinite, presentation.bounds.isFinite else { return layer }
+            return presentation
         }
 
         /// `presentation()` instantiates the layer's class through `initWithLayer:`; a Swift subclass that doesn't
@@ -334,6 +341,8 @@
         /// Grey with stripes and a label, so it isn't mistaken for a privacy mask. At most `maxPlaceholderPixels` on its
         /// longer side, keeping the layer's aspect ratio; stripes and label are sized to that bitmap.
         func placeholder(size layerSize: CGSize, scale: CGFloat) -> CGImage? {
+            // Model bounds can be infinite.
+            guard layerSize.width.isFinite, layerSize.height.isFinite else { return nil }
             let longest = max(layerSize.width, layerSize.height) * scale
             let fit = longest > Self.maxPlaceholderPixels ? Self.maxPlaceholderPixels / longest : 1
             let size = CGSize(width: layerSize.width * fit, height: layerSize.height * fit)

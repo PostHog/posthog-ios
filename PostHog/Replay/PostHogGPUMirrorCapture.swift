@@ -504,7 +504,7 @@
                 return nil
             }
             let animating = info.presentationSafe && source.animationKeys() != nil
-            let geometry = animating ? (source.presentation() ?? source) : source
+            let geometry = animating ? Self.finitePresentation(of: source) : source
             if source.isHidden || geometry.isHidden || geometry.opacity == 0 {
                 walk.culled.insert(ObjectIdentifier(source))
                 walk.noteUnwalked(source)
@@ -532,7 +532,7 @@
                 // Its own sublayers aren't walked, and its mask only when the portal is drawn.
                 walk.noteUnwalked(source)
                 walk.candidates.recordUnwalked(source, scope: candidateScope)
-                let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
+                let presentation = (animating || !info.presentationSafe) ? geometry : Self.finitePresentation(of: source)
                 return mirrorPortal(source, presentation: presentation, info: info, walk: &walk)
             }
 
@@ -546,7 +546,7 @@
                 return nil
             }
 
-            let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
+            let presentation = (animating || !info.presentationSafe) ? geometry : Self.finitePresentation(of: source)
             let placement = toWindow.map { PostHogInlineMask.Placement(toWindow: $0, hasPlainSublayers: childSpace.isKnown) }
             let presentationGeometry = (presentation === geometry ? placedGeometry : nil) ?? Geometry.read(presentation)
             let copy = makeCopy(of: source, presentation: presentation, geometry: presentationGeometry, info: info, placement: placement, walk: &walk)

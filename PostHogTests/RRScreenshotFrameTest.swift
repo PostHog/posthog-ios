@@ -102,6 +102,25 @@ struct RRScreenshotFrameTest {
                 }
             }
 
+            @Test("masks the whole image for a rect that isn't finite, or that scaling to pixels overflows",
+                  arguments: [CGRect(x: -CGFloat.greatestFiniteMagnitude / 2, y: -CGFloat.greatestFiniteMagnitude / 2,
+                                     width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+                              CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 100), CGRect(x: CGFloat.nan, y: 0, width: 100, height: 100)])
+            func masksEverythingForUnboundedRect(rect: CGRect) throws {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 3
+                let white = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100), format: format).image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+                }
+
+                let masked = try #require(RRScreenshotFrame.maskImage(white, maskableWidgets: [rect], pixelScale: 3))
+
+                for point in [CGPoint(x: 0, y: 0), CGPoint(x: 299, y: 0), CGPoint(x: 150, y: 150), CGPoint(x: 299, y: 299)] {
+                    #expect(Self.red(of: masked, at: point) == 0, "\(point) is not masked")
+                }
+            }
+
             /// Red channel of the pixel at `point`, read by drawing the image into a 1x1 bitmap.
             private static func red(of image: UIImage, at point: CGPoint) -> UInt8? {
                 guard let cgImage = image.cgImage else { return nil }

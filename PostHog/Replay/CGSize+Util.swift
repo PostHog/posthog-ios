@@ -18,10 +18,11 @@
     }
 
     extension CGPoint {
-        var isFinite: Bool { x.isFinite && y.isFinite }
+        var isNaN: Bool { x.isNaN || y.isNaN }
     }
 
     extension CGRect {
-        var isFinite: Bool { origin.isFinite && size.width.isFinite && size.height.isFinite }
+        var isNaN: Bool { origin.isNaN || size.width.isNaN || size.height.isNaN }
+        var isFinite: Bool { origin.x.isFinite && origin.y.isFinite && size.width.isFinite && size.height.isFinite }
     }
 #endif

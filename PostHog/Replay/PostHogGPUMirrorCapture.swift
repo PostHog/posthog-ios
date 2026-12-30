@@ -104,6 +104,10 @@
             /// The root's `containsAppDefinedLayer`: true once a layer the walk visits, or one under a layer or mask it
             /// doesn't walk, has an app-defined class.
             var containsAppDefinedLayer = false
+            /// Whether a `ph-no-capture` view or a `postHogMask()` is drawn where a model puts it because its presentation,
+            /// or that of a layer above it, has no place. Either can mask content beside it, which may be presented
+            /// elsewhere, so the whole frame is masked.
+            var hasUnplacedMask = false
 
             /// `layer` and everything under it, which the walk doesn't visit.
             mutating func noteUnwalked(_ layer: CALayer) {
@@ -504,12 +508,13 @@
                 return nil
             }
             let animating = info.presentationSafe && source.animationKeys() != nil
-            let geometry = animating ? Self.finitePresentation(of: source) : source
-            if source.isHidden || geometry.isHidden || geometry.opacity == 0 {
+            let shown = animating ? (source.presentation() ?? source) : source
+            if source.isHidden || shown.isHidden || shown.opacity == 0 {
                 walk.culled.insert(ObjectIdentifier(source))
                 walk.noteUnwalked(source)
                 return nil
             }
+            let geometry = animating ? Self.placed(shown, of: source, walk: &walk) : source
 
             var ownVisible = true
             var placedGeometry: Geometry?
@@ -532,7 +537,7 @@
                 // Its own sublayers aren't walked, and its mask only when the portal is drawn.
                 walk.noteUnwalked(source)
                 walk.candidates.recordUnwalked(source, scope: candidateScope)
-                let presentation = (animating || !info.presentationSafe) ? geometry : Self.finitePresentation(of: source)
+                let presentation = (animating || !info.presentationSafe) ? geometry : Self.placed(source.presentation() ?? source, of: source, walk: &walk)
                 return mirrorPortal(source, presentation: presentation, info: info, walk: &walk)
             }
 
@@ -546,7 +551,7 @@
                 return nil
             }
 
-            let presentation = (animating || !info.presentationSafe) ? geometry : Self.finitePresentation(of: source)
+            let presentation = (animating || !info.presentationSafe) ? geometry : Self.placed(source.presentation() ?? source, of: source, walk: &walk)
             let placement = toWindow.map { PostHogInlineMask.Placement(toWindow: $0, hasPlainSublayers: childSpace.isKnown) }
             let presentationGeometry = (presentation === geometry ? placedGeometry : nil) ?? Geometry.read(presentation)
             let copy = makeCopy(of: source, presentation: presentation, geometry: presentationGeometry, info: info, placement: placement, walk: &walk)

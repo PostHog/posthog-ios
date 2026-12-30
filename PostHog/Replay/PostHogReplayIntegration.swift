@@ -3669,8 +3669,9 @@
                     mirror.inlineMask.noteScreen(UIViewController.ph_topViewController(base: window.rootViewController) ?? window)
                 }
                 let remaining = mirror.maskInline(regions, in: frame, usesPresentedBudget: isKeyLayer, tag: inlineMaskTag(view:layer:))
-                let remainingRects = remaining.map(\.rect)
-                let maskRects = collectMaskRects ? regions.map(\.rect) : []
+                let wholeFrame = frame.hasUnplacedMask ? [window.bounds] : nil
+                let remainingRects = wholeFrame ?? remaining.map(\.rect)
+                let maskRects = collectMaskRects ? wholeFrame ?? regions.map(\.rect) : []
                 frame.freeze()
                 let wireframe = createBasicWireframe(window, maskingGeneration: maskingGeneration)
                 wireframe.type = "screenshot"
@@ -3797,7 +3798,7 @@
                 guard let regions else {
                     return .skip
                 }
-                return leftOutCover(of: frame, in: window) ? .fallback : .rects(regions.map(\.rect))
+                return leftOutCover(of: frame, in: window) ? .fallback : .rects(frame.hasUnplacedMask ? [window.bounds] : regions.map(\.rect))
             }
 
             /// Whether the mirror left out the full-window cover, or a presented view that may be one, or an ancestor.

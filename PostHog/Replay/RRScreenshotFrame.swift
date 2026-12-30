@@ -110,6 +110,7 @@ class RRScreenshotFrame {
                         guard !rect.isEmpty else { continue }
                         let covered = toNative.map { rect.applying($0).integral.applying($0.inverted()) } ?? rect
                         UIRectFill(covered.applying(toPixels).integral.applying(toPoints))
+                        if rect == bounds { break }
                     }
                 }
         }

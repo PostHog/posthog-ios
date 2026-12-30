@@ -44,6 +44,8 @@
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window layer's `containsAppDefinedLayer` when the walk ran.
             let containsAppDefinedLayer: Bool
+            /// See `Walk.hasUnplacedMask`.
+            let hasUnplacedMask: Bool
             /// nil when `build` had no `maskableLayerClass`. It and `viewRecords`, the views the walk met, hold live layers
             /// and views, so they're let go on main, by `releaseMaskWalkRecords`, `freeze` or `release`.
             private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
@@ -73,6 +75,7 @@
                 }
                 copies = walk.copies
                 containsAppDefinedLayer = walk.containsAppDefinedLayer
+                hasUnplacedMask = walk.hasUnplacedMask
                 layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
                 viewRecords = walk.candidates.views
             }
@@ -298,16 +301,36 @@
             return chain
         }
 
-        /// The presentation copy when `isPresentationSafe` allows one, else the model layer.
+        /// The presentation copy when `isPresentationSafe` allows one and it has a place, else the model layer.
         static func presented(_ layer: CALayer) -> CALayer {
-            isPresentationSafe(type(of: layer)) ? finitePresentation(of: layer) : layer
+            guard isPresentationSafe(type(of: layer)), let presentation = layer.presentation(), hasPlace(presentation) else { return layer }
+            return presentation
         }
 
-        /// The presentation copy, or the model layer when there's none or an animation gave it a position or bounds that
-        /// aren't finite: a CALayer throws when a NaN is set on it. The model's can't be NaN for the same reason.
-        static func finitePresentation(of layer: CALayer) -> CALayer {
-            guard let presentation = layer.presentation(), presentation.position.isFinite, presentation.bounds.isFinite else { return layer }
-            return presentation
+        /// False when an animation gave a presentation a NaN position or bounds. A copy made from it would throw, as a CALayer
+        /// does when either is set to NaN, so a model always has a place.
+        private static func hasPlace(_ layer: CALayer) -> Bool {
+            !layer.position.isNaN && !layer.bounds.isNaN
+        }
+
+        /// What the walk copies `source` from: `presentation`, or its model while that has no place.
+        static func placed(_ presentation: CALayer, of source: CALayer, walk: inout Walk) -> CALayer {
+            guard !hasPlace(presentation) else { return presentation }
+            // Everything in the window moves with its own layer, masks included.
+            if !walk.hasUnplacedMask, source !== walk.root { walk.hasUnplacedMask = holdsMaskingView(source) }
+            return source
+        }
+
+        /// Whether `layer` or one under it is a shown `ph-no-capture` view's or `postHogMask()`'s.
+        private static func holdsMaskingView(_ layer: CALayer) -> Bool {
+            guard !layer.isHidden else { return false }
+            if let view = layer.delegate as? UIView {
+                guard view.hasRenderedOpacity else { return false }
+                if view.isNoCapture() && !view.isNoMask() || (view as? PostHogMaskReporterUIView)?.isMaskingEnabled == true { return true }
+            }
+            var holds = false
+            layer.forEachSublayer { holds = holds || holdsMaskingView($0) }
+            return holds
         }
 
         /// `presentation()` instantiates the layer's class through `initWithLayer:`; a Swift subclass that doesn't
@@ -341,7 +364,7 @@
         /// Grey with stripes and a label, so it isn't mistaken for a privacy mask. At most `maxPlaceholderPixels` on its
         /// longer side, keeping the layer's aspect ratio; stripes and label are sized to that bitmap.
         func placeholder(size layerSize: CGSize, scale: CGFloat) -> CGImage? {
-            // Model bounds can be infinite.
+            // A layer's bounds can be infinite, with or without an animation.
             guard layerSize.width.isFinite, layerSize.height.isFinite else { return nil }
             let longest = max(layerSize.width, layerSize.height) * scale
             let fit = longest > Self.maxPlaceholderPixels ? Self.maxPlaceholderPixels / longest : 1

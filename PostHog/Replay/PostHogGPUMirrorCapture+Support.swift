@@ -301,19 +301,21 @@
             return chain
         }
 
-        /// The presentation copy when `isPresentationSafe` allows one and it has a place, else the model layer.
+        /// The presentation copy when `isPresentationSafe` allows one, else the model layer.
         static func presented(_ layer: CALayer) -> CALayer {
-            guard isPresentationSafe(type(of: layer)), let presentation = layer.presentation(), hasPlace(presentation) else { return layer }
+            guard isPresentationSafe(type(of: layer)), let presentation = layer.presentation() else { return layer }
             return presentation
         }
 
-        /// False when an animation gave a presentation a NaN position or bounds. A copy made from it would throw, as a CALayer
+        /// False when an animation gave a presentation a NaN position or bounds. A copy given either would throw, as a CALayer
         /// does when either is set to NaN, so a model always has a place.
         private static func hasPlace(_ layer: CALayer) -> Bool {
             !layer.position.isNaN && !layer.bounds.isNaN
         }
 
-        /// What the walk copies `source` from: `presentation`, or its model while that has no place.
+        /// The layer the walk reads the `Geometry` of `source` from: `presentation`, or its model while that has no place.
+        /// Whole, since a cover drawn at its model's position but its presented scale would show what it hides. Everything
+        /// else is read from `presentation`, so a layer fading out isn't drawn opaque.
         static func placed(_ presentation: CALayer, of source: CALayer, walk: inout Walk) -> CALayer {
             guard !hasPlace(presentation) else { return presentation }
             // Everything in the window moves with its own layer, masks included.

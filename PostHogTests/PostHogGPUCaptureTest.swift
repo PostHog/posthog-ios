@@ -621,18 +621,44 @@
             #expect(pixels[110, 110] == .white)
         }
 
-        @Test("A layer presented transparent isn't drawn from its opaque model when it's also given a NaN position")
-        func transparentLayerPresentedWithNaNStaysHidden() async throws {
+        @Test("A layer given a NaN position is drawn at the opacity it's presented at, not its model's",
+              arguments: [(model: 1, presented: 0, key: "opacity"), (model: 1, presented: 0, key: nil), (model: 0, presented: 1, key: "opacity")]
+              as [(model: Float, presented: CGFloat, key: String?)])
+        func layerPresentedWithNaNKeepsItsPresentedOpacity(model: Float, presented: CGFloat, key: String?) async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
             await prewarm(mirror, for: window)
             let broken = solidView(CGRect(x: 20, y: 20, width: 80, height: 80), .red)
             window.addSubview(broken)
-            try await present(0, at: "opacity", of: broken.layer, forKey: "opacity")
-            try await present(.nan, at: "position.x", of: broken.layer)
+            broken.layer.opacity = model
+            try await present(presented, at: "opacity", of: broken.layer, forKey: key)
+            try await present(.nan, at: "position.x", of: broken.layer, forKey: key == nil ? nil : "position")
 
             let pixels = try await Pixels(render(window, with: mirror).0)
-            #expect(pixels[60, 60] == .white)
+            #expect(pixels[60, 60] == (presented == 0 ? .white : .red))
+        }
+
+        @Test("A layer given a NaN position or bounds takes its geometry from its model, and its color from what's presented",
+              arguments: ["position.x", "bounds.size.width"], ["held", nil])
+        func layerPresentedWithNaNKeepsItsPresentedStyle(keyPath: String, key: String?) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let broken = solidView(CGRect(x: 20, y: 20, width: 80, height: 80), .red)
+            broken.layer.cornerRadius = .nan
+            window.addSubview(broken)
+            let recolor = CABasicAnimation(keyPath: "backgroundColor")
+            recolor.fromValue = UIColor.blue.cgColor
+            recolor.toValue = UIColor.blue.cgColor
+            recolor.duration = 1000
+            broken.layer.add(recolor, forKey: key == nil ? nil : "color")
+            try await present(0.5, at: "transform.scale", of: broken.layer, forKey: key == nil ? nil : "scale")
+            try await present(.nan, at: keyPath, of: broken.layer, forKey: key)
+
+            let pixels = try await Pixels(render(window, with: mirror).0)
+            #expect(pixels[60, 60] == .blue)
+            #expect(pixels[60, 24] == .blue, "at the model's scale")
+            #expect(pixels[24, 24] == .white, "a NaN corner radius rounds the model's bounds")
         }
 
         @Test("A window an animation gives a NaN position or bounds is drawn", arguments: ["position.x", "bounds.origin.x", "bounds.size.width"])
@@ -768,8 +794,8 @@
         }
 
         @Test("A NaN position masks the whole frame when it's on a layer above the masking view, and not when nothing it's on masks",
-              arguments: ["wrapper", "hidden", "transparent", "disabled", "window"])
-        func onlyShownMaskingViewsWithoutAPlaceMaskTheFrame(target: String) async throws {
+              arguments: ["wrapper", "mask", "hidden", "transparent", "disabled", "window"], ["held", nil])
+        func onlyShownMaskingViewsWithoutAPlaceMaskTheFrame(target: String, key: String?) async throws {
             let fixture = try await makeFixture()
             defer { fixture.close() }
             let window = fixture.window
@@ -783,7 +809,8 @@
             wrapper.addSubview(mask)
             window.addSubview(wrapper)
             defer { wrapper.removeFromSuperview() }
-            try await present(.nan, at: "position.x", of: target == "window" ? window.layer : target == "disabled" ? mask.layer : wrapper.layer)
+            let broken = target == "window" ? window.layer : ["mask", "disabled"].contains(target) ? mask.layer : wrapper.layer
+            try await present(.nan, at: "position.x", of: broken, forKey: key)
 
             let result = PostHogReplayIntegration().mirrorAndMask(window, mirror: fixture.mirror, scale: 1, collectMaskRects: true)
             guard case let .frozen(frame, wireframe, maskRects) = result else {
@@ -791,13 +818,31 @@
                 return
             }
             frame.release()
-            if target == "wrapper" {
+            if ["wrapper", "mask"].contains(target) {
                 #expect(wireframe.maskableWidgets == [window.bounds])
                 #expect(maskRects == [window.bounds])
             } else {
                 #expect(wireframe.maskableWidgets?.contains { !$0.isFinite || $0.contains(window.bounds) } != true)
                 #expect(maskRects != [window.bounds])
             }
+        }
+
+        @Test("A masking view in a window an animation gives a NaN position or bounds is masked where it's drawn, and nothing else is",
+              arguments: ["ph-no-capture", "postHogMask"], ["position.x", "bounds.origin.x", "bounds.size.width"])
+        func maskInWindowPresentedWithNaNMasksItsPlace(kind: String, keyPath: String) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
+            fixture.window.addSubview(solidView(secret, .magenta))
+            let mask = kind == "postHogMask" ? PostHogMaskReporterUIView(frame: secret) : noCaptureView(secret, color: .clear)
+            fixture.window.addSubview(mask)
+            defer { mask.removeFromSuperview() }
+            try await present(.nan, at: keyPath, of: fixture.window.layer)
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            #expect(pixels.count(in: secret, where: Self.isBlack) == 80 * 80)
+            #expect(pixels.count(where: Self.isBlack) < 100 * 100)
         }
 
         @Test("A portal an animation gives a NaN position draws its source on itself, and not where the source sits",
@@ -817,8 +862,9 @@
             #expect(pixels.count(in: portal.frame, where: Self.isMagenta) > 0)
         }
 
-        @Test("A full-window cover an animation gives a NaN position or bounds still covers what's behind it", arguments: ["position.x", "bounds.size.width"])
-        func coverPresentedWithNaNStillCovers(keyPath: String) async throws {
+        @Test("A full-window cover an animation gives a NaN position or bounds still covers what's behind it, also while it's scaled down",
+              arguments: ["position.x", "bounds.size.width"], [false, true])
+        func coverPresentedWithNaNStillCovers(keyPath: String, scaled: Bool) async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
             await prewarm(mirror, for: window)
@@ -831,6 +877,7 @@
             presenter.cover = cover
             window.addSubview(cover.view)
             window.layoutIfNeeded()
+            if scaled { try await present(0.5, at: "transform.scale", of: cover.view.layer, forKey: "scale") }
             try await present(.nan, at: keyPath, of: cover.view.layer)
 
             try await expectNoUnmaskedMagenta(window, mirror: mirror, expect: .hidden)

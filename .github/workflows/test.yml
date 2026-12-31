@@ -51,6 +51,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: make checkTestRegistration
 
+  release-scripts:
+    name: Test release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: node --test scripts/release-state.test.cjs
+
   # Package traits off: libwebp and PLCrashReporter are not linked, so the crash-reporting stub
   # and the trait-gated tests run.
   test-no-traits:

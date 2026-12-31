@@ -1,0 +1,9 @@
+[
+  {
+    "name": "posthog-ios",
+    "versionFile": "PostHog/PostHogVersion.swift",
+    "versionPattern": "postHogVersion = \"([^\"]+)\"",
+    "tagPrefix": "",
+    "changelog": "CHANGELOG.md"
+  }
+]

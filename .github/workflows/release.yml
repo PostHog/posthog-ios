@@ -9,6 +9,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an unfinished release on main (use only to abandon it)'
+        type: boolean
+        required: false
+        default: false
 
 # Concurrency control: only one release process can run at a time
 concurrency:
@@ -21,12 +27,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       has-changesets: ${{ steps.check.outputs.has-changesets }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+
+      - name: Check for an unfinished release
+        env:
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged && 'true' || '' }}
+        run: node scripts/release-state.cjs check-previous ${ALLOW_UNTAGGED:+--allow-untagged}
+
+      - name: Read the current version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Check for changesets
         id: check
@@ -44,8 +60,8 @@ jobs:
     name: Notify Slack - Approval Needed
     # version-bump's approval gate opens only after update-references finishes, so notify then, not before.
     # !cancelled() still notifies when update-references fails, since that job is best-effort.
-    needs: [check-changesets, update-references]
-    if: ${{ !cancelled() && needs.check-changesets.outputs.has-changesets == 'true' }}
+    needs: [check-changesets, build-candidate, update-references]
+    if: ${{ !cancelled() && needs.check-changesets.outputs.has-changesets == 'true' && needs.build-candidate.result == 'success' }}
     uses: PostHog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
     with:
       slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
@@ -73,6 +89,56 @@ jobs:
           path: thread-ts.txt
           retention-days: 30
           if-no-files-found: error
+
+  build-candidate:
+    name: Build release candidate
+    needs: check-changesets
+    if: needs.check-changesets.outputs.has-changesets == 'true'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: ./.github/actions/setup
+
+      - name: Apply the pending version
+        run: |
+          pnpm changeset version
+          ./scripts/bump-version.sh "$(node -p "require('./package.json').version")"
+
+      # SwiftPM releases are git tags, so tag the candidate locally and depend on that tag for iOS.
+      - name: Build the tagged package from a consumer package
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          git -c user.name=candidate -c user.email=candidate@localhost commit --quiet --all --message "Release candidate"
+          git tag --force "$VERSION"
+
+          CONSUMER=$(mktemp -d)
+          mkdir -p "$CONSUMER/Sources/Candidate"
+          echo "import PostHog" > "$CONSUMER/Sources/Candidate/Candidate.swift"
+          cat > "$CONSUMER/Package.swift" <<EOF
+          // swift-tools-version:6.2
+          import PackageDescription
+
+          let package = Package(
+              name: "Candidate",
+              platforms: [.iOS(.v15)],
+              dependencies: [.package(url: "file://$PWD", exact: "$VERSION")],
+              targets: [
+                  .target(name: "Candidate", dependencies: [
+                      .product(name: "PostHog", package: "$(basename "$PWD")"),
+                      .product(name: "PostHogAI", package: "$(basename "$PWD")"),
+                  ]),
+              ]
+          )
+          EOF
+          xcrun swift build --package-path "$CONSUMER" \
+            --triple arm64-apple-ios15.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)"
 
   update-references:
     name: Update SDK reference
@@ -122,10 +188,10 @@ jobs:
 
   version-bump:
     name: Bump version and publish release
-    needs: [check-changesets, notify-approval-needed, update-references]
+    needs: [check-changesets, build-candidate, notify-approval-needed, update-references]
     runs-on: ubuntu-latest
     # Use `always()` to ensure the job runs even if notify-approval-needed or update-references fails
-    if: always() && needs.check-changesets.outputs.has-changesets == 'true'
+    if: always() && needs.check-changesets.outputs.has-changesets == 'true' && needs.build-candidate.result == 'success'
     environment: 'Release' # Requires approval from a maintainer
     permissions:
       contents: read
@@ -157,8 +223,31 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup
 
+      # A failed attempt of this run may have already committed the version bump. Finish that version
+      # instead of applying changesets merged since.
+      - name: Check for an earlier version bump
+        id: earlier-bump
+        env:
+          PREVIOUS_VERSION: ${{ needs.check-changesets.outputs.version }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$VERSION" = "$PREVIOUS_VERSION" ]; then
+            exit 0
+          fi
+          COMMIT=$(git log -1 --format=%H -S"\"version\": \"$VERSION\"" -- package.json)
+          echo "Finishing $VERSION from ${COMMIT:?No commit found for $VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check for an unfinished release
+        if: steps.earlier-bump.outputs.commit == ''
+        env:
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged && 'true' || '' }}
+        run: node scripts/release-state.cjs check-previous ${ALLOW_UNTAGGED:+--allow-untagged} --state "$RUNNER_TEMP/unfinished.json"
+
       - name: Apply changesets and update version
         id: apply-changesets
+        if: steps.earlier-bump.outputs.commit == ''
         run: |
           pnpm changeset version
           NEW_VERSION=$(node -p "require('./package.json').version")
@@ -166,13 +255,19 @@ jobs:
           echo "New version: $NEW_VERSION"
 
       - name: Sync version to Swift files
+        if: steps.earlier-bump.outputs.commit == ''
         env:
           NEW_VERSION: ${{ steps.apply-changesets.outputs.new-version }}
         run: ./scripts/bump-version.sh "$NEW_VERSION"
 
+      - name: Check that abandoned versions were bumped
+        if: steps.earlier-bump.outputs.commit == ''
+        run: node scripts/release-state.cjs check-abandoned --state "$RUNNER_TEMP/unfinished.json"
+
       # Best-effort: a missing artifact (update-references failed or was skipped) only skips the reference update.
       - name: Download the SDK reference
         id: reference
+        if: steps.earlier-bump.outputs.commit == ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -185,6 +280,7 @@ jobs:
 
       - name: Check for version bump changes
         id: check-changes
+        if: steps.earlier-bump.outputs.commit == ''
         run: |
           if [ -z "$(git status --porcelain)" ]; then
             echo "No changes to commit"
@@ -213,16 +309,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
 
+      - name: Select the release commit
+        id: target
+        if: steps.earlier-bump.outputs.commit != '' || steps.commit-version-bump.outputs.commit-hash != ''
+        env:
+          VERSION: ${{ steps.earlier-bump.outputs.version || steps.apply-changesets.outputs.new-version }}
+          COMMIT: ${{ steps.earlier-bump.outputs.commit || steps.commit-version-bump.outputs.commit-hash }}
+        run: |
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
       - name: Tag and push to GitHub
         id: tag
-        if: steps.check-changes.outputs.committed == 'true'
+        if: steps.target.outputs.commit != ''
         env:
           GH_TOKEN: ${{ steps.releaser.outputs.token }}
-          RELEASE_VERSION: ${{ steps.apply-changesets.outputs.new-version }}
-          RELEASE_COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+          RELEASE_VERSION: ${{ steps.target.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.target.outputs.commit }}
         run: |
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_VERSION"; then
+            echo "Tag $RELEASE_VERSION already exists"
+            exit 0
+          fi
           # ghcommit creates the commit remotely. main may have advanced since then.
-          git fetch --no-tags origin "${RELEASE_COMMIT:?Missing version bump commit}"
+          git fetch --no-tags origin "$RELEASE_COMMIT"
           git tag -a "$RELEASE_VERSION" "$RELEASE_COMMIT" -m "$RELEASE_VERSION"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$RELEASE_VERSION"
 
@@ -231,11 +341,14 @@ jobs:
         if: steps.tag.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.releaser.outputs.token }}
-          RELEASE_VERSION: ${{ steps.apply-changesets.outputs.new-version }}
-          RELEASE_COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+          RELEASE_VERSION: ${{ steps.target.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.target.outputs.commit }}
         run: |
-          git show "$RELEASE_COMMIT:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
-          LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '/^## Next$/{next} /^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' "$RUNNER_TEMP/CHANGELOG.md")
+          if gh release view "$RELEASE_VERSION" --json url --jq .url; then
+            echo "GitHub release $RELEASE_VERSION already exists"
+            exit 0
+          fi
+          NOTES=$(node scripts/release-state.cjs notes --package posthog-ios --version "$RELEASE_VERSION")
           gh api \
             --method POST \
             -H "Accept: application/vnd.github+json" \
@@ -244,7 +357,7 @@ jobs:
             -f tag_name="$RELEASE_VERSION" \
             -f target_commitish="$RELEASE_COMMIT" \
             -f name="$RELEASE_VERSION" \
-            -f body="$LAST_CHANGELOG_ENTRY" \
+            -f body="$NOTES" \
             -F draft=false \
             -F prerelease=false \
             -F generate_release_notes=false
@@ -265,11 +378,11 @@ jobs:
               "sdk": "posthog-ios",
               "jobName": "version-bump",
               "packageName": "posthog-ios",
-              "packageVersion": "${{ steps.apply-changesets.outputs.new-version || 'unknown' }}",
+              "packageVersion": "${{ steps.target.outputs.version || steps.apply-changesets.outputs.new-version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Release workflow failed for posthog-ios@${{ steps.apply-changesets.outputs.new-version }} :rotating_light:",
+              "alertText": ":rotating_light: Release workflow failed for posthog-ios@${{ steps.target.outputs.version || steps.apply-changesets.outputs.new-version }} :rotating_light:",
               "alertContext": "${{ steps.tag.outcome == 'success' && 'SwiftPM tag published, but GitHub release creation failed.' ||
-                steps.commit-version-bump.outcome == 'success' && 'Version bump landed on main; check the tag and GitHub release before retrying.' ||
+                steps.target.outputs.commit != '' && 'Version bump landed on main; check the tag and GitHub release before retrying.' ||
                 'The version bump failed.' }}"
             }
 

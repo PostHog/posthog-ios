@@ -126,7 +126,7 @@ enum PostHogApiTests {
 
             try requireEndpoint(server.flagsRequests.last, host: host, path: "flags")
             let url = try #require(server.flagsRequests.last?.url)
-            #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "v", value: "2")])
+            #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "v", value: "4")])
             #expect(try #require(resp)["errorsWhileComputingFlags"] as? Bool == false)
         }
 

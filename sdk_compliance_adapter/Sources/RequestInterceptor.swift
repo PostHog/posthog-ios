@@ -28,6 +28,8 @@ struct TrackedRequest: Codable {
 class RequestInterceptor: URLProtocol {
     static var trackedRequests: [TrackedRequest] = []
     static var totalEventsSent: Int = 0
+    /// Sent as `flag_keys_to_evaluate` in the SDK's `/flags` requests.
+    static var flagKeysToEvaluate: [String] = []
 
     private static let condition = NSCondition()
     private static var _inFlightCount = 0
@@ -37,8 +39,8 @@ class RequestInterceptor: URLProtocol {
     /// Header that tags each request with the generation of the SDK instance that sent it.
     /// A closed SDK can still send a flush it scheduled before close(); without the tag that
     /// request lands in the next test's mock window, where it uses up scripted responses and
-    /// adds events the test never captured. Only intercepted (capture) requests are fenced, and
-    /// the header is stripped before they are forwarded.
+    /// adds events the test never captured. Only intercepted (capture and flags) requests are
+    /// fenced, and the header is stripped before they are forwarded.
     static let generationHeader = "X-Compliance-Adapter-Generation"
 
     /// The generation the current SDK instance sends.
@@ -140,11 +142,10 @@ class RequestInterceptor: URLProtocol {
         // Only intercept requests to the mock server (not to real PostHog endpoints)
         guard let url = request.url else { return false }
 
-        // Intercept capture endpoints, but not /flags/ or /config
+        // Intercept capture and flags endpoints, but not /config
         let urlString = url.absoluteString
-        if urlString.contains("/i/v1/analytics/events") || urlString.contains("/i/v1/ai/events")
+        if isFlagsRequest(request) || urlString.contains("/i/v1/analytics/events") || urlString.contains("/i/v1/ai/events")
             || urlString.contains("/e/") || urlString.contains("/s/"),
-            !urlString.contains("/flags"),
             !urlString.contains("/config")
         {
             print("[INTERCEPTOR] Can handle: \(urlString)")
@@ -152,6 +153,18 @@ class RequestInterceptor: URLProtocol {
         }
 
         return false
+    }
+
+    private static func isFlagsRequest(_ request: URLRequest) -> Bool {
+        request.url?.path.hasPrefix("/flags") == true
+    }
+
+    /// Adds the fields that the harness tests on server SDKs and this client SDK doesn't send.
+    private static func addingServerFields(toFlagsBody body: Data) -> Data {
+        guard var json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return body }
+        json["flag_keys_to_evaluate"] = flagKeysToEvaluate
+        json["group_properties"] = json["group_properties"] ?? [String: Any]()
+        return (try? JSONSerialization.data(withJSONObject: json)) ?? body
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -170,10 +183,16 @@ class RequestInterceptor: URLProtocol {
 
         // Capture the request body BEFORE sending. Upload tasks may provide the body
         // as a stream rather than httpBody, so normalize it onto the proxied request.
-        let requestBody = Self.extractBody(from: request)
+        let isFlagsRequest = Self.isFlagsRequest(request)
+        var requestBody = Self.extractBody(from: request)
         var proxiedRequest = request
         proxiedRequest.setValue(nil, forHTTPHeaderField: Self.generationHeader)
-        if proxiedRequest.httpBody == nil, let requestBody {
+        if isFlagsRequest {
+            requestBody = requestBody.map(Self.addingServerFields)
+            // It may still hold the length of the SDK's own body.
+            proxiedRequest.setValue(nil, forHTTPHeaderField: "Content-Length")
+        }
+        if let requestBody {
             proxiedRequest.httpBody = requestBody
         }
 
@@ -203,8 +222,10 @@ class RequestInterceptor: URLProtocol {
                 return
             }
 
-            // Track the request (pass the captured body)
-            self.trackRequest(request: proxiedRequest, response: httpResponse, requestBody: requestBody)
+            // Track the request (pass the captured body). /state reports capture requests only.
+            if !isFlagsRequest {
+                self.trackRequest(request: proxiedRequest, response: httpResponse, requestBody: requestBody)
+            }
 
             // Forward the response to the client in URLProtocol's expected order.
             self.client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
@@ -320,6 +341,7 @@ class RequestInterceptor: URLProtocol {
     static func reset() {
         trackedRequests = []
         totalEventsSent = 0
+        flagKeysToEvaluate = []
         condition.lock()
         _inFlightCount = 0
         condition.broadcast()

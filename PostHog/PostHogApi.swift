@@ -660,7 +660,7 @@ class PostHogApi {
     ) {
         let url = getEndpointURL(
             "/flags",
-            queryItems: URLQueryItem(name: "v", value: "2"),
+            queryItems: URLQueryItem(name: "v", value: "4"),
             relativeTo: config.host
         )
 

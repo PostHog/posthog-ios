@@ -1968,7 +1968,9 @@ enum PostHogFeatureFlagsTest {
             #expect(event != nil)
             #expect(event?.properties["$used_bootstrap_value"] as? Bool == true)
             #expect(event?.properties["$feature_flag_bootstrapped_response"] as? Bool == true)
-            #expect(event?.properties["$feature_flag_bootstrapped_payload"] as? [String: String] == ["color": "blue"])
+            #expect(event?.properties["$feature_flag_bootstrapped_payload"] == nil)
+            #expect(event?.properties["$feature_flag_payload"] == nil)
+            #expect(sut.getFeatureFlagResult("beta-ui", sendFeatureFlagEvent: false)?.payload as? [String: String] == ["color": "blue"])
 
             sut.close()
         }

@@ -1063,19 +1063,17 @@ class PostHogRemoteConfig {
     /// Bootstrap enrichment for a single `$feature_flag_called` event.
     struct BootstrapCallMetadata {
         let response: Any
-        let payload: Any?
         let usedBootstrapValue: Bool
     }
 
-    /// The bootstrap enrichment for a `$feature_flag_called` event (response, payload, and whether the
+    /// The bootstrap enrichment for a `$feature_flag_called` event (response and whether the
     /// bootstrapped value is still in use), read in a single `featureFlagsLock` acquisition so a
-    /// concurrent `reset()` can't tear the three reads apart. `nil` when `key` was not bootstrapped.
+    /// concurrent `reset()` can't tear the two reads apart. `nil` when `key` was not bootstrapped.
     func getBootstrapCallMetadata(_ key: String) -> BootstrapCallMetadata? {
         featureFlagsLock.withLock {
             guard let response = bootstrappedFlags[key] else { return nil }
             return BootstrapCallMetadata(
                 response: response,
-                payload: bootstrappedPayloads[key],
                 usedBootstrapValue: !flagsLoadedFromRemote
             )
         }

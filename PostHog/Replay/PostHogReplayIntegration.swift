@@ -3803,7 +3803,7 @@
 
             /// Whether the mirror left out the full-window cover, or a presented view that may be one, or an ancestor.
             private func leftOutCover(of frame: PostHogGPUMirrorCapture.Frame, in window: UIWindow) -> Bool {
-                if let cover = PostHogPresentationCover.frontmostFullWindowCover(in: window)?.layer,
+                if let cover = PostHogPresentationCover.frontmostFullWindowCover(in: window, countsUnplaced: true)?.layer,
                    isCulledWithAncestors(cover, frame.culledLayers)
                 {
                     return true
@@ -4325,7 +4325,7 @@
             {
                 return true
             }
-            return !window.hasCameraForReplay() && PostHogPresentationCover.frontmostFullWindowCover(in: window) != nil
+            return !window.hasCameraForReplay() && PostHogPresentationCover.frontmostFullWindowCover(in: window, countsUnplaced: true) != nil
         }
 
         /// Checks the presentation as well as the model: a cover fading or sliding in doesn't hide the base yet.

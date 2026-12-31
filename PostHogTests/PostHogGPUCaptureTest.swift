@@ -973,6 +973,86 @@
             #expect((pixels.count(where: Self.isBlack) == pixels.width * pixels.height) == source.shown)
         }
 
+        /// A white full-window cover in a full-window container, over a presenter showing `behind`.
+        private func coverInContainer(in window: UIWindow, over behind: [UIView]) throws -> (cover: UIView, container: UIView) {
+            let presenter = CoveredController()
+            presenter.view = UIView(frame: window.bounds)
+            window.rootViewController = presenter
+            behind.forEach(presenter.view.addSubview)
+            let cover = UIViewController()
+            cover.view = solidView(window.bounds, .white)
+            presenter.cover = cover
+            let container = UIView(frame: window.bounds)
+            container.addSubview(cover.view)
+            window.addSubview(container)
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            try #require(PostHogPresentationCover.frontmostFullWindowCover(in: window) === cover.view)
+            return (cover.view, container)
+        }
+
+        private func giveNaN(_ keyPath: String, to layer: CALayer) async throws {
+            guard keyPath == "transform" else { return try await present(.nan, at: keyPath, of: layer) }
+            // Unlike a position or bounds, a model can hold it.
+            layer.transform = CATransform3DMakeTranslation(0, .nan, 0)
+            CATransaction.flush()
+        }
+
+        @Test("What's behind a full-window cover stays masked when the cover, or the layer it's in, has a NaN position, bounds, anchor point or translation",
+              arguments: [(gpu: false, target: "cover"), (gpu: false, target: "container"), (gpu: true, target: "container")],
+              ["position.x", "bounds.size.width", "anchorPoint.x", "transform"])
+        func coverPresentedWithNaNKeepsMasksBehindIt(capturing: (gpu: Bool, target: String), keyPath: String) async throws {
+            let fixture = try await makeFixture(gpu: capturing.gpu)
+            defer { fixture.close() }
+            let window = fixture.window
+            let label = UILabel(frame: CGRect(x: 10, y: 10, width: 180, height: 60))
+            label.font = .systemFont(ofSize: 40, weight: .black)
+            label.text = "Secret"
+            label.textColor = .magenta
+            // On `.gpu`, a `ph-no-capture` view alone would mask the whole frame.
+            let field = secretField(CGRect(x: 20, y: 120, width: 120, height: 60))
+            let (cover, container) = try coverInContainer(in: window, over: capturing.gpu ? [label] : [label, field])
+            // Drawn mostly below the window, so `.gpu` shows what's behind.
+            try await present(window.bounds.height * 1.25, at: "position.y", of: cover.layer, forKey: "y")
+            try await giveNaN(keyPath, to: capturing.target == "cover" ? cover.layer : container.layer)
+
+            #expect(PostHogPresentationCover.frontmostFullWindowCover(in: window) == nil)
+            // The mirror's readback returns no image with a NaN transform.
+            if capturing.gpu, keyPath == "transform" { return }
+            let (image, rects) = try await capture(window, gpu: capturing.gpu, mirror: fixture.mirror, integration: fixture.integration)
+            try expectMagentaMasked(image, rects)
+        }
+
+        @Test("A window under one whose full-window cover has a NaN position, bounds, anchor point or translation still isn't captured",
+              arguments: ["position.x", "bounds.size.width", "anchorPoint.x", "transform"])
+        func coverPresentedWithNaNStillHidesTheWindowBelow(keyPath: String) async throws {
+            let app = makeWindow()
+            let lock = makeWindow(background: .clear)
+            lock.windowLevel = .alert
+            defer {
+                lock.rootViewController = nil
+                [app, lock].forEach { $0.isHidden = true }
+            }
+            let (cover, _) = try coverInContainer(in: lock, over: [])
+            try await giveNaN(keyPath, to: cover.layer)
+
+            #expect(PostHogReplayIntegration.screenshotLayers(keyWindow: lock, candidates: [app, lock]) == [lock])
+        }
+
+        @Test("A full-window cover given a NaN position that the mirror left out still falls back to the default capture")
+        func culledCoverPresentedWithNaNFallsBack() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            defer { window.rootViewController = nil }
+            let container = try farCulledCover(in: window)
+            try await present(.nan, at: "position.x", of: #require(container.subviews.first).layer)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            #expect(PostHogReplayIntegration().maskableRects(for: frame, in: window) == .fallback)
+        }
+
         @Test("A layer a finite animation moves is drawn where the animation presents it", arguments: ["held", nil])
         func layerPresentedWithFinitePositionIsDrawn(key: String?) async throws {
             let mirror = try makeMirror()

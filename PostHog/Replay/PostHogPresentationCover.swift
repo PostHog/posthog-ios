@@ -17,12 +17,15 @@
         /// when content behind the presentation still shows. Only a cover that spans the whole
         /// window qualifies, so a sheet, a partial cover, or a transition still on its way in
         /// keeps everything behind it masked — the check fails closed.
-        static func frontmostFullWindowCover(in window: UIWindow) -> UIView? {
+        ///
+        /// A cover that isn't placed (see `isPlaced`) measures as almost infinite, wherever it's drawn, so it isn't one either.
+        /// A caller that leaves out what a cover hides fails closed the other way: it passes `countsUnplaced`.
+        static func frontmostFullWindowCover(in window: UIWindow, countsUnplaced: Bool = false) -> UIView? {
             var cover: UIView?
             var controller = window.rootViewController
             while let presented = controller?.presentedViewController {
                 // A deeper presentation sits in front, so it wins over the one before it.
-                cover = fullWindowCoverView(presented, in: window) ?? cover
+                cover = fullWindowCoverView(presented, in: window, countsUnplaced: countsUnplaced) ?? cover
                 controller = presented
             }
             return cover
@@ -42,11 +45,11 @@
             return views
         }
 
-        private static func fullWindowCoverView(_ controller: UIViewController, in window: UIWindow) -> UIView? {
+        private static func fullWindowCoverView(_ controller: UIViewController, in window: UIWindow, countsUnplaced: Bool) -> UIView? {
             guard
                 let view = controller.viewIfLoaded,
                 hasOpaqueBackground(view),
-                hasUnobstructedCoverage(view, in: window),
+                hasUnobstructedCoverage(view, in: window, countsUnplaced: countsUnplaced),
                 view.convert(view.bounds, to: window).contains(window.bounds),
                 view.toPresentationRect(window).contains(window.bounds)
             else {
@@ -55,7 +58,7 @@
             return view
         }
 
-        private static func hasUnobstructedCoverage(_ view: UIView, in window: UIWindow) -> Bool {
+        private static func hasUnobstructedCoverage(_ view: UIView, in window: UIWindow, countsUnplaced: Bool) -> Bool {
             // Under an app-defined layer the presentation can't be converted without copying it. The model matches the
             // screen only while nothing in the chain animates; while something does, it's no cover.
             let readsModel = view.layer.hasAppDefinedLayerInChain
@@ -65,8 +68,10 @@
             var current = view
             while true {
                 let layer = current.layer
+                let shown = readsModel ? layer : layer.presentation() ?? layer
                 guard isUnmodifiedRectangle(layer, in: window.layer),
-                      readsModel || isUnmodifiedRectangle(layer.presentation() ?? layer, in: window.layer.presentation() ?? window.layer)
+                      readsModel || isUnmodifiedRectangle(shown, in: window.layer.presentation() ?? window.layer),
+                      countsUnplaced || current === window || isPlaced(shown)
                 else {
                     return false
                 }
@@ -74,6 +79,12 @@
                 guard let parent = current.superview, drawsLast(current, in: parent) else { return false }
                 current = parent
             }
+        }
+
+        /// False when a NaN in `layer`'s geometry leaves where it's drawn unknown. A NaN scale or rotation is no
+        /// `isUnmodifiedRectangle`.
+        private static func isPlaced(_ layer: CALayer) -> Bool {
+            layer.hasPlace && !layer.anchorPoint.isNaN && !layer.transform.m41.isNaN && !layer.transform.m42.isNaN
         }
 
         // Check both trees: destination values can already be opaque/rectangular while the

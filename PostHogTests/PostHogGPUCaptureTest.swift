@@ -1053,6 +1053,44 @@
             #expect(PostHogReplayIntegration().maskableRects(for: frame, in: window) == .fallback)
         }
 
+        @Test("In `.standard`, a NaN position or bounds on a masked view, or on the layer it's in, masks the whole frame for an explicit mask and at least its place for text and images masked by default",
+              arguments: ["ph-no-capture", "postHogMask", "label", "image"],
+              [("view", "position.x"), ("view", "bounds.size.width"), ("wrapper", "position.x"), ("wrapper", "bounds.size.width")])
+        func standardCaptureMasksViewPresentedWithNaN(kind: String, broken: (target: String, keyPath: String)) async throws {
+            let fixture = try await makeFixture(gpu: false)
+            defer { fixture.close() }
+            let window = fixture.window
+            let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
+            let view: UIView
+            switch kind {
+            case "label":
+                let label = UILabel(frame: secret)
+                label.text = "Secret"
+                view = label
+            case "image":
+                view = try UIImageView(image: UIImage(cgImage: magentaContents(secret.size)))
+                view.frame = secret
+            default:
+                window.addSubview(solidView(secret, .magenta))
+                view = maskingView(kind, secret)
+            }
+            let wrapper = UIView(frame: window.bounds)
+            wrapper.addSubview(view)
+            window.addSubview(wrapper)
+            defer { wrapper.removeFromSuperview() }
+            try await present(.nan, at: broken.keyPath, of: broken.target == "view" ? view.layer : wrapper.layer)
+
+            let motion = try settledCapture(window, band: .motion, integration: fixture.integration)
+            let settled = fixture.integration.settledMasks(since: fixture.integration.settleSamples(of: [window]), in: [window])
+            try #require(settled.bands == [.still])
+            for rects in try [motion.rects, #require(settled.maskRects[0])] {
+                let pixels = try maskedPixels(motion.image, rects)
+                let isExplicit = ["ph-no-capture", "postHogMask"].contains(kind)
+                let masked = isExplicit ? CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height) : secret
+                #expect(pixels.count(in: masked, where: Self.isBlack) == Int(masked.width * masked.height))
+            }
+        }
+
         @Test("A layer a finite animation moves is drawn where the animation presents it", arguments: ["held", nil])
         func layerPresentedWithFinitePositionIsDrawn(key: String?) async throws {
             let mirror = try makeMirror()

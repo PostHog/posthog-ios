@@ -186,7 +186,7 @@ final class ApplicationLifecyclePublisher: AppLifecyclePublishing {
     #if TESTING && os(macOS)
         convenience init(notificationCenter: NotificationCenter, isActive: @escaping () -> Bool) {
             self.init(notificationCenter: notificationCenter)
-            self.isAppActive = isActive
+            isAppActive = isActive
         }
     #endif
 

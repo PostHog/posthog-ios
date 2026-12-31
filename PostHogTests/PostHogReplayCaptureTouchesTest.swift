@@ -295,6 +295,37 @@
             #expect(snapshots.touches.count == 2)
         }
 
+        @Test("Touches on a ph-no-capture view behind a full-window cover are dropped while an animation gives the cover a NaN position")
+        func maskBehindUnplacedCoverDropped() async throws {
+            let (sut, integration, snapshots) = try makeSut()
+            defer { sut.close() }
+            let cover = UIViewController()
+            let root = PresentingController(presenting: cover)
+            let window = makeWindow(root: root)
+            defer { window.isHidden = true }
+            let masked = UIView(frame: CGRect(x: 20, y: 100, width: 200, height: 200))
+            masked.accessibilityIdentifier = "ph-no-capture"
+            root.view.addSubview(masked)
+            cover.view.frame = window.bounds
+            cover.view.backgroundColor = .white
+            window.addSubview(cover.view)
+            CATransaction.flush()
+            #expect(PostHogPresentationCover.frontmostFullWindowCover(in: window) === cover.view)
+            let animation = CABasicAnimation(keyPath: "position.x")
+            animation.fromValue = CGFloat.nan
+            animation.toValue = CGFloat.nan
+            animation.duration = 1000
+            cover.view.layer.add(animation, forKey: "move")
+            CATransaction.flush()
+            defer { cover.view.layer.removeAllAnimations() }
+            await waitUntil { cover.view.layer.presentation()?.position.x.isNaN == true }
+            try #require(cover.view.layer.presentation()?.position.x.isNaN == true)
+
+            integration.handleApplicationEvent(event: TouchEvent(location: CGPoint(x: 100, y: 150)), date: Date(), window: window)
+            await drainTouches(integration)
+            #expect(snapshots.touches.isEmpty)
+        }
+
         @Test("Touches on a ph-no-capture view at its in-flight animated position are dropped")
         func animatingNoCaptureViewDropped() async throws {
             let (sut, integration, snapshots) = try makeSut()

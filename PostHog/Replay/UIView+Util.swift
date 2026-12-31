@@ -422,6 +422,12 @@
             )
         }
 
+        /// False for a presentation an animation gave a NaN position or bounds. A model always has a place: a CALayer throws
+        /// when either is set to NaN.
+        var hasPlace: Bool {
+            !position.isNaN && !bounds.isNaN
+        }
+
         /// Whether the app defines this layer's class. `presentation()` copies a layer through its class's
         /// `init(layer:)`, which traps for a Swift subclass that declares its own initializer but not that one. The
         /// runtime can't tell that subclass from one that implements it, so every class whose `initWithLayer:` comes

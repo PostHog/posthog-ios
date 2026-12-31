@@ -104,6 +104,8 @@
             /// The root's `containsAppDefinedLayer`: true once a layer the walk visits, or one under a layer or mask it
             /// doesn't walk, has an app-defined class.
             var containsAppDefinedLayer = false
+            /// Whether a layer other than the root is drawn where its model puts it, because its presentation has no place.
+            var hasLayerDrawnFromModel = false
 
             /// `layer` and everything under it, which the walk doesn't visit.
             mutating func noteUnwalked(_ layer: CALayer) {
@@ -469,13 +471,14 @@
 
         private func mirrorRoot(_ root: CALayer, walk: inout Walk) -> MirrorNode? {
             let presentation = Self.presented(root)
-            let isPlain = CATransform3DIsIdentity(presentation.sublayerTransform) && !presentation.isGeometryFlipped
+            let place = Self.placed(presentation, of: root, walk: &walk)
+            let isPlain = CATransform3DIsIdentity(place.sublayerTransform) && !presentation.isGeometryFlipped
             // Window coordinates are the root's bounds coordinates, the space mask rects are measured in.
-            let space: Space = isPlain ? .known(toWindow: .identity, visible: presentation.bounds) : .unknown
+            let space: Space = isPlain ? .known(toWindow: .identity, visible: place.bounds) : .unknown
             guard let copy = mirror(root, parent: .unknown, childSpace: space, walk: &walk) else { return nil }
             // The texture shows the window's bounds wherever its frame sits on screen, as the mask rects do.
             copy.anchorPoint = .zero
-            copy.position = presentation.bounds.origin
+            copy.position = place.bounds.origin
             copy.transform = CATransform3DIdentity
             return copy
         }
@@ -504,12 +507,13 @@
                 return nil
             }
             let animating = info.presentationSafe && source.animationKeys() != nil
-            let geometry = animating ? (source.presentation() ?? source) : source
-            if source.isHidden || geometry.isHidden || geometry.opacity == 0 {
+            let shown = animating ? (source.presentation() ?? source) : source
+            if source.isHidden || shown.isHidden || shown.opacity == 0 {
                 walk.culled.insert(ObjectIdentifier(source))
                 walk.noteUnwalked(source)
                 return nil
             }
+            let shownPlace = animating ? Self.placed(shown, of: source, walk: &walk) : source
 
             var ownVisible = true
             var placedGeometry: Geometry?
@@ -517,7 +521,7 @@
             // The root's bounds are window coordinates.
             var toWindow: CGAffineTransform? = childSpace.isKnown ? .identity : nil
             if case let .known(parentToWindow, visible) = parent {
-                guard let placed = place(geometry, info: info, parentToWindow: parentToWindow, visible: visible) else {
+                guard let placed = place(shown, at: shownPlace, info: info, parentToWindow: parentToWindow, visible: visible) else {
                     walk.culled.insert(ObjectIdentifier(source))
                     walk.noteUnwalked(source)
                     return nil
@@ -532,8 +536,9 @@
                 // Its own sublayers aren't walked, and its mask only when the portal is drawn.
                 walk.noteUnwalked(source)
                 walk.candidates.recordUnwalked(source, scope: candidateScope)
-                let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
-                return mirrorPortal(source, presentation: presentation, info: info, walk: &walk)
+                let presentation = (animating || !info.presentationSafe) ? shown : (source.presentation() ?? source)
+                let presentationPlace = presentation === shown ? shownPlace : Self.placed(presentation, of: source, walk: &walk)
+                return mirrorPortal(source, presentation: presentation, geometry: Geometry.read(presentationPlace), info: info, walk: &walk)
             }
 
             let firstCopy = walk.copies.count
@@ -546,14 +551,15 @@
                 return nil
             }
 
-            let presentation = (animating || !info.presentationSafe) ? geometry : (source.presentation() ?? source)
+            let presentation = (animating || !info.presentationSafe) ? shown : (source.presentation() ?? source)
+            let presentationPlace = presentation === shown ? shownPlace : Self.placed(presentation, of: source, walk: &walk)
             let placement = toWindow.map { PostHogInlineMask.Placement(toWindow: $0, hasPlainSublayers: childSpace.isKnown) }
-            let presentationGeometry = (presentation === geometry ? placedGeometry : nil) ?? Geometry.read(presentation)
+            let presentationGeometry = (presentation === shown ? placedGeometry : nil) ?? Geometry.read(presentationPlace)
             let copy = makeCopy(of: source, presentation: presentation, geometry: presentationGeometry, info: info, placement: placement, walk: &walk)
             if !children.isEmpty { copy.sublayers = children }
             // Placed from the model, copied from the presentation: where they differ (a change not yet committed),
             // this subtree's copies don't sit where the placement says.
-            if placement != nil, presentation !== geometry, !presentationGeometry.isSame(as: placedGeometry ?? Geometry.read(geometry)) {
+            if placement != nil, presentation !== shown, !presentationGeometry.isSame(as: placedGeometry ?? Geometry.read(shownPlace)) {
                 walk.copies.forgetPlacements(from: firstCopy)
             }
             return copy
@@ -572,9 +578,9 @@
             return children
         }
 
-        private func mirrorPortal(_ portal: CALayer, presentation: CALayer, info: ClassInfo, walk: inout Walk) -> MirrorNode? {
+        private func mirrorPortal(_ portal: CALayer, presentation: CALayer, geometry: Geometry, info: ClassInfo, walk: inout Walk) -> MirrorNode? {
             guard let content = portalContent(portal, walk: &walk) else { return nil }
-            let copy = makeCopy(of: portal, presentation: presentation, geometry: Geometry.read(presentation), info: info, walk: &walk)
+            let copy = makeCopy(of: portal, presentation: presentation, geometry: geometry, info: info, walk: &walk)
             copy.sublayers = [content.layer]
             if content.clips { copy.masksToBounds = true }
             return copy
@@ -637,7 +643,8 @@
             }
         }
 
-        /// `geometry` holds `presentation`'s values.
+        /// `geometry` holds `presentation`'s values, or the model's while `presentation`'s position or bounds are NaN (see
+        /// `placed`), so neither is read from `presentation`.
         private func makeCopy(of source: CALayer, presentation: CALayer, geometry: Geometry, info: ClassInfo,
                               placement: PostHogInlineMask.Placement? = nil, walk: inout Walk) -> MirrorNode
         {
@@ -656,7 +663,7 @@
                 source.mask.map { walk.noteUnwalked($0) }
                 return copy
             }
-            copyStyle(from: presentation, to: copy)
+            copyStyle(from: presentation, bounds: geometry.bounds, to: copy)
             copyContents(from: presentation, source: source, info: info, scale: walk.scale, to: copy)
             if !glassBackground { copyEffects(from: presentation, source: source, to: copy) }
             // CARenderer draws nothing for a signed-distance-field layer, so a `destIn` meant to shape glass with it
@@ -665,7 +672,7 @@
             if info.glassShape, let glass = walk.glass { PostHogGlassStandIn.fill(copy, source: source, kind: glass) }
 
             if info.metal {
-                copy.contents = placeholder(size: presentation.bounds.size, scale: walk.scale)
+                copy.contents = placeholder(size: geometry.bounds.size, scale: walk.scale)
                 copy.contentsGravity = .resize
                 copy.contentsScale = walk.scale
                 copy.contentsRect = Self.unitRect
@@ -701,14 +708,14 @@
         /// The layer's place in window coordinates. nil when its subtree is left out of the frame: it clips to a
         /// rect outside the visible area, or sits far outside it. Otherwise whether its own bounds reach the
         /// visible area, and the space its sublayers live in. Anything it can't model is kept, not culled.
-        private func place(_ layer: CALayer, info: ClassInfo, parentToWindow: CGAffineTransform, visible clip: CGRect) -> Placed? {
-            let transform = layer.transform
+        private func place(_ layer: CALayer, at place: CALayer, info: ClassInfo, parentToWindow: CGAffineTransform, visible clip: CGRect) -> Placed? {
+            let transform = place.transform
             guard CATransform3DIsAffine(transform) else {
                 return Placed(ownVisible: true, toWindow: nil, children: .unknown, geometry: nil)
             }
-            let bounds = layer.bounds
-            let anchor = layer.anchorPoint
-            let position = layer.position
+            let bounds = place.bounds
+            let anchor = place.anchorPoint
+            let position = place.position
             let toWindow = CGAffineTransform(translationX: -(bounds.minX + anchor.x * bounds.width), y: -(bounds.minY + anchor.y * bounds.height))
                 .concatenating(CATransform3DGetAffineTransform(transform))
                 .concatenating(CGAffineTransform(translationX: position.x, y: position.y))
@@ -724,12 +731,12 @@
                 // with it, so a wrong guess costs fidelity, never an unmasked pixel. A culled full-window cover is the
                 // exception: what it hides goes unmasked, so the mask walk skips that frame.
                 if !frame.intersects(visible.insetBy(dx: -visible.width, dy: -visible.height)) { return nil }
-                reaches = ownExtent(layer, info: info).map { $0 != bounds && $0.applying(toWindow).intersects(visible) } ?? true
+                reaches = ownExtent(layer, bounds: bounds, info: info).map { $0 != bounds && $0.applying(toWindow).intersects(visible) } ?? true
             }
 
             // Sublayers sit in bounds coordinates, then sublayerTransform and geometry flipping apply; culling
             // below stops rather than modelling either.
-            let sublayerTransform = layer.sublayerTransform
+            let sublayerTransform = place.sublayerTransform
             let geometry = Geometry(bounds: bounds, position: position, anchorPoint: anchor, transform: transform, sublayerTransform: sublayerTransform)
             guard CATransform3DIsIdentity(sublayerTransform), !layer.isGeometryFlipped else {
                 return Placed(ownVisible: reaches, toWindow: toWindow, children: .unknown, geometry: geometry)
@@ -741,10 +748,9 @@
         /// The rect the layer draws its own pixels in (not its sublayers'), in its bounds coordinates, as the
         /// copy this mirror makes of it would draw them; nil when that can't be bounded (shadows, filters,
         /// shape paths, blur). Contents that don't scale to the bounds can spill past them.
-        private func ownExtent(_ layer: CALayer, info: ClassInfo) -> CGRect? {
+        private func ownExtent(_ layer: CALayer, bounds: CGRect, info: ClassInfo) -> CGRect? {
             if info.copiesWithInitLayer || info.kind == .shape || layer.filters != nil { return nil }
             if layer.shadowOpacity > 0, layer.shadowColor != nil { return nil }
-            let bounds = layer.bounds
             guard !info.metal, let contents = layer.contents, let gravity = layer.contentsGravityName,
                   !gravity.isEqual(Self.resize), !gravity.isEqual(Self.resizeAspect) else { return bounds }
             return Self.contentsExtent(contents, gravity: CALayerContentsGravity(rawValue: gravity as String), bounds: bounds,
@@ -804,14 +810,14 @@
             if presentation.opacity != 1 { copy.opacity = presentation.opacity }
         }
 
-        private func copyStyle(from presentation: CALayer, to copy: MirrorNode) {
+        private func copyStyle(from presentation: CALayer, bounds: CGRect, to copy: MirrorNode) {
             copyOpacity(from: presentation, to: copy)
             if let color = presentation.backgroundColor { copy.backgroundColor = color }
             let cornerRadii = Self.cornerRadiiKey?.changedValue(in: presentation)
             if presentation.cornerRadius != 0 || cornerRadii != nil {
                 if presentation.cornerRadius.isNaN {
                     // UIKit's capsule radius; CARenderer draws a NaN radius square.
-                    copy.cornerRadius = min(presentation.bounds.width, presentation.bounds.height) / 2
+                    copy.cornerRadius = min(bounds.width, bounds.height) / 2
                 } else if presentation.cornerRadius != 0 {
                     copy.cornerRadius = presentation.cornerRadius
                 }

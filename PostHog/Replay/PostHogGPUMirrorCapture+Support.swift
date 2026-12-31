@@ -44,6 +44,10 @@
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window layer's `containsAppDefinedLayer` when the walk ran.
             let containsAppDefinedLayer: Bool
+            /// Whether a layer is drawn from its model while the window shows a `ph-no-capture` view or a `postHogMask()`.
+            /// Either can mask content that isn't under it, and only one of the two may be drawn away from where it's
+            /// presented, so the whole frame is masked.
+            let masksWholeFrame: Bool
             /// nil when `build` had no `maskableLayerClass`. It and `viewRecords`, the views the walk met, hold live layers
             /// and views, so they're let go on main, by `releaseMaskWalkRecords`, `freeze` or `release`.
             private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
@@ -73,6 +77,9 @@
                 }
                 copies = walk.copies
                 containsAppDefinedLayer = walk.containsAppDefinedLayer
+                // A portal draws its source even when a parent of the source is hidden.
+                masksWholeFrame = walk.hasLayerDrawnFromModel
+                    && ([walk.root] + walk.portalSources.map(\.source.view.layer)).contains(where: PostHogGPUMirrorCapture.holdsMaskingView)
                 layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
                 viewRecords = walk.candidates.views
             }
@@ -300,7 +307,30 @@
 
         /// The presentation copy when `isPresentationSafe` allows one, else the model layer.
         static func presented(_ layer: CALayer) -> CALayer {
-            (isPresentationSafe(type(of: layer)) ? layer.presentation() : nil) ?? layer
+            guard isPresentationSafe(type(of: layer)), let presentation = layer.presentation() else { return layer }
+            return presentation
+        }
+
+        /// The layer the walk reads the `Geometry` of `source` from: `presentation`, or its model while that has no place.
+        /// Whole, since a cover drawn at its model's position but its presented scale would show what it hides. Everything
+        /// else is read from `presentation`, so a layer fading out isn't drawn opaque.
+        static func placed(_ presentation: CALayer, of source: CALayer, walk: inout Walk) -> CALayer {
+            guard !presentation.hasPlace else { return presentation }
+            // Everything in the window moves with its own layer, masks included.
+            if source !== walk.root { walk.hasLayerDrawnFromModel = true }
+            return source
+        }
+
+        /// Whether `layer` or one under it is a shown `ph-no-capture` view's or `postHogMask()`'s.
+        private static func holdsMaskingView(_ layer: CALayer) -> Bool {
+            guard !layer.isHidden else { return false }
+            if let view = layer.delegate as? UIView {
+                guard view.hasRenderedOpacity else { return false }
+                if view.isNoCapture() && !view.isNoMask() || (view as? PostHogMaskReporterUIView)?.isMaskingEnabled == true { return true }
+            }
+            var holds = false
+            layer.forEachSublayer { holds = holds || holdsMaskingView($0) }
+            return holds
         }
 
         /// `presentation()` instantiates the layer's class through `initWithLayer:`; a Swift subclass that doesn't
@@ -334,6 +364,8 @@
         /// Grey with stripes and a label, so it isn't mistaken for a privacy mask. At most `maxPlaceholderPixels` on its
         /// longer side, keeping the layer's aspect ratio; stripes and label are sized to that bitmap.
         func placeholder(size layerSize: CGSize, scale: CGFloat) -> CGImage? {
+            // A layer's bounds can be infinite, with or without an animation.
+            guard layerSize.width.isFinite, layerSize.height.isFinite else { return nil }
             let longest = max(layerSize.width, layerSize.height) * scale
             let fit = longest > Self.maxPlaceholderPixels ? Self.maxPlaceholderPixels / longest : 1
             let size = CGSize(width: layerSize.width * fit, height: layerSize.height * fit)

@@ -724,8 +724,8 @@
             #expect(pixels[80, 60] == .white)
         }
 
-        @Test("A NaN layer under a geometry-flipped parent, where masks are placed by asking Core Animation, keeps the masks in place")
-        func layerPresentedWithNaNUnderFlippedParentKeepsMasks() async throws {
+        @Test("A NaN layer under a geometry-flipped parent, where masks are placed by asking Core Animation, masks the whole frame")
+        func layerPresentedWithNaNUnderFlippedParentMasksTheFrame() async throws {
             let fixture = try await makeFixture()
             defer { fixture.close() }
             let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
@@ -742,8 +742,8 @@
             fixture.window.layer.addSublayer(flipped)
             try await present(.nan, at: "position.x", of: broken)
 
-            let pixels = try await expectFullyMasked(capture(fixture))
-            #expect(pixels.count(in: secret, where: Self.isBlack) == 80 * 80)
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isBlack) == pixels.width * pixels.height)
         }
 
         @Test("A masked view inside a layer an animation gives a NaN position, or given one itself, is masked where it's drawn",
@@ -881,6 +881,96 @@
             try await present(.nan, at: keyPath, of: cover.view.layer)
 
             try await expectNoUnmaskedMagenta(window, mirror: mirror, expect: .hidden)
+        }
+
+        /// Both hide what's beside them, as an overlay does.
+        private func maskingView(_ kind: String, _ frame: CGRect) -> UIView {
+            kind == "postHogMask" ? PostHogMaskReporterUIView(frame: frame) : noCaptureView(frame, color: .clear)
+        }
+
+        /// Moves `layer`'s model down, and keeps it presented where it was.
+        private func moveModelDown(_ layer: CALayer, by offset: CGFloat) async throws {
+            let shown = layer.position.y
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.position.y += offset
+            CATransaction.commit()
+            try await present(shown, at: "position.y", of: layer, forKey: "y")
+        }
+
+        @Test("Content given a NaN position, itself or by the layer it's in, masks the whole frame when its mask is beside it and still moving",
+              arguments: ["ph-no-capture", "postHogMask"], [("content", true), ("content", false), ("wrapper", true), ("wrapper", false)])
+        func contentPresentedWithNaNBesideItsMaskMasksTheFrame(kind: String, moving: (target: String, isNaN: Bool)) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let secret = CGRect(x: 40, y: 20, width: 80, height: 80)
+            let wrapper = UIView(frame: fixture.window.bounds)
+            let content = solidView(secret, .magenta)
+            wrapper.addSubview(content)
+            fixture.window.addSubview(wrapper)
+            let mask = maskingView(kind, secret)
+            fixture.window.addSubview(mask)
+            defer { mask.removeFromSuperview() }
+            let target = moving.target == "content" ? content.layer : wrapper.layer
+            try await moveModelDown(target, by: 150)
+            try await moveModelDown(mask.layer, by: 150)
+            if moving.isNaN { try await present(.nan, at: "position.x", of: target) }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            #expect((pixels.count(where: Self.isBlack) == pixels.width * pixels.height) == moving.isNaN)
+        }
+
+        @Test("A portal given a NaN position, itself or by the layer it's in, masks the whole frame when its source holds a mask",
+              arguments: ["ph-no-capture", "postHogMask"], ["none", "portal", "wrapper"])
+        func portalOfMaskPresentedWithNaNMasksTheFrame(kind: String, target: String) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let secret = CGRect(x: 40, y: 80, width: 80, height: 80)
+            fixture.window.addSubview(solidView(secret, .magenta))
+            let source = UIView(frame: CGRect(x: 110, y: 0, width: 80, height: 80))
+            source.addSubview(maskingView(kind, source.bounds))
+            fixture.window.addSubview(source)
+            defer { source.removeFromSuperview() }
+            let wrapper = CALayer()
+            wrapper.frame = fixture.window.bounds
+            let portal = try makeLensPortal(showing: source, frame: secret)
+            wrapper.addSublayer(portal)
+            fixture.window.layer.addSublayer(wrapper)
+            try await moveModelDown(portal, by: 120)
+            if target != "none" { try await present(.nan, at: "position.x", of: target == "portal" ? portal : wrapper) }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            #expect((pixels.count(where: Self.isBlack) == pixels.width * pixels.height) == (target != "none"))
+        }
+
+        @Test("Content given a NaN position in a portal's source under a hidden or transparent parent masks the whole frame when its mask is beside it, and only when the portal shows them",
+              arguments: ["ph-no-capture", "postHogMask"], [(hiddenParent: true, shown: true), (hiddenParent: false, shown: true), (hiddenParent: true, shown: false), (hiddenParent: false, shown: false)])
+        func portalSourceUnderInvisibleParentPresentedWithNaNMasksTheFrame(kind: String, source: (hiddenParent: Bool, shown: Bool)) async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let parent = UIView(frame: fixture.window.bounds)
+            parent.isHidden = source.hiddenParent
+            parent.alpha = source.hiddenParent ? 1 : 0
+            let host = UIView(frame: fixture.window.bounds)
+            let content = solidView(CGRect(x: 40, y: 20, width: 80, height: 80), .magenta)
+            let mask = maskingView(kind, content.frame)
+            [content, mask].forEach(host.addSubview)
+            parent.addSubview(host)
+            fixture.window.addSubview(parent)
+            defer { mask.removeFromSuperview() }
+            let other = solidView(CGRect(x: 0, y: 0, width: 20, height: 20), .blue)
+            fixture.window.addSubview(other)
+            if source.shown { fixture.window.layer.addSublayer(try makePortal(showing: host.layer, frame: host.frame)) }
+            for layer in [content.layer, mask.layer] {
+                try await moveModelDown(layer, by: 150)
+            }
+            try await present(.nan, at: "position.x", of: source.shown ? content.layer : other.layer)
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            #expect((pixels.count(where: Self.isBlack) == pixels.width * pixels.height) == source.shown)
         }
 
         @Test("A layer a finite animation moves is drawn where the animation presents it", arguments: ["held", nil])

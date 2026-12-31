@@ -104,10 +104,8 @@
             /// The root's `containsAppDefinedLayer`: true once a layer the walk visits, or one under a layer or mask it
             /// doesn't walk, has an app-defined class.
             var containsAppDefinedLayer = false
-            /// Whether a `ph-no-capture` view or a `postHogMask()` is drawn where a model puts it because its presentation,
-            /// or that of a layer above it, has no place. Either can mask content beside it, which may be presented
-            /// elsewhere, so the whole frame is masked.
-            var hasUnplacedMask = false
+            /// Whether a layer other than the root is drawn where its model puts it, because its presentation has no place.
+            var hasLayerDrawnFromModel = false
 
             /// `layer` and everything under it, which the walk doesn't visit.
             mutating func noteUnwalked(_ layer: CALayer) {

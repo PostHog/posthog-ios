@@ -44,8 +44,10 @@
             private(set) var copies: PostHogInlineMask.CopyMap
             /// The window layer's `containsAppDefinedLayer` when the walk ran.
             let containsAppDefinedLayer: Bool
-            /// See `Walk.hasUnplacedMask`.
-            let hasUnplacedMask: Bool
+            /// Whether a layer is drawn from its model while the window shows a `ph-no-capture` view or a `postHogMask()`.
+            /// Either can mask content that isn't under it, and only one of the two may be drawn away from where it's
+            /// presented, so the whole frame is masked.
+            let masksWholeFrame: Bool
             /// nil when `build` had no `maskableLayerClass`. It and `viewRecords`, the views the walk met, hold live layers
             /// and views, so they're let go on main, by `releaseMaskWalkRecords`, `freeze` or `release`.
             private(set) var layerCandidates: PostHogReplayIntegration.LayerCandidates?
@@ -75,7 +77,9 @@
                 }
                 copies = walk.copies
                 containsAppDefinedLayer = walk.containsAppDefinedLayer
-                hasUnplacedMask = walk.hasUnplacedMask
+                // A portal draws its source even when a parent of the source is hidden.
+                masksWholeFrame = walk.hasLayerDrawnFromModel
+                    && ([walk.root] + walk.portalSources.map(\.source.view.layer)).contains(where: PostHogGPUMirrorCapture.holdsMaskingView)
                 layerCandidates = walk.maskableLayerClass == nil ? nil : walk.candidates.table
                 viewRecords = walk.candidates.views
             }
@@ -307,19 +311,13 @@
             return presentation
         }
 
-        /// False when an animation gave a presentation a NaN position or bounds. A copy given either would throw, as a CALayer
-        /// does when either is set to NaN, so a model always has a place.
-        private static func hasPlace(_ layer: CALayer) -> Bool {
-            !layer.position.isNaN && !layer.bounds.isNaN
-        }
-
         /// The layer the walk reads the `Geometry` of `source` from: `presentation`, or its model while that has no place.
         /// Whole, since a cover drawn at its model's position but its presented scale would show what it hides. Everything
         /// else is read from `presentation`, so a layer fading out isn't drawn opaque.
         static func placed(_ presentation: CALayer, of source: CALayer, walk: inout Walk) -> CALayer {
-            guard !hasPlace(presentation) else { return presentation }
+            guard !presentation.hasPlace else { return presentation }
             // Everything in the window moves with its own layer, masks included.
-            if !walk.hasUnplacedMask, source !== walk.root { walk.hasUnplacedMask = holdsMaskingView(source) }
+            if source !== walk.root { walk.hasLayerDrawnFromModel = true }
             return source
         }
 

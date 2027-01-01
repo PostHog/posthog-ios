@@ -21,11 +21,9 @@
             ],
         ]
 
+        // No cleanup in `deinit`: a closure can keep a finished test's instance alive into the next test,
+        // whose stubs it would then remove.
         init() {
-            HTTPStubs.removeAllStubs()
-        }
-
-        deinit {
             HTTPStubs.removeAllStubs()
         }
 

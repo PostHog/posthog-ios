@@ -5321,6 +5321,10 @@ let maxRetryDelay = 30.0
 
 #if TESTING
     extension PostHogSDK {
+        var isQueueFlushingForTesting: Bool {
+            queue?.isFlushingForTesting == true
+        }
+
         #if os(iOS) || targetEnvironment(macCatalyst)
             func getAutocaptureIntegration() -> PostHogAutocaptureIntegration? {
                 getIntegration()

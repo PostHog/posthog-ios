@@ -111,12 +111,20 @@ import Testing
                 "event_properties": ["$session_id": "killed-session", "$app_version": "9.9"],
                 "options": ["process_person_profile": false],
                 PostHogExceptionStepFields.stepsKey: [[PostHogExceptionStepFields.message: "opened gallery"]],
+                PostHogTerminationReport.memoryKey: [
+                    PostHogMemoryPressureMonitor.pressureKey: "critical",
+                    PostHogMemoryPressureMonitor.footprintKey: 1_500_000_000,
+                    PostHogMemoryPressureMonitor.pressureEventsKey: 2,
+                ],
             ]))
 
             let (diagnostic, report) = try Self.memoryException(end: Date().addingTimeInterval(60))
             PostHogMemoryExceptionReporter(postHog: sut, contextStore: store).capture(diagnostic, report: report)
 
             let event = try #require(getBatchedEvents(server).first { $0.event == "$exception" })
+            #expect(event.properties[PostHogMemoryPressureMonitor.pressureKey] as? String == "critical")
+            #expect(event.properties[PostHogMemoryPressureMonitor.footprintKey] as? Int == 1_500_000_000)
+            #expect(event.properties[PostHogMemoryPressureMonitor.pressureEventsKey] as? Int == 2)
             #expect(event.distinctId == "killed-user")
             #expect(event.properties["$session_id"] as? String == "killed-session")
             #expect(event.properties["$exception_level"] as? String == "fatal")

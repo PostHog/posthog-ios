@@ -667,6 +667,9 @@ final class PostHogCaptureV1OptionsTest {
         server.reset(batchCount: 1)
         capture(sut)
         _ = try await getServerEvents(server)
+        // The request arrives before the flush ends, and an event captured in between isn't sent: the flush
+        // timer is off here.
+        await waitUntil { !sut.isQueueFlushingForTesting }
         let request = try #require(server.batchRequests.first)
         return try #require((server.parseRequest(request)?["batch"] as? [[String: Any]])?.first)
     }

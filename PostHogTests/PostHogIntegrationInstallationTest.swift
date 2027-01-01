@@ -776,6 +776,28 @@ class PostHogIntegrationInstallationTest {
             #expect(sut.getErrorTrackingIntegration() == nil)
         }
 
+        /// Only detects the race under Thread Sanitizer (`swift test --sanitize=thread`).
+        @Test("opting out off main while main applies the remote config is thread-safe")
+        func offMainOptOutRacingApplyRemoteConfigIsThreadSafe() async {
+            // Kept alive so the work queued on main still finds them.
+            var kept: [(sdk: PostHogSDK, integration: PostHogErrorTrackingAutoCaptureIntegration?)] = []
+            defer { kept.forEach { $0.sdk.close() } }
+            for _ in 0 ..< 50 {
+                let token = "test_error_tracking_\(UUID().uuidString)"
+                let created = await withCheckedContinuation { continuation in
+                    DispatchQueue.global().async {
+                        let sdk = self.getSut(projectToken: token, disableRemoteConfig: true, errorTrackingAutoCapture: true)
+                        let integration = sdk.getErrorTrackingIntegration()
+                        sdk.optOut()
+                        continuation.resume(returning: (sdk, integration))
+                    }
+                }
+                kept.append(created)
+                await MainActor.run {}
+            }
+            #expect(kept.allSatisfy { $0.integration != nil && $0.sdk.getErrorTrackingIntegration() == nil })
+        }
+
         @Test("removing an integration that's no longer installed doesn't clear the install state of its replacement")
         func staleRemoveIntegrationDoesNotClearInstallState() throws {
             let first = getSut(projectToken: "test_error_tracking_\(UUID().uuidString)", errorTrackingAutoCapture: true)

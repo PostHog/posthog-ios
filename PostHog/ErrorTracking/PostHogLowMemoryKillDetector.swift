@@ -122,18 +122,23 @@ enum PostHogLowMemoryKillDetector {
     }
 
     /// Kills saved with `savePendingKill`, oldest first. Ones older than the saved contexts' age limit are left out.
+    /// Deletes the file if it's corrupt or has none left, since it holds identity and event properties.
     static func loadPendingKills(in directory: URL) -> [(context: [String: Any], timestamp: Date)] {
         let url = directory.appendingPathComponent(pendingKillsFileName)
-        guard let data = try? Data(contentsOf: url),
-              let kills = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        else { return [] }
+        // A file that can't be read is kept: it may only be locked by data protection.
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let saved = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
         let oldest = Date().addingTimeInterval(-PostHogProcessContextStore.maxAge).timeIntervalSince1970
-        return kills.compactMap { kill in
+        let kills = saved.compactMap { kill -> (context: [String: Any], timestamp: Date)? in
             guard let context = kill["context"] as? [String: Any],
                   let timestamp = (kill["timestamp"] as? NSNumber)?.doubleValue, timestamp >= oldest
             else { return nil }
             return (context, Date(timeIntervalSince1970: timestamp))
         }
+        if kills.isEmpty {
+            removePendingKills(in: directory)
+        }
+        return kills
     }
 
     static func removePendingKills(in directory: URL) {
@@ -191,14 +196,13 @@ enum PostHogTerminationReport {
             properties.merge(memory) { _, new in new }
         }
 
-        postHog.captureInternal(
+        return postHog.captureInternal(
             "$exception",
             distinctId: saved["distinct_id"] as? String,
             properties: properties,
             timestamp: timestamp,
             options: saved["options"] as? [String: Any],
             skipBuildProperties: true
-        )
-        return true
+        ) != nil
     }
 }

@@ -46,8 +46,6 @@ import Foundation
         private var processContextStore: PostHogProcessContextStore?
         private var runStateTracker: PostHogRunStateTracker?
         private var memoryPressureMonitor: PostHogMemoryPressureMonitor?
-        /// Serializes sending or dropping the saved pending kills.
-        private let pendingKillLock = NSLock()
         #if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)
             private var memoryExceptionReporter: PostHogMemoryExceptionReporter?
         #endif
@@ -57,12 +55,9 @@ import Foundation
         private static var pendingEnableToken: RegistrationToken?
 
         func install(_ postHog: PostHogSDK) -> PostHogIntegrationInstallResult {
-            // Only block install when real config data (a successful live fetch or disk cache)
-            // disables autocapture. With no data — first launch, no cache, or a *failed* /config —
-            // default to installing so a first-launch crash isn't missed. A failed fetch sets
-            // `hasFetchedRemoteConfig` but stores none, so pair it with a data-present check;
-            // `hasFetchedRemoteConfig` also flips last (after the config is stored and applied), so
-            // the pairing never reads a half-applied live config.
+            // Only block install when a cached or live config disables autocapture. While the setting is
+            // unknown (first launch, no cache, or a failed /config), install so a first-launch crash
+            // isn't missed.
             if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
                 // The native handler can't be torn down once enabled, so a crash during a prior
                 // default-on first-launch window may have left a report on disk. Config now says
@@ -307,9 +302,7 @@ import Foundation
                     let timestamp = Date(timeIntervalSinceReferenceDate: max(previous.updatedAt.timeIntervalSinceReferenceDate,
                                                                              saved.lastWritten.timeIntervalSinceReferenceDate))
                     // Saved until the project's setting decides: an opt-out or the app ending before then must not lose it.
-                    pendingKillLock.withLock {
-                        PostHogLowMemoryKillDetector.savePendingKill(saved.context, timestamp: timestamp, in: appFolderUrl)
-                    }
+                    PostHogLowMemoryKillDetector.savePendingKill(saved.context, timestamp: timestamp, in: appFolderUrl)
                 }
             }
             #if TESTING
@@ -321,26 +314,26 @@ import Foundation
 
         /// Sends or drops the saved pending kills once the project's autocapture setting is known. Until then they
         /// wait: with no cached config, a first live `/config` may still turn autocapture off.
+        ///
+        /// Must run under the SDK's `setupLock`, so an opt-out or close can't land between deleting and sending them.
         private func reportPendingKillsIfResolved(_ postHog: PostHogSDK) {
             guard runStateTracker != nil, let appFolderUrl = postHog.storage?.appFolderUrl,
                   let enabled = postHog.remoteConfig?.autocaptureExceptionsSetting()
             else { return }
-            pendingKillLock.withLock {
-                let kills = PostHogLowMemoryKillDetector.loadPendingKills(in: appFolderUrl)
-                guard !kills.isEmpty else { return }
-                guard enabled else {
-                    PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
-                    hedgeLog("Low memory kill of a previous run not reported: exception autocapture is off in remote config")
-                    return
-                }
-                // Opted out since install: the kills wait for the next opt-in.
-                guard !postHog.isOptOut() else { return }
+            let kills = PostHogLowMemoryKillDetector.loadPendingKills(in: appFolderUrl)
+            guard !kills.isEmpty else { return }
+            guard enabled else {
                 PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
-                let properties = PostHogLowMemoryKillDetector.exceptionProperties()
-                for kill in kills {
-                    if PostHogTerminationReport.capture(properties, saved: kill.context, timestamp: kill.timestamp, postHog: postHog) {
-                        hedgeLog("Low memory kill of a previous run reported")
-                    }
+                hedgeLog("Low memory kill of a previous run not reported: exception autocapture is off in remote config")
+                return
+            }
+            // Opted out since install: the kills wait for the next opt-in.
+            guard !postHog.isOptOut() else { return }
+            PostHogLowMemoryKillDetector.removePendingKills(in: appFolderUrl)
+            let properties = PostHogLowMemoryKillDetector.exceptionProperties()
+            for kill in kills {
+                if PostHogTerminationReport.capture(properties, saved: kill.context, timestamp: kill.timestamp, postHog: postHog) {
+                    hedgeLog("Low memory kill of a previous run reported")
                 }
             }
         }
@@ -392,11 +385,12 @@ import Foundation
         }
 
         private func applyRemoteConfig(_ postHog: PostHogSDK) {
-            guard self.postHog === postHog else { return }
-            reportPendingKillsIfResolved(postHog)
-            // Only an applied config counts: before one is applied the setting reads as off by default.
-            if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
-                postHog.removeIntegration(self)
+            postHog.runIfInstalled(self) {
+                reportPendingKillsIfResolved(postHog)
+                // `nil` means no config has been applied yet, which doesn't turn autocapture off.
+                if postHog.remoteConfig?.autocaptureExceptionsSetting() == false {
+                    postHog.removeIntegration(self)
+                }
             }
         }
 

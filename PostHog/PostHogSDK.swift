@@ -4651,6 +4651,16 @@ let maxRetryDelay = 30.0
         }
     }
 
+    /// Runs `body` under `setupLock` if `integration` is still installed, so setup, opt-in, opt-out and close
+    /// can't change the integration or this instance while it runs.
+    func runIfInstalled(_ integration: PostHogIntegration, _ body: () -> Void) {
+        let id = ObjectIdentifier(integration)
+        setupLock.withLock {
+            guard installedIntegrations.contains(where: { ObjectIdentifier($0) == id }) else { return }
+            body()
+        }
+    }
+
     /// Installs a single integration after initial setup, tracking it for teardown. Twin of
     /// `removeIntegration`, for integrations that install lazily once remote config lands (e.g.
     /// error-tracking autocapture re-enabled by a live `/config` after a cached-disabled start).

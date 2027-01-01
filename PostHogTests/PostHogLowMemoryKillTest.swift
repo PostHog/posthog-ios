@@ -63,6 +63,71 @@ struct PostHogLowMemoryKillTest {
     }
 }
 
+@Suite("Pending low memory kills")
+final class PostHogPendingLowMemoryKillsTest {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pendingkills-\(UUID().uuidString)")
+    var file: URL { directory.appendingPathComponent(PostHogLowMemoryKillDetector.pendingKillsFileName) }
+
+    init() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func save(_ user: String, age: TimeInterval = 0) {
+        PostHogLowMemoryKillDetector.savePendingKill(["distinct_id": user], timestamp: Date().addingTimeInterval(-age), in: directory)
+    }
+
+    private func loadedUsers() -> [String?] {
+        PostHogLowMemoryKillDetector.loadPendingKills(in: directory).map { $0.context["distinct_id"] as? String }
+    }
+
+    @Test("loads saved kills oldest first until they are removed")
+    func loadsOldestFirst() {
+        save("first", age: 60)
+        save("second")
+        #expect(loadedUsers() == ["first", "second"])
+
+        PostHogLowMemoryKillDetector.removePendingKills(in: directory)
+        #expect(loadedUsers().isEmpty)
+    }
+
+    @Test("drops the oldest kills over the limit")
+    func dropsOldestOverLimit() {
+        let limit = PostHogLowMemoryKillDetector.maxPendingKills
+        for index in 0 ..< limit + 2 {
+            save("\(index)")
+        }
+        #expect(loadedUsers() == (2 ..< limit + 2).map { "\($0)" })
+    }
+
+    @Test("leaves out expired kills and keeps the others")
+    func leavesOutExpiredKills() {
+        save("expired", age: PostHogProcessContextStore.maxAge + 60)
+        save("recent")
+        #expect(loadedUsers() == ["recent"])
+    }
+
+    @Test("deletes the file once every kill in it has expired")
+    func deletesFullyExpiredFile() {
+        save("expired", age: PostHogProcessContextStore.maxAge + 60)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+
+        #expect(loadedUsers().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test("deletes a corrupt file")
+    func deletesCorruptFile() throws {
+        try Data("not json".utf8).write(to: file)
+
+        #expect(loadedUsers().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+}
+
 @Suite("Run state tracker", .serialized)
 final class PostHogRunStateTrackerTest {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("runstate-\(UUID().uuidString)")
@@ -356,6 +421,10 @@ final class PostHogTerminationReportTest {
             PostHogExceptionStepFields.stepsKey: [],
         ], timestamp: Date(), postHog: sut))
         #expect(!PostHogTerminationReport.capture(properties, saved: [PostHogCrashCustomDataWriter.optedOutKey: true],
+                                                  timestamp: Date(), postHog: sut))
+
+        sut.optOut()
+        #expect(!PostHogTerminationReport.capture(properties, saved: ["event_properties": ["$session_id": "killed-session"]],
                                                   timestamp: Date(), postHog: sut))
 
         sut.close()

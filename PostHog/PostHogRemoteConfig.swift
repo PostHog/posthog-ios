@@ -531,8 +531,6 @@ class PostHogRemoteConfig {
                         self.getCachedFeatureFlags() ?? [:]
                     }
 
-                    // quota-limited /flags carries no config; re-arm from the cached remote config
-                    self.processErrorTrackingConfig(nil)
                     #if os(iOS)
                         if self.rearmSessionReplayIsStale(featureFlags: cachedFeatureFlags, generation: generation, callback: callback) {
                             return
@@ -566,8 +564,6 @@ class PostHogRemoteConfig {
                     callback?(result)
                     return
                 }
-
-                self.processErrorTrackingConfig(nil)
 
                 // Grab the request ID and evaluated timestamp from the response
                 let requestId = data["requestId"] as? String
@@ -861,12 +857,6 @@ class PostHogRemoteConfig {
             return triggerGroupsEvaluator.evaluate(sessionId: sessionId, flags: flags)
         }
     #endif
-
-    private func processErrorTrackingConfig(_ data: [String: Any]?) {
-        // fall back to the cached remote config (survives reset()) so autocapture re-arms
-        guard let source = data ?? remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return }
-        applyErrorTrackingConfig(from: source)
-    }
 
     private func preloadErrorTrackingConfig() {
         guard let cached = remoteConfigLock.withLock({ getCachedRemoteConfig() }) else { return }

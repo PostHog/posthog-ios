@@ -521,13 +521,13 @@ enum PostHogRemoteConfigTest {
             config.preloadFeatureFlags = false
             let sut = getSut(config: config)
 
-            await withCheckedContinuation { continuation in
-                sut.reloadRemoteConfig { _ in
-                    continuation.resume()
-                }
-                sut.reloadRemoteConfig()
-            }
+            let bothLoaded = AsyncLatch(count: 2)
+            sut.reloadRemoteConfig { _ in bothLoaded.signal() }
+            sut.reloadRemoteConfig { _ in bothLoaded.signal() }
+            // Both calls send a request, and a late response overwrites the on-disk config the next test uses.
+            await bothLoaded.wait(timeout: testRequestTimeout)
 
+            #expect(bothLoaded.isSignaled)
             #expect(sut.getRemoteConfig() != nil)
         }
     }

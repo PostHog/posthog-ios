@@ -114,6 +114,21 @@
             try await Task.sleep(nanoseconds: 200_000_000)
         }
 
+        /// Holds `layer` a quarter of the way from `from` to its model value, so assertions cannot race the
+        /// animation's completion. Remove `heldAnimationKey` to let the layer settle.
+        private func holdAnimation(_ keyPath: String, from: Any, on layer: CALayer) {
+            let animation = CABasicAnimation(keyPath: keyPath)
+            animation.fromValue = from
+            animation.toValue = layer.value(forKeyPath: keyPath)
+            animation.duration = 2
+            animation.timingFunction = CAMediaTimingFunction(name: .linear)
+            animation.speed = 0
+            animation.timeOffset = 0.5
+            layer.add(animation, forKey: heldAnimationKey)
+        }
+
+        private let heldAnimationKey = "privacy-held"
+
         private func present(_ controller: UIViewController, over presenter: UIViewController,
                              in harness: Harness, style: UIModalPresentationStyle = .overFullScreen) async throws
         {
@@ -359,11 +374,13 @@
             let h = try Harness(root: base.controller)
             defer { h.close() }
             try await settle(h.window)
-            UIView.animate(withDuration: 2, delay: 0, options: .curveLinear) { base.manual.view.alpha = 0 }
-            try await Task.sleep(nanoseconds: 300_000_000)
+            base.manual.view.alpha = 0
+            holdAnimation("opacity", from: 1, on: base.manual.view.layer)
+            try await settle(h.window)
             let opacity = try #require(base.manual.view.layer.presentation()?.opacity)
             try #require(opacity > 0 && opacity < 1)
             try h.expectMasked(base.manual.view)
+            base.manual.view.layer.removeAnimation(forKey: heldAnimationKey)
             try await wait { (base.manual.view.layer.presentation()?.opacity ?? 0) == 0 }
         }
 
@@ -375,15 +392,14 @@
             let cover = UIViewController()
             cover.view.backgroundColor = .white
             try await present(cover, over: base.controller, in: h)
-            cover.view.alpha = 0
+            holdAnimation("opacity", from: 0, on: cover.view.layer)
             try await settle(h.window)
-            UIView.animate(withDuration: 2, delay: 0, options: .curveLinear) { cover.view.alpha = 1 }
-            try await Task.sleep(nanoseconds: 300_000_000)
             let opacity = try #require(cover.view.layer.presentation()?.opacity)
             try #require(opacity > 0.05 && opacity < 0.8)
             try #require(base.controller.view.window === h.window)
             #expect(base.controller.transitionCoordinator == nil && cover.transitionCoordinator == nil)
             try h.expectMasked(base, context: "cover still translucent")
+            cover.view.layer.removeAnimation(forKey: heldAnimationKey)
             try await wait { (cover.view.layer.presentation()?.opacity ?? 0) >= 1 }
         }
 
@@ -415,21 +431,12 @@
             try #require(container !== h.window && !base.controller.view.isDescendant(of: container))
             let layer = property == "ancestorOpacity" ? container.layer : cover.view.layer
             switch property {
-            case "background": cover.view.backgroundColor = .clear
-            case "rotation": cover.view.transform = CGAffineTransform(rotationAngle: .pi / 12)
-            case "cornerRadius": layer.cornerRadius = 100
-            default: container.alpha = 0
+            case "background": holdAnimation("backgroundColor", from: UIColor.clear.cgColor, on: layer)
+            case "rotation": holdAnimation("transform", from: NSValue(caTransform3D: CATransform3DMakeRotation(.pi / 12, 0, 0, 1)), on: layer)
+            case "cornerRadius": holdAnimation("cornerRadius", from: 100, on: layer)
+            default: holdAnimation("opacity", from: 0, on: layer)
             }
             try await settle(h.window)
-            UIView.animate(withDuration: 2, delay: 0, options: .curveLinear) {
-                switch property {
-                case "background": cover.view.backgroundColor = .white
-                case "rotation": cover.view.transform = .identity
-                case "cornerRadius": layer.cornerRadius = 0
-                default: container.alpha = 1
-                }
-            }
-            try await Task.sleep(nanoseconds: 300_000_000)
             let rendered = try #require(layer.presentation())
             switch property {
             case "background": try #require((rendered.backgroundColor?.alpha ?? 1) < 0.8)
@@ -438,7 +445,7 @@
             default: try #require(rendered.opacity > 0 && rendered.opacity < 0.8)
             }
             try h.expectMasked(base, context: "animated \(property)")
-            try await wait { layer.animationKeys()?.isEmpty ?? true }
+            layer.removeAnimation(forKey: heldAnimationKey)
             try await settle(h.window)
             #expect(try h.rects().isEmpty, "Settled opaque cover must still remove stale masks")
         }

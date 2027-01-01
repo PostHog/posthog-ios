@@ -53,7 +53,7 @@ class PostHogReplayQueueTests {
         )
     }
 
-    private func waitUntil(timeoutNanoseconds: UInt64 = 1_000_000_000,
+    private func waitUntil(timeoutNanoseconds: UInt64 = UInt64(testRequestTimeout * 1_000_000_000),
                            pollNanoseconds: UInt64 = 10_000_000,
                            condition: () -> Bool) async
     {
@@ -184,7 +184,7 @@ class PostHogReplayQueueTests {
         queue.flush()
         try await waitForSnapshotRequest(server)
         // Request arrival precedes the response callback that removes the queued snapshot.
-        await waitUntil(timeoutNanoseconds: UInt64(testRequestTimeout * 1_000_000_000)) {
+        await waitUntil {
             queue.depth == 0
         }
 

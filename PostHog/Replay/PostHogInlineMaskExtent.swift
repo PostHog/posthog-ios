@@ -243,9 +243,30 @@
             return false
         }
 
+        /// Whether `node` is attached under `root` with neither itself nor any ancestor up to `root` hidden.
+        static func isDrawn(_ node: MirrorNode, root: MirrorNode) -> Bool {
+            var current: MirrorNode? = node
+            while let layer = current {
+                if layer.isHidden { return false }
+                if layer === root { return true }
+                current = layer.superlayer
+            }
+            return false
+        }
+
+        /// Whether `node` is a `CALayer.mask` or inside a mask's sublayer tree.
+        static func isMaskSubtree(_ node: MirrorNode) -> Bool {
+            var current: MirrorNode? = node
+            while let layer = current {
+                if let parent = layer.superlayer, parent.mask === layer { return true }
+                current = layer.superlayer
+            }
+            return false
+        }
+
         /// The rect, in bounds coordinates, the copy's own drawing can reach: its bounds, or past them for a shape's
         /// path and stroke and contents that don't scale to the bounds. A filter's spread (a blur's fringe) isn't counted.
-        private static func drawnRect(_ copy: MirrorNode) -> CGRect {
+        static func drawnRect(_ copy: MirrorNode) -> CGRect {
             let bounds = copy.bounds
             guard !copy.masksToBounds else { return bounds }
             var rect = bounds
@@ -264,11 +285,11 @@
         }
 
         /// The part of `rect` (window coordinates) to cover in a copy placed by `toWindow`, in its bounds coordinates:
-        /// out to whole output pixels at `scale`, and clipped to the bounds unless the content can spill past them.
-        static func hole(_ rect: CGRect, in copy: MirrorNode, toWindow: CGAffineTransform, scale: CGFloat) -> CGRect? {
+        /// out to whole output pixels at `scale` plus `outset` more, and clipped to the bounds unless the content can spill past them.
+        static func hole(_ rect: CGRect, in copy: MirrorNode, toWindow: CGAffineTransform, scale: CGFloat, outset: CGFloat = 0) -> CGRect? {
             guard abs(toWindow.a * toWindow.d - toWindow.b * toWindow.c) > .ulpOfOne, scale > 0 else { return nil }
             // A cover edge inside a pixel would leave that pixel to rounding.
-            let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+            let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral.insetBy(dx: -outset, dy: -outset)
             let local = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale).concatenating(toWindow.inverted()))
             let hole = local.intersection(drawnRect(copy))
             return hole.isNull || hole.isEmpty ? nil : hole
@@ -297,57 +318,142 @@
             let copies: Set<ObjectIdentifier>
         }
 
-        /// Masks what's painted under each drawn reporter copy before it, and places each rect-only region where the
-        /// mirror draws its copies (shadow included): the live rect can span the window while an ancestor the
-        /// presentation tree can't be read through moves. Returns the regions masked inline and, by index, the drawn
-        /// rects of rect-only regions. A region with no drawn copy keeps its rect.
-        mutating func redactExtents(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> (masked: Set<Int>, drawnRects: [Int: [CGRect]]) {
-            guard let root else { return ([], [:]) }
-            let (reporters, rectOnly) = tracked(regions)
-            // Flattened once, and only when a region needs it.
-            let tracked = (reporters + rectOnly).reduce(into: Set<ObjectIdentifier>()) { $0.formUnion($1.copies) }
-            guard !tracked.isEmpty,
-                  let tree = PostHogInlineMask.ExtentTree(root: root, copies: index, tracked: tracked)
-            else { return ([], [:]) }
-            var drawnRects: [Int: [CGRect]] = [:]
-            for region in rectOnly {
-                let reach = tree.drawnEntries(of: region.copies).map { $0.frame.union($0.shadow ?? .null) }
-                if !reach.isEmpty { drawnRects[region.region] = reach }
-            }
-            for reporter in reporters {
-                let drawn = tree.drawnEntries(of: reporter.copies)
-                guard !drawn.isEmpty else {
-                    hedgeLog("[Session Replay] Mask reporter not drawn in the mirror; masking its measured rect.")
-                    redactExtent(regions[reporter.region].rect, in: tree, reporter: reporter.copies)
-                    continue
-                }
-                // Each copy is its own extent, ordered against itself: a portal draws the reporter again elsewhere.
-                for entry in drawn {
-                    redactExtent(entry.frame, in: tree, reporter: [ObjectIdentifier(entry.copy)])
-                }
-            }
-            #if TESTING
-                mask.extentStatsForTesting.count = reporters.count
-            #endif
-            return (Set(reporters.map(\.region)), drawnRects)
+        private struct TrackedRegions {
+            var reporters: [Tracked] = []
+            var uncopiedReporters: [Int] = []
+            var rectOnly: [Tracked] = []
         }
 
-        /// The reporter and rect-only regions with a copy in the mirror, and their copies.
-        private func tracked(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> (reporters: [Tracked], rectOnly: [Tracked]) {
-            var reporters: [Tracked] = []
-            var rectOnly: [Tracked] = []
+        /// Masks what's painted under each drawn reporter copy before it, and places each rect-only region where the
+        /// mirror draws its copies (shadow included): the live rect can span the window while an ancestor the
+        /// presentation tree can't be read through moves. Extent reporters with no copy in the mirror keep their rect
+        /// and only pin mutable backing stores (or black out written-in-place contents) intersecting that rect on main
+        /// before `materialize`, leaving non-mutable layers untouched and skipping `ExtentTree` when no tracked region
+        /// needs it. Returns the regions masked inline and, by index, drawn rects for rect-only regions or outset rects
+        /// for uncopied extent reporters over a downsampled pin. A region with no drawn copy keeps its rect.
+        mutating func redactExtents(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> (masked: Set<Int>, drawnRects: [Int: [CGRect]]) {
+            guard let root else { return ([], [:]) }
+            let trackedRegions = tracked(regions)
+            let outputFrame = CGRect(origin: .zero, size: root.bounds.size)
+            // A full-frame rect already blacks out the whole output image in the rect pass. Keep off-screen rects so a
+            // mirrored layer spanning past the window edge is still pinned before it can redraw on screen.
+            let uncopiedRects = trackedRegions.uncopiedReporters.compactMap { regionIndex -> (Int, CGRect)? in
+                let rect = regions[regionIndex].rect
+                guard !rect.isNull, !rect.isEmpty, !rect.contains(outputFrame) else { return nil }
+                return (regionIndex, rect)
+            }
+            var masked: Set<Int> = []
+            var drawnRects: [Int: [CGRect]] = [:]
+            // Flattened once, and only when a tracked region needs it.
+            let tracked = (trackedRegions.reporters + trackedRegions.rectOnly).reduce(into: Set<ObjectIdentifier>()) { $0.formUnion($1.copies) }
+            if !tracked.isEmpty, let tree = PostHogInlineMask.ExtentTree(root: root, copies: index, tracked: tracked) {
+                for region in trackedRegions.rectOnly {
+                    let reach = tree.drawnEntries(of: region.copies).map { $0.frame.union($0.shadow ?? .null) }
+                    if !reach.isEmpty { drawnRects[region.region] = reach }
+                }
+                for reporter in trackedRegions.reporters {
+                    let drawn = tree.drawnEntries(of: reporter.copies)
+                    guard !drawn.isEmpty else {
+                        hedgeLog("[Session Replay] Mask reporter not drawn in the mirror; masking its measured rect.")
+                        redactExtent(regions[reporter.region].rect, in: tree, reporter: reporter.copies)
+                        continue
+                    }
+                    // Each copy is its own extent, ordered against itself: a portal draws the reporter again elsewhere.
+                    for entry in drawn {
+                        redactExtent(entry.frame, in: tree, reporter: [ObjectIdentifier(entry.copy)])
+                    }
+                }
+                #if TESTING
+                    mask.extentStatsForTesting.count = trackedRegions.reporters.count
+                #endif
+                masked = Set(trackedRegions.reporters.map(\.region))
+            }
+            for (regionIndex, rect) in uncopiedRects {
+                hedgeLog("[Session Replay] Mask reporter has no copy in the mirror; pinning mutable contents under its measured rect.")
+                if let outset = pinMutableContents(under: rect, in: root, outputFrame: outputFrame) {
+                    drawnRects[regionIndex] = [outset]
+                }
+            }
+            return (masked, drawnRects)
+        }
+
+        /// Main thread. Freezes every drawn live backing store intersecting `rect` (and all its sibling copies), or
+        /// blacks out written-in-place contents, without touching non-mutable layers. Returns a 1-output-pixel outset rect
+        /// when an intersecting store is downsampled and the outset rect intersects `outputFrame`.
+        private mutating func pinMutableContents(under rect: CGRect, in root: MirrorNode, outputFrame: CGRect) -> CGRect? {
+            guard !index.mutableCopies.isEmpty else { return nil }
+            var resampled = false
+            for node in index.mutableCopies {
+                guard !visited.contains(ObjectIdentifier(node)),
+                      PostHogInlineMask.isDrawn(node, root: root)
+                else { continue }
+                let frame = index.windowFrame(of: node, root: root, local: PostHogInlineMask.drawnRect(node))
+                let frameUnknown = frame.isNull || !frame.minX.isFinite || !frame.minY.isFinite || !frame.width.isFinite || !frame.height.isFinite
+                guard frameUnknown || frame.intersects(rect) else { continue }
+                if node.pinnedDownsampled { resampled = true }
+                let source = index.source(of: node)
+                let allCopies = source.map { index.copies(of: $0) } ?? [node]
+                if node.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) == true {
+                    blackOutGroup(allCopies)
+                    continue
+                }
+                guard node.liveBackingStore != nil else { continue }
+                let group = allCopies.filter { PostHogInlineMask.isDrawn($0, root: root) }
+                guard let pinnedResampled = pinBackingStores(group) else {
+                    blackOutGroup(allCopies)
+                    continue
+                }
+                resampled = resampled || pinnedResampled
+            }
+            guard resampled, scale > 0, scale.isFinite else { return nil }
+            let outsetRect = rect
+                .applying(CGAffineTransform(scaleX: scale, y: scale))
+                .integral
+                .insetBy(dx: -1, dy: -1)
+                .applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            guard outsetRect.minX.isFinite, outsetRect.minY.isFinite,
+                  outsetRect.width.isFinite, outsetRect.height.isFinite,
+                  outsetRect.intersects(outputFrame)
+            else { return nil }
+            return outsetRect
+        }
+
+        private mutating func blackOutGroup(_ group: [MirrorNode]) {
+            for sibling in group {
+                visited.insert(ObjectIdentifier(sibling))
+                if PostHogInlineMask.isMaskSubtree(sibling) {
+                    // Opaque black has alpha 1.0 and would reveal pixels the mask hid; clear and hide it instead.
+                    sibling.isHidden = true
+                    sibling.contents = nil
+                    sibling.backgroundColor = nil
+                    sibling.sublayers = []
+                } else {
+                    PostHogInlineMask.blackOut(sibling, [.content, .fill, .colors, .edges])
+                }
+            }
+        }
+
+        /// The reporter and rect-only regions with a copy in the mirror (and their copies), plus extent reporters with
+        /// no copy in the mirror.
+        private func tracked(_ regions: [PostHogReplayIntegration.MaskedRegion]) -> TrackedRegions {
+            var result = TrackedRegions()
             for (regionIndex, region) in regions.enumerated() where region.inline != .owned {
                 guard let layer = (region.object as? UIView)?.layer ?? (region.object as? CALayer) else { continue }
                 let copies = Set(index.copies(of: layer).map(ObjectIdentifier.init))
-                guard !copies.isEmpty else { continue }
+                if copies.isEmpty {
+                    if case .extent = region.inline, isExtentEnabled {
+                        result.uncopiedReporters.append(regionIndex)
+                    }
+                    continue
+                }
                 let tracked = Tracked(region: regionIndex, copies: copies)
                 switch region.inline {
                 case .owned: break
-                case .extent: if isExtentEnabled { reporters.append(tracked) }
-                case .rectOnly, .portal: rectOnly.append(tracked)
+                case .extent: if isExtentEnabled { result.reporters.append(tracked) }
+                case .rectOnly, .portal: result.rectOnly.append(tracked)
                 }
             }
-            return (reporters, rectOnly)
+            return result
         }
 
         private var isExtentEnabled: Bool {
@@ -481,10 +587,18 @@
                                              others: [MirrorNode]) -> Bool
         {
             guard kind.allowsCover, let toWindow = entry.coverable, PostHogInlineMask.layerAllowsCover(entry.copy),
-                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false)
+                  !(entry.copy.contents.map(PostHogGPUMirrorCapture.isWrittenInPlace) ?? false),
+                  let resampled = pinBackingStore(of: entry.copy, others: others)
             else { return false }
-            apply(PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale), to: entry.copy, others: others)
+            let hole = PostHogInlineMask.hole(rect, in: entry.copy, toWindow: toWindow, scale: scale, outset: resampled ? 1 : 0)
+            apply(hole, to: entry.copy, others: others)
             return true
+        }
+
+        /// Whether `other` can take the same bounds-space cover as `copy` (otherwise `apply` blacks it out whole).
+        private static func canCover(_ other: MirrorNode, matching copy: MirrorNode) -> Bool {
+            other.bounds == copy.bounds && CATransform3DIsIdentity(other.sublayerTransform) && !other.isGeometryFlipped
+                && PostHogInlineMask.layerAllowsCover(other) && !PostHogInlineMask.ancestorFadesApart(other)
         }
 
         /// Covers the hole in `copy` and in each other copy of its source: a hole in bounds coordinates is the same
@@ -494,15 +608,93 @@
             guard let hole else { return }
             PostHogInlineMask.cover(hole, in: copy)
             for other in others {
-                if other.bounds == copy.bounds, CATransform3DIsIdentity(other.sublayerTransform), !other.isGeometryFlipped,
-                   PostHogInlineMask.layerAllowsCover(other), !PostHogInlineMask.ancestorFadesApart(other)
-                {
+                if Self.canCover(other, matching: copy) {
                     PostHogInlineMask.cover(hole, in: other)
                 } else {
                     visited.insert(ObjectIdentifier(other))
                     PostHogInlineMask.blackOut(other, [.content, .fill, .colors, .edges])
                 }
             }
+        }
+
+        private struct PinnedStore {
+            let store: AnyObject
+            let size: CGSize
+            let gravity: CALayerContentsGravity
+            let scale: CGFloat
+            let rect: CGRect
+            let center: CGRect
+            let image: CGImage
+            let pinnedScale: CGFloat
+            let resampled: Bool
+        }
+
+        /// Main thread. Gives `copy` and each coverable sibling copy sharing a backing store a bitmap of the buffer it
+        /// shows now: a host redraw swaps the store's buffers in place, and `prepareBackingStores` copies it only later
+        /// on `encodeQueue`, so a redraw before then would show new content under covers placed for the old. Nil when
+        /// one can't be drawn within the budget or has a contents transform; true when one was drawn below its own scale,
+        /// whose coarser pixels can blend across the cover's edge.
+        private mutating func pinBackingStore(of copy: MirrorNode, others: [MirrorNode]) -> Bool? {
+            pinBackingStores([copy] + others.filter { Self.canCover($0, matching: copy) })
+        }
+
+        private mutating func pinBackingStores(_ nodes: [MirrorNode]) -> Bool? {
+            // The bitmap is drawn upright into bounds, which a contents transform would turn or move again.
+            for node in nodes where node.liveBackingStore != nil {
+                if PostHogGPUMirrorCapture.contentsTransformKey.flatMap({ $0.changedValue(in: node) }) != nil {
+                    return nil
+                }
+            }
+            var resampled = false
+            var shared: PinnedStore?
+            for node in nodes {
+                if node.pinnedDownsampled { resampled = true }
+                guard let store = node.liveBackingStore else { continue }
+                if let shared,
+                   shared.store === (store as AnyObject),
+                   node.bounds.size == shared.size,
+                   node.contentsGravity == shared.gravity,
+                   node.contentsScale == shared.scale,
+                   node.contentsRect == shared.rect,
+                   node.contentsCenter == shared.center,
+                   !shared.resampled || shared.pinnedScale >= requiredPinScale(for: node) - 0.001
+                {
+                    node.applyPinnedBackingStore(shared.image, scale: shared.pinnedScale, resampled: shared.resampled)
+                    resampled = resampled || shared.resampled
+                    continue
+                }
+                let remainingBytes = PostHogInlineMask.maxCacheBytes - pinnedBytes
+                let maxPixels = min(PostHogInlineMask.maxBitmapBytes, remainingBytes) / 4
+                let originalGravity = node.contentsGravity
+                let originalScale = node.contentsScale
+                let originalRect = node.contentsRect
+                let originalCenter = node.contentsCenter
+                guard maxPixels > 0,
+                      let pinned = node.pinBackingStore(captureScale: scale, maxPixels: maxPixels, toWindow: resolvedToWindow(for: node))
+                else { return nil }
+                pinnedBytes += pinned.bytes
+                resampled = resampled || pinned.resampled
+                if shared == nil, let image = node.contents, CFGetTypeID(image as AnyObject) == CGImage.typeID {
+                    // swiftlint:disable:next force_cast
+                    shared = PinnedStore(store: store as AnyObject, size: node.bounds.size, gravity: originalGravity,
+                                         scale: originalScale, rect: originalRect, center: originalCenter,
+                                         image: image as! CGImage, pinnedScale: node.contentsScale, resampled: pinned.resampled)
+                }
+            }
+            return resampled
+        }
+
+        private func resolvedToWindow(for node: MirrorNode) -> CGAffineTransform? {
+            node.placement?.toWindow ?? root.flatMap { node.affineTransform(to: $0) }
+        }
+
+        private func requiredPinScale(for node: MirrorNode) -> CGFloat {
+            MirrorNode.copyPixelScale(
+                contentsScale: node.contentsScale,
+                contentsGravity: node.contentsGravity,
+                toWindow: resolvedToWindow(for: node),
+                captureScale: scale
+            )
         }
 
         private mutating func hide(_ copy: MirrorNode) {

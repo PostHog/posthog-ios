@@ -23,15 +23,29 @@
             let renderer: CARenderer
             let queue: MTLCommandQueue
             let scale: CGFloat
-            let wrapper = CALayer()
+            /// Owned by the main thread only so `CATransaction.commit()` never runs off-main.
+            private var wrapper: CALayer?
             let pixelBounds: CGRect
             /// The clear the latest `render` encoded: the only part of a render whose result can be checked, since
             /// CARenderer doesn't expose its own command buffer.
             private var lastClear: MTLCommandBuffer?
+            /// Held across `CARenderer.render()` on `encodeQueue` and `wrapper` attachment/detachment on main so
+            /// `CARenderer` never reads `wrapper` while main mutates its sublayers.
+            private let renderLock = NSLock()
+            private let stateLock = NSLock()
+            /// Token of the root layer currently attached to `wrapper`; read off-main by `renderIfAttached` instead
+            /// of touching `wrapper.sublayers`. Monotonic so a replaced frame can never match a later root that
+            /// reuses a deallocated layer's address.
+            private var attachedToken: UInt64?
+            /// Strictly increasing counter for `attachedToken`, guarded by `stateLock`.
+            private var nextAttachmentToken: UInt64 = 0
+            /// True when `detachOnMain` landed while `render()` held `renderLock` and needs a follow-up hop to main.
+            private var detachPending = false
             /// The texture's layout, BGRA premultiplied.
             static let bgraBitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-            /// Any thread: the layer changes commit in the calling thread's own transaction.
+            /// Any thread: creates only the Metal texture and `CARenderer`. Call `prepareWrapperOnMain()` on main
+            /// before rendering.
             private init(texture: MTLTexture, queue: MTLCommandQueue, scale: CGFloat) {
                 self.texture = texture
                 self.scale = scale
@@ -40,6 +54,13 @@
                 options[kCARendererColorSpace] = CGColorSpace(name: CGColorSpace.sRGB)
                 renderer = CARenderer(mtlTexture: texture, options: options)
                 pixelBounds = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
+                renderer.bounds = pixelBounds
+            }
+
+            func prepareWrapperOnMain() {
+                dispatchPrecondition(condition: .onQueue(.main))
+                guard wrapper == nil else { return }
+                let wrapper = CALayer()
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 wrapper.anchorPoint = .zero
@@ -51,11 +72,94 @@
                 wrapper.isGeometryFlipped = true
                 CATransaction.commit()
                 renderer.layer = wrapper
-                renderer.bounds = pixelBounds
+                self.wrapper = wrapper
             }
 
+            func attachOnMain(_ makeRoot: () -> CALayer) -> UInt64? {
+                dispatchPrecondition(condition: .onQueue(.main))
+                prepareWrapperOnMain()
+                guard let wrapper else { return nil }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let root = makeRoot()
+                return renderLock.withLock {
+                    let previous = wrapper.sublayers
+                    wrapper.sublayers = [root]
+                    previous?.forEach(Frame.tearDown)
+                    CATransaction.commit()
+                    CATransaction.flush()
+                    return stateLock.withLock {
+                        nextAttachmentToken &+= 1
+                        attachedToken = nextAttachmentToken
+                        detachPending = false
+                        return nextAttachmentToken
+                    }
+                }
+            }
+
+            /// Encodes a render of the wrapper's committed tree on `queue` if `token` is still attached, without
+            /// waiting for the GPU. Never mutates `CALayer`s or commits a `CATransaction`.
+            func renderIfAttached(_ token: UInt64) -> Bool {
+                let rendered: Bool = renderLock.withLock {
+                    guard stateLock.withLock({ attachedToken == token }) else { return false }
+                    return render()
+                }
+                if stateLock.withLock({ detachPending && attachedToken == token }) {
+                    DispatchQueue.main.async { [self] in
+                        detachOnMain(token: token)
+                    }
+                }
+                return rendered
+            }
+
+            /// Main thread. Detaches and tears down `wrapper.sublayers` if `token` is still attached without blocking
+            /// main on an in-flight `render()`; defers back to main once `render()` finishes if `renderLock` is held.
+            func detachOnMain(token: UInt64) {
+                dispatchPrecondition(condition: .onQueue(.main))
+                guard stateLock.withLock({ attachedToken == token }) else { return }
+                if renderLock.try() {
+                    detachUnderRenderLockOnMain(token: token)
+                    renderLock.unlock()
+                    return
+                }
+                stateLock.withLock {
+                    if attachedToken == token { detachPending = true }
+                }
+                // Close the window where `renderIfAttached` unlocked `renderLock` and checked `detachPending` right
+                // before we set it above.
+                if renderLock.try() {
+                    detachUnderRenderLockOnMain(token: token)
+                    renderLock.unlock()
+                }
+            }
+
+            private func detachUnderRenderLockOnMain(token: UInt64) {
+                guard stateLock.withLock({ attachedToken == token }) else { return }
+                replaceSublayersOnMain(nil, flush: false)
+                stateLock.withLock {
+                    attachedToken = nil
+                    detachPending = false
+                }
+            }
+
+            private func replaceSublayersOnMain(_ sublayers: [CALayer]?, flush: Bool) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let detached = wrapper?.sublayers ?? []
+                wrapper?.sublayers = sublayers
+                detached.forEach(Frame.tearDown)
+                CATransaction.commit()
+                if flush { CATransaction.flush() }
+            }
+
+            #if TESTING
+                var hasAttachedFrameForTesting: Bool {
+                    stateLock.withLock { attachedToken != nil } || !(wrapper?.sublayers ?? []).isEmpty
+                }
+            #endif
+
             /// Encodes a render of the wrapper's committed tree on `queue`, without waiting for it.
-            func render() -> Bool {
+            private func render() -> Bool {
                 guard let clear = clear() else { return false }
                 lastClear = clear
                 renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
@@ -81,23 +185,27 @@
                 fence.commit()
             }
 
-            /// Off-main. Renders a small tree with the content kinds UI screens use, so the renderer's pipelines
-            /// exist before the first capture, and waits for the GPU. Leaves the wrapper empty.
-            func warmUp() {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                wrapper.sublayers = [Self.warmUpTree()]
-                CATransaction.commit()
-                CATransaction.flush()
+            /// Main thread. Attaches a small tree with the content kinds UI screens use, before `renderWarmUpAndWait`
+            /// compiles the renderer's pipelines off-main.
+            func attachWarmUpTreeOnMain() {
+                dispatchPrecondition(condition: .onQueue(.main))
+                prepareWrapperOnMain()
+                replaceSublayersOnMain([Self.warmUpTree()], flush: true)
+            }
+
+            /// Off-main. Runs the warm-up render and waits for the GPU so the renderer's pipelines exist before the
+            /// first capture, without committing any `CATransaction`.
+            func renderWarmUpAndWait() {
                 if render(), let fence = queue.makeCommandBuffer() {
                     fence.commit()
                     fence.waitUntilCompleted()
                 }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                wrapper.sublayers = nil
-                CATransaction.commit()
-                CATransaction.flush()
+            }
+
+            func detachWarmUpTreeOnMain() {
+                dispatchPrecondition(condition: .onQueue(.main))
+                guard wrapper != nil else { return }
+                replaceSublayersOnMain(nil, flush: false)
             }
 
             private func clear() -> MTLCommandBuffer? {

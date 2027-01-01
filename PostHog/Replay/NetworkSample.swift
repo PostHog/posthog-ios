@@ -18,6 +18,10 @@
         var httpMethod: String?
         var duration: Int64?
         var decodedBodySize: Int64?
+        var requestHeaders: [String: String]?
+        var responseHeaders: [String: String]?
+        var requestBody: String?
+        var responseBody: String?
 
         init(sessionId: String, timeOrigin: Date, url: String? = nil) {
             self.timeOrigin = timeOrigin
@@ -41,6 +45,14 @@
             dict["duration"] = duration
 
             dict["transferSize"] = decodedBodySize
+
+            dict["requestHeaders"] = requestHeaders
+
+            dict["responseHeaders"] = responseHeaders
+
+            dict["requestBody"] = requestBody
+
+            dict["responseBody"] = responseBody
 
             return dict
         }

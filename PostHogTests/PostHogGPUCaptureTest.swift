@@ -1,6 +1,7 @@
 #if os(iOS) && canImport(Metal) && (!SWIFT_PACKAGE || SessionReplay)
     import Foundation
     import IOSurface
+    import Metal
     @testable import PostHog
     import QuartzCore
     import SwiftUI
@@ -35,9 +36,13 @@
         }
     }
 
-    /// Draws white with a magenta block at `secretX`, redrawing its own backing store in place on each change.
+    /// Draws white with one or more magenta blocks, redrawing its own backing store in place on each change.
     private final class SlidingSecretView: UIView {
         var secretX: CGFloat = 10 {
+            didSet { setNeedsDisplay() }
+        }
+
+        var extraSecretX: CGFloat? {
             didSet { setNeedsDisplay() }
         }
 
@@ -50,6 +55,19 @@
             UIRectFill(bounds)
             UIColor.magenta.setFill()
             UIRectFill(CGRect(x: secretX, y: 10, width: 60, height: 80))
+            if let extraSecretX {
+                UIRectFill(CGRect(x: extraSecretX, y: 10, width: 40, height: 80))
+            }
+        }
+    }
+
+    /// White, with a green tab near its bottom-right corner, so a frame shows where and which way up its pixels landed.
+    private final class CornerTabView: UIView {
+        override func draw(_: CGRect) {
+            UIColor.white.setFill()
+            UIRectFill(bounds)
+            UIColor.green.setFill()
+            UIRectFill(CGRect(x: 120, y: 70, width: 30, height: 20))
         }
     }
 
@@ -2534,31 +2552,37 @@
         }
 
         /// A GPU capture during which `redraw` runs on main after turn 1 froze the mirror: while the encode is held on
-        /// its queue, or in turn 1 itself, before the next turn hands the frame off.
-        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () async throws -> Void) async throws -> Pixels {
+        /// its queue, or before that queue makes the frame's layers, as when it's still busy with the previous frame.
+        private func capture(_ fixture: GPUCaptureFixture, redrawingWhileEncodeHeld held: Bool, redraw: @escaping () -> Void) async throws -> Pixels {
+            guard held else {
+                fixture.window.layoutIfNeeded()
+                CATransaction.flush()
+                let release = blockEncodeQueue()
+                let result = await withCheckedContinuation { continuation in
+                    fixture.integration.gpuPathCaptureForTesting(window: fixture.window, mirror: fixture.mirror, scale: 1) {
+                        continuation.resume(returning: $0)
+                    }
+                    redraw()
+                    release()
+                }
+                return try Pixels(#require(result).image)
+            }
             let entered = DispatchSemaphore(value: 0)
             let proceed = DispatchSemaphore(value: 0)
-            if held {
-                PostHogReplayIntegration.beforeEncodeForTesting = {
-                    entered.signal()
-                    proceed.wait()
-                    return true
-                }
+            PostHogReplayIntegration.beforeEncodeForTesting = {
+                entered.signal()
+                proceed.wait()
+                return true
             }
             defer { PostHogReplayIntegration.beforeEncodeForTesting = nil }
             async let result = capture(fixture)
-            if held {
-                while entered.wait(timeout: .now()) == .timedOut {
-                    try await Task.sleep(nanoseconds: 1_000_000)
-                }
-                try await redraw()
-                // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
-                try await Task.sleep(nanoseconds: 50_000_000)
-                proceed.signal()
-            } else {
-                await Task.yield()
-                try await redraw()
+            while entered.wait(timeout: .now()) == .timedOut {
+                try await Task.sleep(nanoseconds: 1_000_000)
             }
+            redraw()
+            // Run-loop turns, so the redraw is committed and displayed as the app's own commit would.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            proceed.signal()
             return try await Pixels(result.image)
         }
 
@@ -2597,10 +2621,937 @@
                     paint.background = last ? .yellow : (step.isMultiple(of: 2) ? .cyan : .white)
                     reporter.frame.origin.x = 100
                     CATransaction.flush()
-                    if redrawWhileEncodeHeld { try await Task.sleep(nanoseconds: 20_000_000) }
                 }
             }
             expectNoMagenta(pixels, "draw held=\(redrawWhileEncodeHeld) redraws=\(redraws)")
+        }
+
+        @Test("A drawn layer partly covered for a postHogMask extent shows its uncovered pixels where and as the app drew them")
+        func partlyCoveredDrawnLayerKeepsItsUncoveredPixels() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.window.addSubview(CornerTabView(frame: CGRect(x: 20, y: 40, width: 160, height: 100)))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let isGreen: (RGBA) -> Bool = { $0.green > 200 && $0.red < 60 && $0.blue < 60 }
+            let tab = CGRect(x: 140, y: 110, width: 30, height: 20)
+            #expect(pixels.count(in: tab.insetBy(dx: 1, dy: 1), where: isGreen) == 28 * 18)
+            #expect(pixels.count(where: isGreen) == pixels.count(in: tab, where: isGreen), "green outside the tab")
+            #expect(pixels.count(in: reporter.frame, where: Self.isBlack) == 80 * 100)
+        }
+
+        @Test("A drawn layer at a fractional window origin, partly covered for a postHogMask extent, tints no pixel past the cover with the covered pixels")
+        func partlyCoveredLayerAtFractionalOriginBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 160, height: 100))
+            // Magenta from window x 40 to 100, flush with the reporter's left and right edges.
+            paint.secretX = 19.5
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 40, y: 40, width: 60, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right part kept, so the layer was covered, not replaced")
+        }
+
+        @Test("A second postHogMask extent on an already-pinned downsampled layer at a fractional origin still bleeds nothing past its cover")
+        func secondReporterOnDownsampledPinAtFractionalOriginBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 200, height: 100))
+            // Magenta flush with both reporters' edges (window x 40..100 and x 140..180), so whichever reporter runs
+            // second in registry order exercises the already-pinned downsampled path.
+            paint.secretX = 19.5
+            paint.extraSecretX = 119.5
+            fixture.window.addSubview(paint)
+            let firstReporter = PostHogMaskReporterUIView(frame: CGRect(x: 40, y: 40, width: 60, height: 100))
+            let secondReporter = PostHogMaskReporterUIView(frame: CGRect(x: 140, y: 40, width: 40, height: 100))
+            fixture.window.addSubview(firstReporter)
+            fixture.window.addSubview(secondReporter)
+            defer {
+                firstReporter.removeFromSuperview()
+                secondReporter.removeFromSuperview()
+            }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 36, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 36 * 96,
+                    "the middle part kept, so the layer was covered, not replaced")
+        }
+
+        @Test("A partly covered drawn layer too large to pin is replaced whole")
+        func partlyCoveredLayerTooLargeToPinIsReplacedWhole() async throws {
+            let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
+            defer { fixture.close() }
+            // Over the pinned bitmap budget even at one pixel per point.
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 1100, height: 1000))
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let rest = CGRect(x: 100, y: 0, width: 220, height: 640)
+            #expect(pixels.count(in: rest, where: Self.isBlack) == 220 * 640, "the layer was covered, not replaced")
+        }
+
+        @Test("Partly covered drawn layers past the capture's pin budget are replaced whole")
+        func partlyCoveredLayersPastPinBudgetAreReplacedWhole() async throws {
+            let fixture = try await makeFixture(window: makeWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640)))
+            defer { fixture.close() }
+            // Five layers under the per-layer cap (3.6 MB each at 1x); four fit in the 16 MB capture budget, the fifth does not.
+            var strips: [CGRect] = []
+            var reporters: [PostHogMaskReporterUIView] = []
+            defer { reporters.forEach { $0.removeFromSuperview() } }
+            for index in 0 ..< 5 {
+                let x = CGFloat(index) * 64
+                fixture.window.addSubview(SlidingSecretView(frame: CGRect(x: x, y: 0, width: 900, height: 1000)))
+                let reporter = PostHogMaskReporterUIView(frame: CGRect(x: x, y: 0, width: 64, height: 100))
+                fixture.window.addSubview(reporter)
+                reporters.append(reporter)
+                strips.append(CGRect(x: x + 2, y: 102, width: 60, height: 536))
+            }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let replaced = strips.filter { pixels.count(in: $0, where: Self.isBlack) == 60 * 536 }
+            let covered = strips.filter { pixels.count(in: $0) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 60 * 536 }
+            #expect(replaced.count == 1, "expected 1 layer past the capture budget to be replaced whole, got \(replaced.count)")
+            #expect(covered.count == 4, "expected 4 under-budget layers to be covered, got \(covered.count)")
+        }
+
+        @Test("A partly covered drawn layer with a contents transform is replaced whole instead of pinned")
+        func partlyCoveredLayerWithContentsTransformIsReplacedWhole() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let key = try #require(PostHogGPUMirrorCapture.contentsTransformKey)
+            key.set(NSValue(cgAffineTransform: CGAffineTransform(scaleX: -1, y: 1)), on: paint.layer)
+            try #require(key.changedValue(in: paint.layer) != nil)
+            fixture.window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+
+            let pixels = try await Pixels(capture(fixture).image)
+            #expect(pixels.count(where: Self.isMagenta) == 0)
+            let uncovered = CGRect(x: 102, y: 42, width: 76, height: 96)
+            #expect(pixels.count(in: uncovered, where: Self.isBlack) == 76 * 96, "the layer was covered, not replaced")
+        }
+
+        @Test("A drawn layer partly under a postHogMask reporter with no copy in the mirror leaks nothing when redrawn before the encode")
+        func partlyCoveredLayerUnderUncopiedReporterRedrawnBeforeEncodeLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            fixture.window.addSubview(paint)
+            // Non-clipping container far off screen so the mirror far-culls its subtree (leaving the reporter with no
+            // copy in the mirror), while the reporter itself sits back on screen over the left half of `paint`.
+            let offscreen = UIView(frame: CGRect(x: 1200, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -1180, y: 40, width: 80, height: 100))
+            offscreen.addSubview(reporter)
+            fixture.window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                paint.secretX = 90
+                paint.background = .yellow
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "uncopied reporter held=false")
+            #expect(pixels.count(in: CGRect(x: 20, y: 40, width: 80, height: 100), where: Self.isBlack) == 80 * 100)
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right half kept Turn 1 pixels, so the layer was pinned and covered, not redrawn or replaced")
+            #expect(fixture.mask.extentStatsForTesting.count == 0, "reporter had a mirror copy instead of exercising the uncopied path")
+        }
+
+        @Test("A drawn layer spanning the window edge, masked on its off-screen half by an uncopied reporter, leaks nothing if redrawn onto screen before the encode")
+        func edgeSpanningLayerUnderOffscreenUncopiedReporterLeaksNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            // Window is 200x300; `paint` spans x 120..280 with secret initially off screen (x 210..270).
+            let paint = SlidingSecretView(frame: CGRect(x: 120, y: 40, width: 160, height: 100))
+            paint.secretX = 90
+            fixture.window.addSubview(paint)
+            // Reporter sits over the off-screen part (x 205..280), so `place()` culls it and it has no mirror copy.
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 205, y: 40, width: 75, height: 100))
+            fixture.window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                // Redraw moves the secret onto the visible left half (window x 130..190).
+                paint.secretX = 10
+                paint.background = .yellow
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "offscreen uncopied reporter held=false")
+            #expect(fixture.mask.extentStatsForTesting.count == 0, "reporter had a mirror copy instead of exercising the uncopied path")
+        }
+
+        @Test("Pinning a partly covered backing store caps scale only for .resize gravity; other gravities keep native density",
+              arguments: [false, true])
+        func partlyCoveredPinScaleFollowsGravity(stretched: Bool) async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            paint.contentMode = stretched ? .scaleToFill : .left
+            paint.contentScaleFactor = 3
+            window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copy = try #require(frame.copies.index().copies(of: paint.layer).first)
+            try #require(copy.liveBackingStore != nil)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            let expectedScale: CGFloat = stretched ? 1 : 3
+            #expect(copy.liveBackingStore == nil)
+            let pinned = try #require(copy.contents as AnyObject?)
+            try #require(CFGetTypeID(pinned) == CGImage.typeID)
+            #expect(copy.contentsScale == expectedScale)
+            #expect((pinned as! CGImage).width == Int(160 * expectedScale))
+        }
+
+        @Test("An off-screen scrolled postHogMask reporter with no mirror copy leaves visible non-mutable views untouched")
+        func offscreenScrolledReporterDoesNotCorruptVisibleContent() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let card = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            card.backgroundColor = .systemGreen
+            window.addSubview(card)
+            let imageLayer = CALayer()
+            imageLayer.frame = CGRect(x: 20, y: 40, width: 120, height: 80)
+            imageLayer.contents = try #require(PostHogGraphicsImageRenderer(size: imageLayer.bounds.size, scale: 1).image { context in
+                context.setFillColor(UIColor.blue.cgColor)
+                context.fill(imageLayer.bounds)
+            }?.cgImage)
+            window.layer.addSublayer(imageLayer)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let index = frame.copies.index()
+            try #require(index.copies(of: reporter.layer).isEmpty)
+            let cardCopy = try #require(index.copies(of: card.layer).first)
+            let imageCopy = try #require(index.copies(of: imageLayer).first)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.toPresentationRect(window), inline: .extent)
+            let remaining = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(remaining.count == 1)
+            #expect(mirror.inlineMask.extentStatsForTesting.count == 0)
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+            #expect(cardCopy.sublayers == nil)
+            #expect(cardCopy.backgroundColor == UIColor.systemGreen.cgColor)
+            #expect(imageCopy.sublayers == nil)
+            #expect(imageCopy.contents != nil)
+            #expect(imageCopy.backgroundColor == nil)
+        }
+
+        @Test("An off-screen scrolled postHogMask reporter does not turn a visible view's border black")
+        func offscreenScrolledReporterDoesNotCorruptVisibleContentBorder() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let card = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            card.backgroundColor = .white
+            card.layer.borderWidth = 4
+            card.layer.borderColor = UIColor.green.cgColor
+            fixture.window.addSubview(card)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            fixture.window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let rightBorder = CGRect(x: 177, y: 44, width: 2, height: 92)
+            #expect(pixels.count(in: rightBorder) { $0.green > 200 && $0.red < 60 && $0.blue < 60 } == 2 * 92,
+                    "visible border outside the uncopied reporter was blacked out")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A clipped postHogMask reporter inside a scroll view does not over-redact a header text field")
+        func clippedScrollReporterDoesNotOverRedactHeaderTextField() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            fixture.config.maskAllTextInputs = false
+            let field = UITextField(frame: CGRect(x: 20, y: 20, width: 160, height: 40))
+            field.backgroundColor = .white
+            fixture.window.addSubview(field)
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 160, width: 200, height: 140))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: -120, width: 80, height: 100))
+            scroll.addSubview(reporter)
+            fixture.window.addSubview(scroll)
+            defer { reporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 20, y: 40, width: 80, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let isWhite: (RGBA) -> Bool = { $0.red > 240 && $0.green > 240 && $0.blue > 240 }
+            #expect(pixels.count(in: CGRect(x: 102, y: 22, width: 76, height: 36), where: isWhite) == 76 * 36,
+                    "header text field was replaced whole outside the uncopied reporter's rect")
+            #expect(pixels.count(in: CGRect(x: 22, y: 22, width: 76, height: 16), where: isWhite) == 76 * 16,
+                    "header text field above the uncopied reporter's rect was blacked out")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+            #expect(fixture.mask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A drawn layer at a fractional window origin under an uncopied postHogMask reporter bleeds nothing past the outset rect")
+        func partlyCoveredLayerAtFractionalOriginUnderUncopiedReporterBleedsNothing() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let paint = SlidingSecretView(frame: CGRect(x: 20.5, y: 40, width: 160, height: 100))
+            paint.secretX = 19.5
+            fixture.window.addSubview(paint)
+            let offscreen = UIView(frame: CGRect(x: 1200, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -1160, y: 40, width: 60, height: 100))
+            offscreen.addSubview(reporter)
+            fixture.window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(fixture.window) == CGRect(x: 40, y: 40, width: 60, height: 100))
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let tinted = pixels.points { $0.red > 200 && $0.blue > 200 && $0.green < 235 }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels, first \(tinted.prefix(4))")
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96)) { $0.red > 240 && $0.green > 240 && $0.blue > 240 } == 76 * 96,
+                    "the right part kept, so the layer was pinned and covered, not replaced")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A non-.resize backing store over the per-bitmap cap at native density falls back to capture scale instead of replacing whole")
+        func partlyCoveredNonResizeOverCapFallsBackToCaptureScale() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            paint.contentMode = .left
+            paint.contentScaleFactor = 3
+            window.addSubview(paint)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copy = try #require(frame.copies.index().copies(of: paint.layer).first)
+            try #require(copy.liveBackingStore != nil)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(copy.liveBackingStore == nil)
+            #expect(copy.contentsScale == 1)
+            #expect(copy.contentsGravity == .resize)
+            #expect(copy.pinnedDownsampled == true)
+            let pinned = try #require(copy.contents as AnyObject?)
+            try #require(CFGetTypeID(pinned) == CGImage.typeID)
+            #expect((pinned as! CGImage).width == 700)
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A non-overlapping non-.resize portal under a partial reporter pins at capture scale instead of blacking out both copies")
+        func nonOverlappingNonResizePortalUnderPartialReporterPinsAtCaptureScale() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 1450))
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            paint.contentMode = .left
+            paint.contentScaleFactor = 3
+            let portal = try makePortal(showing: paint.layer, frame: CGRect(x: 0, y: 750, width: 700, height: 700),
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 0, y: 0, width: 80, height: 100))
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let root = try #require(frame.rootCopy)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let portalTransform = try #require(portalCopy.affineTransform(to: root))
+            #expect(portalTransform.a == 1 && portalTransform.b == 0 && portalTransform.c == 0 && portalTransform.d == 1)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            for copy in [sourceCopy, portalCopy] {
+                #expect(copy.liveBackingStore == nil)
+                let pinned = try #require(copy.contents as AnyObject?)
+                #expect(CFGetTypeID(pinned) == CGImage.typeID)
+                #expect(copy.contentsScale == 1)
+                #expect(copy.backgroundColor == nil)
+                #expect(copy.pinnedDownsampled == true)
+            }
+            #expect(mirror.inlineMask.extentStatsForTesting.replaced == 0)
+        }
+
+        @Test("A placementless affine portal passed its resolved window transform pins at capture scale")
+        func placementlessAffinePortalPinBackingStoreUsesResolvedToWindow() async throws {
+            let maxPixels = PostHogInlineMask.maxBitmapBytes / 4
+
+            // 700x700 @ 3x .resize exceeds the 4 MB cap at native 3x, so it only pins if `toWindow` caps it to 1x.
+            let largeMirror = try makeMirror()
+            let largeWindow = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            let largePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            largePaint.contentMode = .scaleToFill
+            largePaint.contentScaleFactor = 3
+            let largePortal = try makePortal(showing: largePaint.layer, frame: CGRect(x: 0, y: 0, width: 700, height: 700),
+                                             matchesPosition: false, matchesTransform: false, hidesSource: true)
+            largeWindow.addSubview(largePaint)
+            largeWindow.layer.addSublayer(largePortal)
+            largeWindow.layoutIfNeeded()
+            largePaint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(largePaint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let largeFrame = try #require(largeMirror.build(window: largeWindow, scale: 1))
+            defer { largeFrame.release() }
+            let largeRoot = try #require(largeFrame.rootCopy)
+            let largePortalCopy = try #require(largeFrame.copies.index().copies(of: largePaint.layer).first { $0.placement == nil })
+            let largePinned = try #require(largePortalCopy.pinBackingStore(
+                captureScale: 1,
+                maxPixels: maxPixels,
+                toWindow: try #require(largePortalCopy.affineTransform(to: largeRoot))
+            ))
+            #expect(largePinned.bytes == 700 * 700 * 4)
+            #expect(largePinned.resampled == true)
+            #expect(largePortalCopy.contentsScale == 1)
+            #expect(CFGetTypeID(try #require(largePortalCopy.contents as AnyObject?)) == CGImage.typeID)
+
+            // 300x300 @ 3x .resize fits under 4 MB at 3x (3_240_000 bytes), so `toWindow` is required to pin at 1x (360_000 bytes).
+            let smallMirror = try makeMirror()
+            let smallWindow = makeWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 700))
+            let smallPaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+            smallPaint.contentMode = .scaleToFill
+            smallPaint.contentScaleFactor = 3
+            let smallPortal = try makePortal(showing: smallPaint.layer, frame: CGRect(x: 0, y: 0, width: 300, height: 300),
+                                             matchesPosition: false, matchesTransform: false, hidesSource: true)
+            smallWindow.addSubview(smallPaint)
+            smallWindow.layer.addSublayer(smallPortal)
+            smallWindow.layoutIfNeeded()
+            smallPaint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(smallPaint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let smallFrame = try #require(smallMirror.build(window: smallWindow, scale: 1))
+            defer { smallFrame.release() }
+            let smallRoot = try #require(smallFrame.rootCopy)
+            let smallPortalCopy = try #require(smallFrame.copies.index().copies(of: smallPaint.layer).first { $0.placement == nil })
+            let smallPinned = try #require(smallPortalCopy.pinBackingStore(
+                captureScale: 1,
+                maxPixels: maxPixels,
+                toWindow: try #require(smallPortalCopy.affineTransform(to: smallRoot))
+            ))
+            #expect(smallPinned.bytes == 300 * 300 * 4)
+            #expect(smallPinned.resampled == true)
+            #expect(smallPortalCopy.contentsScale == 1)
+            #expect(CFGetTypeID(try #require(smallPortalCopy.contents as AnyObject?)) == CGImage.typeID)
+        }
+
+        @Test("A partly covered backing store shown through a portal reuses the pinned bitmap and leaks nothing on redraw")
+        func partlyCoveredPortalCopiesReusePinnedStoreAndLeakNothingOnRedraw() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let portal = try makePortal(showing: paint.layer, frame: CGRect(x: 20, y: 170, width: 160, height: 100),
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(reporter)
+            defer { reporter.removeFromSuperview() }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            try #require(copies.allSatisfy { $0.liveBackingStore != nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporter.frame, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(copies.allSatisfy { $0.liveBackingStore == nil })
+            let firstImage = try #require(copies[0].contents as AnyObject?)
+            let secondImage = try #require(copies[1].contents as AnyObject?)
+            try #require(CFGetTypeID(firstImage) == CGImage.typeID)
+            #expect(firstImage === secondImage)
+
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            let livePortal = try makePortal(showing: livePaint.layer, frame: CGRect(x: 20, y: 170, width: 160, height: 100),
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            let liveReporter = PostHogMaskReporterUIView(frame: CGRect(x: 20, y: 40, width: 80, height: 100))
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveReporter)
+            defer { liveReporter.removeFromSuperview() }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await capture(fixture, redrawingWhileEncodeHeld: false) {
+                livePaint.secretX = 90
+                livePaint.background = .yellow
+                liveReporter.frame.origin.x = 100
+                CATransaction.flush()
+            }
+            expectNoMagenta(pixels, "portal pinned store reuse")
+            let isWhite: (RGBA) -> Bool = { $0.red > 240 && $0.green > 240 && $0.blue > 240 }
+            #expect(pixels.count(in: CGRect(x: 102, y: 42, width: 76, height: 96), where: isWhite) == 76 * 96,
+                    "source right half kept, so the layer was covered, not replaced")
+            #expect(pixels.count(in: CGRect(x: 102, y: 172, width: 76, height: 96), where: isWhite) == 76 * 96,
+                    "portal right half kept, so the portal copy was covered, not replaced")
+        }
+
+        @Test("A magnified portal under an uncopied postHogMask reporter does not reuse the source's downsampled pin and bleeds nothing")
+        func magnifiedPortalUnderUncopiedReporterDoesNotReuseDownsampledPinAndBleedsNothing() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 0, y: 120)
+            portal.transform = CATransform3DMakeScale(4, 4, 1)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: CGRect(x: -3000, y: 120, width: 240, height: 400))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == CGRect(x: 0, y: 120, width: 240, height: 400))
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            try #require(copies.allSatisfy { $0.liveBackingStore != nil })
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: CGRect(x: 0, y: 120, width: 240, height: 400), inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 480)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 0, y: 120)
+            livePortal.transform = CATransform3DMakeScale(4, 4, 1)
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: CGRect(x: -3000, y: 120, width: 240, height: 400))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let portalRight = CGRect(x: 240, y: 120, width: 400, height: 400)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { portalRight.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in portal right region, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A rotated non-uniformly-scaled portal whose AABB shrinks under an uncopied reporter does not reuse the source's downsampled pin")
+        func rotatedNonUniformPortalUnderUncopiedReporterDoesNotReuseDownsampledPin() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            // Scale (0.15, 3.0) then rotate +90deg maps 200x40 -> 120x30 (AABB ratios 0.6 and 0.75), while true scale is 3.0.
+            let portalTransform = CATransform3DConcat(
+                CATransform3DMakeScale(0.15, 3, 1),
+                CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+            )
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 200, y: 120)
+            portal.transform = portalTransform
+            let reporterRect = CGRect(x: 80, y: 120, width: 120, height: 9)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 600)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 200, y: 120)
+            livePortal.transform = portalTransform
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let unmaskedPortal = CGRect(x: 80, y: 129, width: 120, height: 21)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { unmaskedPortal.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in rotated portal, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("A 3D perspective portal under an uncopied reporter does not reuse the source's downsampled pin")
+        func perspectivePortalUnderUncopiedReporterDoesNotReuseDownsampledPin() async throws {
+            let windowFrame = CGRect(x: 0, y: 0, width: 640, height: 520)
+            let mirror = try makeMirror()
+            let window = makeWindow(frame: windowFrame)
+            await prewarm(mirror, for: window)
+            let paint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            paint.contentScaleFactor = 3
+            paint.contentMode = .scaleToFill
+            paint.secretX = 0
+            // Positive Y rotation tilts x > 0 away from the eye so the AABB stays within 160x100 while the step is non-affine.
+            var portalTransform = CATransform3DIdentity
+            portalTransform.m34 = -1.0 / 500.0
+            portalTransform = CATransform3DRotate(portalTransform, 0.6, 0, 1, 0)
+            let portal = try makePortal(showing: paint.layer, frame: .zero,
+                                        matchesPosition: false, matchesTransform: false, hidesSource: false)
+            portal.bounds = paint.bounds
+            portal.anchorPoint = .zero
+            portal.position = CGPoint(x: 100, y: 180)
+            portal.transform = portalTransform
+            let reporterRect = CGRect(x: 100, y: 180, width: 60, height: 100)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(paint)
+            window.layer.addSublayer(portal)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            paint.layer.displayIfNeeded()
+            try #require(try Self.kind(of: #require(paint.layer.contents as AnyObject?)) == "CABackingStore")
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let copies = frame.copies.index().copies(of: paint.layer)
+            try #require(copies.count == 2)
+            let sourceCopy = try #require(copies.first { $0.placement != nil })
+            let portalCopy = try #require(copies.first { $0.placement == nil })
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(sourceCopy.liveBackingStore == nil)
+            #expect(portalCopy.liveBackingStore == nil)
+            let sourceImage = try #require(sourceCopy.contents as AnyObject?)
+            let portalImage = try #require(portalCopy.contents as AnyObject?)
+            try #require(CFGetTypeID(sourceImage) == CGImage.typeID)
+            try #require(CFGetTypeID(portalImage) == CGImage.typeID)
+            #expect(sourceCopy.pinnedDownsampled == true)
+            #expect(portalCopy.pinnedDownsampled == false)
+            #expect(sourceImage !== portalImage)
+            #expect((portalImage as! CGImage).width == 480)
+
+            let fixture = try await makeFixture(window: makeWindow(frame: windowFrame))
+            defer { fixture.close() }
+            let livePaint = SlidingSecretView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+            livePaint.contentScaleFactor = 3
+            livePaint.contentMode = .scaleToFill
+            livePaint.secretX = 0
+            let livePortal = try makePortal(showing: livePaint.layer, frame: .zero,
+                                            matchesPosition: false, matchesTransform: false, hidesSource: false)
+            livePortal.bounds = livePaint.bounds
+            livePortal.anchorPoint = .zero
+            livePortal.position = CGPoint(x: 100, y: 180)
+            livePortal.transform = portalTransform
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(livePaint)
+            fixture.window.layer.addSublayer(livePortal)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+            livePaint.layer.displayIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let unmaskedPortal = CGRect(x: 160, y: 180, width: 120, height: 100)
+            let tinted = pixels.points {
+                $0.red > 200 && $0.blue > 200 && $0.green < 235
+            }.filter { unmaskedPortal.contains($0) }
+            #expect(tinted.isEmpty, "\(tinted.count) magenta-tinted pixels in perspective portal, first \(tinted.prefix(4))")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test("An unpinnable CALayer.mask or mask sublayer under an uncopied reporter is hidden and cleared instead of painted opaque black",
+              arguments: [false, true])
+        func writtenInPlaceMaskUnderUncopiedReporterHidesInsteadOfRevealing(nestedInMaskSublayer: Bool) async throws {
+            func makeHalfAlphaSurface() throws -> IOSurface {
+                let surface = try #require(IOSurface(properties: [.width: 160, .height: 100, .bytesPerElement: 4, .pixelFormat: 0x4247_5241]))
+                surface.lock(options: [], seed: nil)
+                defer { surface.unlock(options: [], seed: nil) }
+                let context = CGContext(data: surface.baseAddress, width: surface.width, height: surface.height, bitsPerComponent: 8,
+                                        bytesPerRow: surface.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                context?.clear(CGRect(x: 0, y: 0, width: 160, height: 100))
+                context?.setFillColor(UIColor.white.cgColor)
+                context?.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+                return surface
+            }
+
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            await prewarm(mirror, for: window)
+            let secret = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            secret.backgroundColor = .magenta
+            let surfaceLayer = CALayer()
+            surfaceLayer.frame = secret.bounds
+            surfaceLayer.contents = try makeHalfAlphaSurface()
+            if nestedInMaskSublayer {
+                let container = CALayer()
+                container.frame = secret.bounds
+                container.addSublayer(surfaceLayer)
+                secret.layer.mask = container
+            } else {
+                secret.layer.mask = surfaceLayer
+            }
+            let reporterRect = CGRect(x: 20, y: 40, width: 80, height: 100)
+            let offscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let reporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            offscreen.addSubview(reporter)
+            window.addSubview(secret)
+            window.addSubview(offscreen)
+            defer {
+                reporter.removeFromSuperview()
+                offscreen.removeFromSuperview()
+            }
+            window.layoutIfNeeded()
+            try #require(reporter.toPresentationRect(window) == reporterRect)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            defer { frame.release() }
+            try #require(frame.copies.index().copies(of: reporter.layer).isEmpty)
+            let maskCopy = try #require(frame.copies.index().copies(of: surfaceLayer).first)
+            let region = PostHogReplayIntegration.MaskedRegion(reporter, rect: reporterRect, inline: .extent)
+            _ = mirror.maskInline([region], in: frame) { _, _ in .container }
+
+            #expect(maskCopy.isHidden == true)
+            #expect(maskCopy.contents == nil)
+            #expect(maskCopy.backgroundColor == nil)
+            #expect(maskCopy.sublayers == nil)
+
+            let fixture = try await makeFixture()
+            defer { fixture.close() }
+            let liveSecret = UIView(frame: CGRect(x: 20, y: 40, width: 160, height: 100))
+            liveSecret.backgroundColor = .magenta
+            let liveSurfaceLayer = CALayer()
+            liveSurfaceLayer.frame = liveSecret.bounds
+            liveSurfaceLayer.contents = try makeHalfAlphaSurface()
+            if nestedInMaskSublayer {
+                let container = CALayer()
+                container.frame = liveSecret.bounds
+                container.addSublayer(liveSurfaceLayer)
+                liveSecret.layer.mask = container
+            } else {
+                liveSecret.layer.mask = liveSurfaceLayer
+            }
+            let liveOffscreen = UIView(frame: CGRect(x: 3000, y: 0, width: 100, height: 100))
+            let liveReporter = PostHogMaskReporterUIView(frame: reporterRect.offsetBy(dx: -3000, dy: 0))
+            liveOffscreen.addSubview(liveReporter)
+            fixture.window.addSubview(liveSecret)
+            fixture.window.addSubview(liveOffscreen)
+            defer {
+                liveReporter.removeFromSuperview()
+                liveOffscreen.removeFromSuperview()
+            }
+            fixture.window.layoutIfNeeded()
+
+            let pixels = try await Pixels(capture(fixture).image)
+            let hiddenRight = CGRect(x: 100, y: 40, width: 80, height: 100)
+            let revealed = pixels.points(where: Self.isMagenta).filter { hiddenRight.contains($0) }
+            #expect(revealed.isEmpty, "\(revealed.count) magenta pixels revealed outside the uncopied reporter by blacked-out mask")
+            #expect(fixture.mask.extentStatsForTesting.count == 0)
+        }
+
+        @Test(
+            "Main-thread cost of pinning a partly covered layer's backing store, per layer (prints, doesn't assert)",
+            .enabled(if: benchmarksEnabled, "compile-gated (GPU_MASK_BENCHMARKS) — use `make gpuMaskBenchmarks`")
+        )
+        func pinnedBackingStoreCost() throws {
+            let window = makeWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+            defer { window.isHidden = true }
+            let nativeScale = window.screen.scale
+            func median(_ values: [Double]) -> Double {
+                values.sorted()[values.count / 2]
+            }
+            let maxPixels = PostHogInlineMask.maxBitmapBytes / 4
+            let cases: [(label: String, size: CGSize, mode: UIView.ContentMode)] = [
+                ("402x874 resize", CGSize(width: 402, height: 874), .scaleToFill),
+                ("370x44 resize", CGSize(width: 370, height: 44), .scaleToFill),
+                ("370x44 left", CGSize(width: 370, height: 44), .left),
+            ]
+            var costs: [String] = []
+            for item in cases {
+                let view = SlidingSecretView(frame: CGRect(origin: .zero, size: item.size))
+                view.contentMode = item.mode
+                window.addSubview(view)
+                defer { view.removeFromSuperview() }
+                CATransaction.flush()
+                let backingStore = try #require(view.layer.contents)
+                try #require(try Self.kind(of: backingStore as AnyObject) == "CABackingStore")
+                var times: [Double] = []
+                var pinnedScale: CGFloat = 0
+                for _ in 0 ..< 15 {
+                    let node = MirrorNode(kind: .plain)
+                    node.bounds = view.layer.bounds
+                    node.contentsScale = view.layer.contentsScale
+                    node.contentsGravity = view.layer.contentsGravity
+                    node.placement = PostHogInlineMask.Placement(toWindow: .identity, hasPlainSublayers: true)
+                    node.setBackingStoreContents(backingStore)
+                    let start = CACurrentMediaTime()
+                    _ = try #require(node.pinBackingStore(captureScale: 1, maxPixels: maxPixels))
+                    times.append((CACurrentMediaTime() - start) * 1000)
+                    pinnedScale = node.contentsScale
+                }
+                costs.append("\(item.label) (\(Int(pinnedScale))x) \(String(format: "%.2f", median(times)))")
+            }
+            print("PIN-COST per layer median ms (native \(nativeScale)x, capture 1x): \(costs.joined(separator: ", "))")
         }
 
         @Test("A label partly covered for a postHogMask extent whose text moves out from under the cover before the encode uploads none of it",
@@ -3428,9 +4379,9 @@
             #expect(mirror.needsPrewarm(for: window.bounds.size, scale: scale))
         }
 
-        // MARK: - Layers made off main
+        // MARK: - Deferred materialization and main-thread CATransaction safety
 
-        @Test("A host change after turn 1, before the frame's layers are made off main, doesn't reach the frame")
+        @Test("A host change after turn 1, before the frame's layers are made on turn 2, doesn't reach the frame")
         func hostChangeBeforeMaterializeIsNotCopied() async throws {
             let mirror = try makeMirror()
             let window = makeWindow()
@@ -3448,6 +4399,7 @@
             CATransaction.flush()
             unblock()
             PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
+            try #require(frame.materializeIfNeeded() == .ready)
             #expect(frame.encode())
             let image = await readback(frame)
             frame.release()
@@ -3456,11 +4408,16 @@
             #expect(pixels[130, 230] == .white)
         }
 
-        @Test("A background drain skips a frame's queued layer make and render, and the frame's release still detaches and frees its layers",
+        @Test("A background drain skips a frame's queued backing-store prep or render, and the frame's release still detaches and frees its layers",
               arguments: [false, true])
         func drainedFrameStillDetaches(madeBeforeDrain: Bool) async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            // Include a drawn view so `freeze()` queues off-main backing-store prep when `!madeBeforeDrain`.
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3469,7 +4426,7 @@
             if !madeBeforeDrain { frame.freeze() }
             let readback = await withCheckedContinuation { continuation in
                 PostHogReplayIntegration.encodeAndReadBack(frame) { continuation.resume(returning: $0) }
-                // As on `didEnterBackground`, with the make (or only the render) still queued.
+                // As on `didEnterBackground`, with backing-store prep (or only the render) still queued.
                 PostHogReplayIntegration.drainGPUEncodes()
             }
             #expect(readback == nil)
@@ -3480,10 +4437,14 @@
             #expect(mirror.copiesForTesting.isEmpty)
         }
 
-        @Test("A frame released before its layers are made off main makes none and leaves nothing attached")
+        @Test("A frame released before its layers are made makes none and leaves nothing attached")
         func releaseBeforeMaterializeLeavesNothingAttached() async throws {
             let mirror = try makeMirror()
             let window = try windowWithContent()
+            let drawn = DrawnView(frame: CGRect(x: 100, y: 10, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
             await prewarm(mirror, for: window)
 
             let frame = try #require(mirror.build(window: window, scale: 1))
@@ -3491,9 +4452,520 @@
             frame.freeze()
             frame.release()
             unblock()
+            PostHogReplayIntegration.gpuEncodeQueueForTesting.sync {}
             #expect(!mirror.hasAttachedFrameForTesting)
             #expect(mirror.copiesMadeForTesting == 0)
             #expect(!frame.encode())
+        }
+
+        @Test("Off-main GPU capture stages never increment the live UIWindow CAContext.commitId or leak backing stores or mirror layers")
+        func offMainWorkNeverCommitsLiveWindowContext() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            CATransaction.flush()
+
+            let context = try #require(window.layer.value(forKey: "context") as? NSObject)
+            let readCommitId: () -> UInt32 = {
+                (context.value(forKey: "commitId") as? NSNumber)?.uint32Value ?? 0
+            }
+            // Positive check that `commitId` tracks live commits on this window.
+            let baseline = readCommitId()
+            CATransaction.begin()
+            window.layer.opacity = 0.99
+            CATransaction.commit()
+            CATransaction.flush()
+            let afterMainCommit = readCommitId()
+            #expect(afterMainCommit > baseline)
+            CATransaction.begin()
+            window.layer.opacity = 1
+            CATransaction.commit()
+            CATransaction.flush()
+
+            let backingStore = try #require(drawn.layer.contents as AnyObject?)
+            try #require(try Self.kind(of: backingStore) == "CABackingStore")
+
+            func runOffMainBlockingMain(on queue: DispatchQueue, _ work: @escaping () -> Void) {
+                let done = DispatchSemaphore(value: 0)
+                queue.async {
+                    precondition(!Thread.isMainThread)
+                    work()
+                }
+                // Separate block so the previous closure's captures release before main checks counts.
+                queue.async { done.signal() }
+                done.wait()
+            }
+
+            // 1. Target Metal/CARenderer creation off-main does not commit the live window context.
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let key = PostHogGPUMirrorCapture.TargetKey(size: window.bounds.size, scale: 1)
+            let serialUtility = DispatchQueue(label: "test.gpuCapture.offMainUtility", qos: .utility)
+            let beforeTargetMake = readCommitId()
+            var createdTarget: PostHogGPUMirrorCapture.Target?
+            runOffMainBlockingMain(on: serialUtility) {
+                createdTarget = PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue)
+            }
+            #expect(readCommitId() == beforeTargetMake, "Target.make committed a CATransaction off-main")
+            let warmTarget = try #require(createdTarget)
+
+            // 2. Warm-up render off-main (between main-thread attach and detach) does not commit the live window context.
+            warmTarget.attachWarmUpTreeOnMain()
+            let beforeWarmRender = readCommitId()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                warmTarget.renderWarmUpAndWait()
+            }
+            #expect(readCommitId() == beforeWarmRender, "renderWarmUpAndWait committed a CATransaction off-main")
+            warmTarget.detachWarmUpTreeOnMain()
+
+            // 3. Full prewarm + build + off-main backing-store prep + materialize + off-main encode + off-main readback.
+            await prewarm(mirror, for: window)
+            CATransaction.flush()
+
+            let backingStoreRetainBefore = CFGetRetainCount(backingStore)
+            let frame = try autoreleasepool {
+                try #require(mirror.build(window: window, scale: 1))
+            }
+            // Freeze queues `prepareBackingStores` onto `encodeQueue`; block main while it completes so any
+            // `commitId` bump can only come from off-main.
+            let beforePrepare = readCommitId()
+            frame.freeze()
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {}
+            #expect(readCommitId() == beforePrepare, "off-main backing-store copy committed a CATransaction")
+            #expect(CFGetRetainCount(backingStore) == backingStoreRetainBefore, "scratch layer retained backingStore")
+
+            try #require(frame.materializeIfNeeded() == .ready)
+            CATransaction.flush()
+
+            let beforeEncode = readCommitId()
+            var encoded = false
+            runOffMainBlockingMain(on: PostHogGPUMirrorCapture.encodeQueue) {
+                encoded = frame.encode()
+            }
+            #expect(encoded)
+            #expect(readCommitId() == beforeEncode, "frame.encode() committed a CATransaction off-main")
+
+            let beforeReadback = readCommitId()
+            var readbackImage: CGImage?
+            let readbackDone = DispatchSemaphore(value: 0)
+            frame.readbackResult(on: DispatchQueue.global(qos: .userInitiated)) { result in
+                precondition(!Thread.isMainThread)
+                readbackImage = result.image
+                readbackDone.signal()
+            }
+            readbackDone.wait()
+            #expect(readCommitId() == beforeReadback, "readback committed a CATransaction off-main")
+            let image = try #require(readbackImage)
+            #expect(try Pixels(image)[40, 40] == .red)
+
+            frame.release()
+            CATransaction.flush()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting > 0)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("Exiting pthreads never commit the live UIWindow CAContext.commitId or leak backing stores during GPU capture")
+        func exitingPthreadNeverCommitsLiveWindowContext() async throws {
+            final class PthreadBox {
+                let work: () -> Void
+                init(_ work: @escaping () -> Void) {
+                    self.work = work
+                }
+            }
+
+            func runOnExitingPthread(_ work: @escaping () -> Void) throws {
+                let context = Unmanaged.passRetained(PthreadBox(work)).toOpaque()
+                var thread: pthread_t?
+                let created = pthread_create(&thread, nil, { rawPointer in
+                    let box = Unmanaged<PthreadBox>.fromOpaque(rawPointer).takeRetainedValue()
+                    autoreleasepool {
+                        precondition(!Thread.isMainThread)
+                        box.work()
+                    }
+                    return nil
+                }, context)
+                guard created == 0, let thread else {
+                    Unmanaged<PthreadBox>.fromOpaque(context).release()
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(created))
+                }
+                let joined = pthread_join(thread, nil)
+                try #require(joined == 0, "pthread_join failed with \(joined)")
+            }
+
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            let label = UILabel(frame: CGRect(x: 80, y: 20, width: 80, height: 30))
+            label.text = "Hello"
+            label.textColor = .black
+            label.backgroundColor = .white
+            window.addSubview(drawn)
+            window.addSubview(label)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            label.layer.displayIfNeeded()
+            CATransaction.flush()
+
+            let context = try #require(window.layer.value(forKey: "context") as? NSObject)
+            let readCommitId: () -> UInt32 = {
+                (context.value(forKey: "commitId") as? NSNumber)?.uint32Value ?? 0
+            }
+            // Positive check that `commitId` tracks live commits on this window.
+            let baseline = readCommitId()
+            CATransaction.begin()
+            window.layer.opacity = 0.99
+            CATransaction.commit()
+            CATransaction.flush()
+            #expect(readCommitId() > baseline)
+            CATransaction.begin()
+            window.layer.opacity = 1
+            CATransaction.commit()
+            CATransaction.flush()
+
+            // Confirm the live window view has a real `CABackingStore` so step 4 exercises `prepareBackingStores`.
+            try autoreleasepool {
+                let liveDrawnContents = try #require(drawn.layer.contents as AnyObject?)
+                try #require(try Self.kind(of: liveDrawnContents) == "CABackingStore")
+            }
+
+            // 1. Target Metal/CARenderer creation on an exiting pthread.
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let key = PostHogGPUMirrorCapture.TargetKey(size: window.bounds.size, scale: 1)
+            let beforeTargetMake = readCommitId()
+            var createdTarget: PostHogGPUMirrorCapture.Target?
+            try runOnExitingPthread {
+                createdTarget = PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue)
+            }
+            #expect(readCommitId() == beforeTargetMake, "Target.make on exiting pthread committed a CATransaction")
+            let warmTarget = try #require(createdTarget)
+
+            // 2. Warm-up render on an exiting pthread (between main-thread attach and detach).
+            warmTarget.attachWarmUpTreeOnMain()
+            let beforeWarmRender = readCommitId()
+            try runOnExitingPthread {
+                warmTarget.renderWarmUpAndWait()
+            }
+            #expect(readCommitId() == beforeWarmRender, "renderWarmUpAndWait on exiting pthread committed a CATransaction")
+            warmTarget.detachWarmUpTreeOnMain()
+
+            // 3. Direct backing-store copy via the dedicated non-exiting worker pthread, invoked from an exiting pthread.
+            final class BackingStoreDeallocProbe {
+                let onDeinit: () -> Void
+                init(_ onDeinit: @escaping () -> Void) {
+                    self.onDeinit = onDeinit
+                }
+
+                deinit {
+                    onDeinit()
+                }
+            }
+            var probeKey: UInt8 = 0
+            var drawnDeallocated = false
+            var labelDeallocated = false
+            var labelHadBackingStore = false
+            var scratchClearedAfterDrawn = false
+            var scratchClearedAfterLabel = true
+            var workerRan = false
+            let beforeDirectCopy = readCommitId()
+
+            try autoreleasepool {
+                let drawnBackingStore: AnyObject = try autoreleasepool {
+                    let view = DrawnView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    let store = try #require(view.layer.contents as AnyObject?)
+                    view.layer.contents = nil
+                    return store
+                }
+                try #require(try Self.kind(of: drawnBackingStore) == "CABackingStore")
+                objc_setAssociatedObject(
+                    drawnBackingStore,
+                    &probeKey,
+                    BackingStoreDeallocProbe { drawnDeallocated = true },
+                    .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                )
+
+                let labelBackingStore: AnyObject? = autoreleasepool {
+                    let view = UILabel(frame: CGRect(x: 0, y: 0, width: 80, height: 30))
+                    view.text = "Hello"
+                    view.textColor = .black
+                    view.backgroundColor = .white
+                    view.layer.setNeedsDisplay()
+                    view.layer.displayIfNeeded()
+                    guard let store = view.layer.contents as AnyObject?,
+                          (try? Self.kind(of: store)) == "CABackingStore"
+                    else { return nil }
+                    view.layer.contents = nil
+                    return store
+                }
+                if let labelBackingStore {
+                    labelHadBackingStore = true
+                    objc_setAssociatedObject(
+                        labelBackingStore,
+                        &probeKey,
+                        BackingStoreDeallocProbe { labelDeallocated = true },
+                        .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                    )
+                }
+
+                let drawnNode = MirrorNode(kind: .plain)
+                drawnNode.bounds = drawn.layer.bounds
+                drawnNode.contentsScale = drawn.layer.contentsScale
+                drawnNode.contentsGravity = drawn.layer.contentsGravity
+                drawnNode.setBackingStoreContents(drawnBackingStore)
+
+                var labelNode: MirrorNode?
+                if let labelBackingStore {
+                    let node = MirrorNode(kind: .plain)
+                    node.bounds = label.layer.bounds
+                    node.contentsScale = label.layer.contentsScale
+                    node.contentsGravity = label.layer.contentsGravity
+                    node.setBackingStoreContents(labelBackingStore)
+                    labelNode = node
+                }
+
+                try runOnExitingPthread {
+                    workerRan = MirrorNode.withBackingStoreCopyScratch { scratch in
+                        drawnNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                        scratchClearedAfterDrawn = scratch.contents == nil
+                        if let labelNode {
+                            labelNode.prepareBackingStore(captureScale: 1, scratch: scratch)
+                            scratchClearedAfterLabel = scratch.contents == nil
+                        }
+                    }
+                }
+                #expect(!drawnNode.hasLiveBackingStore)
+                let drawnCopied = try #require(drawnNode.contents as AnyObject?)
+                #expect(CFGetTypeID(drawnCopied) == CGImage.typeID)
+                if let labelNode {
+                    #expect(!labelNode.hasLiveBackingStore)
+                    let labelCopied = try #require(labelNode.contents as AnyObject?)
+                    #expect(CFGetTypeID(labelCopied) == CGImage.typeID)
+                }
+                // Positive control: the associated probes stay alive while the backing stores are still in scope.
+                #expect(!drawnDeallocated, "dealloc probe fired while DrawnView CABackingStore was still alive")
+                if labelHadBackingStore {
+                    #expect(!labelDeallocated, "dealloc probe fired while UILabel CABackingStore was still alive")
+                }
+            }
+            #expect(workerRan)
+            #expect(readCommitId() == beforeDirectCopy, "backing-store copy from exiting pthread committed a CATransaction")
+            #expect(scratchClearedAfterDrawn, "copyBackingStore left DrawnView CABackingStore on scratch layer")
+            #expect(scratchClearedAfterLabel, "copyBackingStore left UILabel CABackingStore on scratch layer")
+            #expect(drawnDeallocated, "DrawnView CABackingStore leaked after backing-store copy")
+            if labelHadBackingStore {
+                #expect(labelDeallocated, "UILabel CABackingStore leaked after backing-store copy")
+            }
+
+            // 4. Full prewarm + build + off-main prepareBackingStores + materialize + exiting-pthread encode/readback.
+            await prewarm(mirror, for: window)
+            CATransaction.flush()
+
+            let frame = try autoreleasepool {
+                try #require(mirror.build(window: window, scale: 1))
+            }
+            let beforePrepare = readCommitId()
+            frame.freeze()
+            PostHogGPUMirrorCapture.encodeQueue.sync {}
+            #expect(readCommitId() == beforePrepare, "prepareBackingStores committed a CATransaction")
+            var scratchClearedAfterPrepare = false
+            #expect(MirrorNode.withBackingStoreCopyScratch { scratch in
+                scratchClearedAfterPrepare = scratch.contents == nil
+            })
+            #expect(scratchClearedAfterPrepare, "prepareBackingStores left CABackingStore on scratch layer")
+
+            try #require(frame.materializeIfNeeded() == .ready)
+            CATransaction.flush()
+
+            let beforeEncode = readCommitId()
+            var encoded = false
+            try runOnExitingPthread {
+                encoded = frame.encode()
+            }
+            #expect(encoded)
+            #expect(readCommitId() == beforeEncode, "frame.encode() on exiting pthread committed a CATransaction")
+
+            let beforeReadback = readCommitId()
+            var readbackImage: CGImage?
+            let readbackDone = DispatchSemaphore(value: 0)
+            try runOnExitingPthread {
+                frame.readbackResult(on: DispatchQueue.global(qos: .userInitiated)) { result in
+                    precondition(!Thread.isMainThread)
+                    readbackImage = result.image
+                    readbackDone.signal()
+                }
+            }
+            readbackDone.wait()
+            #expect(readCommitId() == beforeReadback, "readbackResult from exiting pthread committed a CATransaction")
+            let image = try #require(readbackImage)
+            #expect(try Pixels(image)[40, 40] == .red)
+
+            frame.release()
+            CATransaction.flush()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            #expect(mirror.copiesMadeForTesting > 0)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+        }
+
+        @Test("Backing-store copy worker serializes concurrent callers on one named pthread, clears scratch contents, and honors drain cancellation")
+        func backingStoreCopyWorkerConcurrencyAndDrainCancellation() async throws {
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var threadNames: [String] = []
+            var threadIDs: [UInt] = []
+            var sawNonNilScratchContents = false
+
+            for _ in 0 ..< 8 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let ran = MirrorNode.withBackingStoreCopyScratch { scratch in
+                        var nameBuffer = [CChar](repeating: 0, count: 64)
+                        pthread_getname_np(pthread_self(), &nameBuffer, nameBuffer.count)
+                        let name = String(cString: nameBuffer)
+                        let threadID = UInt(bitPattern: pthread_self())
+                        let hadContents = scratch.contents != nil
+                        // Intentionally leave contents set to verify the worker clears it before the next caller.
+                        scratch.contents = UIColor.red.cgColor
+                        lock.withLock {
+                            threadNames.append(name)
+                            threadIDs.append(threadID)
+                            if hadContents { sawNonNilScratchContents = true }
+                        }
+                    }
+                    #expect(ran)
+                    group.leave()
+                }
+            }
+            group.wait()
+            #expect(threadNames.count == 8)
+            #expect(Set(threadNames) == ["com.posthog.replay.backingStoreCopy"])
+            #expect(Set(threadIDs).count == 1)
+            #expect(!sawNonNilScratchContents)
+
+            // Verify the worker releases `work` and its captures before signaling completion.
+            weak var weakToken: NSObject?
+            do {
+                let token = NSObject()
+                weakToken = token
+                let ran = MirrorNode.withBackingStoreCopyScratch { _ in
+                    withExtendedLifetime(token) {}
+                }
+                #expect(ran)
+            }
+            #expect(weakToken == nil, "worker retained closure capture after signaling completion")
+
+            // Hold the worker busy while `freeze()` queues `prepareBackingStores`, then trigger a drain before release.
+            let mirror = try makeMirror()
+            let window = makeWindow()
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            await prewarm(mirror, for: window)
+
+            let frame = try #require(mirror.build(window: window, scale: 1))
+            var liveNodes: [MirrorNode] = []
+            func collectLiveNodes(_ node: MirrorNode) {
+                if node.hasLiveBackingStore { liveNodes.append(node) }
+                node.sublayers?.forEach(collectLiveNodes)
+                if let mask = node.mask { collectLiveNodes(mask) }
+            }
+            if let rootCopy = frame.rootCopy { collectLiveNodes(rootCopy) }
+            try #require(!liveNodes.isEmpty)
+
+            let workerEntered = DispatchSemaphore(value: 0)
+            let releaseWorker = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = MirrorNode.withBackingStoreCopyScratch { _ in
+                    workerEntered.signal()
+                    releaseWorker.wait()
+                }
+            }
+            workerEntered.wait()
+
+            let generationBeforeDrain = PostHogGPUMirrorCapture.encodeGeneration
+            frame.freeze()
+            let waitingDeadline = Date().addingTimeInterval(5)
+            while MirrorNode.backingStoreCopyWaitingCallersForTesting == 0, Date() < waitingDeadline {
+                sched_yield()
+            }
+            #expect(MirrorNode.backingStoreCopyWaitingCallersForTesting > 0, "prepareBackingStores never waited on the busy worker")
+
+            let drainDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                PostHogGPUMirrorCapture.drainEncodeQueue()
+                drainDone.signal()
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while PostHogGPUMirrorCapture.encodeGeneration == generationBeforeDrain, Date() < deadline {
+                sched_yield()
+            }
+            #expect(PostHogGPUMirrorCapture.encodeGeneration > generationBeforeDrain)
+            #expect(drainDone.wait(timeout: .now() + 0.2) == .timedOut, "drainEncodeQueue returned while a copy was still in flight")
+            releaseWorker.signal()
+            drainDone.wait()
+
+            let allStillLive = liveNodes.allSatisfy(\.hasLiveBackingStore)
+            #expect(allStillLive, "nodes were copied after drain bumped encodeGeneration")
+            #expect(frame.materializeIfNeeded() == .drained)
+            frame.release()
+            #expect(!mirror.hasAttachedFrameForTesting)
+            await drainMain()
+            #expect(mirror.copiesForTesting.isEmpty)
+
+            // Verify `clearLiveBackingStore()` clears and releases `.liveBackingStore` nodes while preserving `.value` nodes.
+            let sentinel = NSObject()
+            let sentinelRetainBefore = CFGetRetainCount(sentinel)
+            let liveNode = MirrorNode(kind: .plain)
+            liveNode.setBackingStoreContents(sentinel)
+            liveNode.clearLiveBackingStore()
+            #expect(!liveNode.hasLiveBackingStore)
+            #expect(liveNode.contents == nil)
+            #expect(CFGetRetainCount(sentinel) == sentinelRetainBefore)
+
+            let value = NSObject()
+            let valueNode = MirrorNode(kind: .plain)
+            valueNode.contents = value
+            valueNode.clearLiveBackingStore()
+            #expect(!valueNode.hasLiveBackingStore)
+            #expect((valueNode.contents as AnyObject?) === value)
+        }
+
+        @Test("Releasing a frame while its render is in flight defers detachment back to main and frees every mirror layer")
+        func releaseDuringInFlightRenderDefersDetachToMain() async throws {
+            let mirror = try makeMirror()
+            let window = makeWindow(background: .blue)
+            let drawn = DrawnView(frame: CGRect(x: 20, y: 20, width: 40, height: 40))
+            window.addSubview(drawn)
+            window.layoutIfNeeded()
+            drawn.layer.displayIfNeeded()
+            await prewarm(mirror, for: window)
+
+            for _ in 0 ..< 5 {
+                let frame = try #require(mirror.build(window: window, scale: 1))
+                freezeAndMaterialize(frame)
+                let started = DispatchSemaphore(value: 0)
+                let finished = DispatchSemaphore(value: 0)
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    started.signal()
+                    _ = frame.encode()
+                    finished.signal()
+                }
+                started.wait()
+                frame.release()
+                finished.wait()
+                await drainMain()
+                CATransaction.flush()
+                #expect(!mirror.hasAttachedFrameForTesting)
+                #expect(mirror.copiesForTesting.isEmpty)
+            }
         }
 
         @Test("A frame released after a later frame at its size made its layers leaves the later frame's layers to render")
@@ -3530,6 +5002,63 @@
             #expect(!first.encode())
             first.release()
             second.release()
+        }
+
+        @Test("Stale frame never renders or detaches a newer frame that reuses the same root layer")
+        func staleFrameNeverMatchesReusedRootAddress() async throws {
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let commandQueue = try #require(device.makeCommandQueue())
+            let size = CGSize(width: 40, height: 40)
+            let key = PostHogGPUMirrorCapture.TargetKey(size: size, scale: 1)
+            let target = try #require(PostHogGPUMirrorCapture.Target.make(key, device: device, queue: commandQueue))
+
+            let reusedRoot = CALayer()
+            reusedRoot.frame = CGRect(origin: .zero, size: size)
+            reusedRoot.backgroundColor = UIColor.red.cgColor
+            let middleRoot = CALayer()
+            middleRoot.frame = CGRect(origin: .zero, size: size)
+            middleRoot.backgroundColor = UIColor.blue.cgColor
+
+            func makeFrame(_ root: CALayer) -> PostHogGPUMirrorCapture.Frame {
+                let node = MirrorNode(prebuilt: root, kind: .plain, isBackdrop: false)
+                let walk = PostHogGPUMirrorCapture.Walk(scale: 1, root: root, maskableLayerClass: nil)
+                return PostHogGPUMirrorCapture.Frame(target: target, root: node, walk: walk, madeForTesting: { _ in })
+            }
+
+            let first = makeFrame(reusedRoot)
+            let second = makeFrame(middleRoot)
+            let third = makeFrame(reusedRoot)
+            defer {
+                first.release()
+                second.release()
+                third.release()
+            }
+
+            // A -> B -> A: `third` attaches the exact same `ObjectIdentifier` as `first`.
+            freezeAndMaterialize(first)
+            freezeAndMaterialize(second)
+            second.release()
+            freezeAndMaterialize(third)
+
+            let firstEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: first.encode())
+                }
+            }
+            #expect(!firstEncoded)
+
+            first.release()
+            #expect(target.hasAttachedFrameForTesting)
+
+            let thirdEncoded = await withCheckedContinuation { cont in
+                PostHogGPUMirrorCapture.encodeQueue.async {
+                    cont.resume(returning: third.encode())
+                }
+            }
+            #expect(thirdEncoded)
+
+            third.release()
+            #expect(!target.hasAttachedFrameForTesting)
         }
 
         @Test("A shape layer's dash phase and miter limit are mirrored")

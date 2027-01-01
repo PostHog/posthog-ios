@@ -15,6 +15,8 @@ class PostHogReplayQueue {
 
     private let bufferLock = NSLock()
     private var bufferedMaskingGeneration: Int?
+    private var bufferedNetworkHeadersGeneration: Int?
+    private var bufferedNetworkBodiesGeneration: Int?
     private var epoch = PostHogReplayQueue.nextEpoch()
 
     // Shared by every queue, so a replacement queue (after close() and setup()) never repeats an earlier epoch.
@@ -36,7 +38,11 @@ class PostHogReplayQueue {
         set {
             delegateLock.withLock { _bufferDelegate = newValue }
             // A generation only means something to the delegate that issued it.
-            bufferLock.withLock { bufferedMaskingGeneration = nil }
+            bufferLock.withLock {
+                bufferedMaskingGeneration = nil
+                bufferedNetworkHeadersGeneration = nil
+                bufferedNetworkBodiesGeneration = nil
+            }
         }
     }
 
@@ -102,11 +108,21 @@ class PostHogReplayQueue {
     ///   already passed the gates in an earlier run.
     func add(_ event: PostHogEvent, bypassBuffer: Bool = false) {
         let frameGeneration = bufferDelegate?.currentCaptureMaskingGeneration
-        func isStale() -> Bool {
-            frameGeneration != nil && frameGeneration != bufferDelegate?.currentMaskingGeneration
+        let payloadStamp = bufferDelegate?.currentCaptureNetworkPayloadStamp
+        func staleReason() -> String? {
+            if frameGeneration != nil, frameGeneration != bufferDelegate?.currentMaskingGeneration {
+                return "a mask flag turned on after it was captured"
+            }
+            if let payloadStamp,
+               let current = bufferDelegate?.currentNetworkPayloadDisableGenerations,
+               payloadStamp.isStale(against: current)
+            {
+                return "network payload capture turned off after it was captured"
+            }
+            return nil
         }
-        func logStale() {
-            hedgeLog("Dropped replay event '\(event.event)': a mask flag turned on after it was captured")
+        func logStale(_ reason: String) {
+            hedgeLog("Dropped replay event '\(event.event)': \(reason)")
         }
 
         if !bypassBuffer, bufferDelegate?.shouldBufferSnapshot() == true {
@@ -114,16 +130,30 @@ class PostHogReplayQueue {
                 hedgeLog("Tried to buffer unserialisable PostHogEvent")
                 return
             }
+            var dropReason: String?
             let depth: Int? = bufferLock.withLock {
-                if isStale() { return nil }
+                if let reason = staleReason() {
+                    dropReason = reason
+                    return nil
+                }
                 bufferQueue.add(data)
                 // Keep the oldest, taken from the frame's own stamp: the live generation can move after the
                 // stale check, and a fresh label would let a stale window migrate.
                 bufferedMaskingGeneration = bufferedMaskingGeneration ?? frameGeneration ?? bufferDelegate?.currentMaskingGeneration
+                if let payloadStamp {
+                    if payloadStamp.hasHeaders {
+                        bufferedNetworkHeadersGeneration = bufferedNetworkHeadersGeneration ?? payloadStamp.generations.headers
+                    }
+                    if payloadStamp.hasBodies {
+                        bufferedNetworkBodiesGeneration = bufferedNetworkBodiesGeneration ?? payloadStamp.generations.bodies
+                    }
+                }
                 return bufferQueue.depth
             }
             guard let depth else {
-                logStale()
+                if let dropReason {
+                    logStale(dropReason)
+                }
                 return
             }
             hedgeLog("Buffered replay event '\(event.event)'. Buffer depth: \(depth)")
@@ -132,8 +162,8 @@ class PostHogReplayQueue {
             #if TESTING
                 onDirectRouteForTesting?()
             #endif
-            if isStale() {
-                logStale()
+            if let reason = staleReason() {
+                logStale(reason)
                 return
             }
             innerQueue.add(event)
@@ -155,21 +185,39 @@ class PostHogReplayQueue {
     /// If called from the main thread, the files are moved on a utility queue
     /// to avoid blocking rendering. On background threads they are moved inline.
     ///
-    /// - Returns: false when skipped because a mask flag turned on after the buffer's frames were captured.
+    /// - Returns: false when skipped because a mask flag turned on or network payload capture turned off after the buffer's events were captured.
     @discardableResult
     func migrateBufferToQueue() -> Bool {
+        var skipReason: String?
         let batch: [String]? = bufferLock.withLock {
-            if let buffered = bufferedMaskingGeneration,
-               let delegate = bufferDelegate,
-               buffered != delegate.currentMaskingGeneration
-            {
-                return nil
+            if let delegate = bufferDelegate {
+                if let buffered = bufferedMaskingGeneration,
+                   buffered != delegate.currentMaskingGeneration
+                {
+                    skipReason = "a mask flag turned on"
+                    return nil
+                }
+                let currentPayload = delegate.currentNetworkPayloadDisableGenerations
+                if let buffered = bufferedNetworkHeadersGeneration,
+                   buffered != currentPayload.headers
+                {
+                    skipReason = "network payload capture turned off"
+                    return nil
+                }
+                if let buffered = bufferedNetworkBodiesGeneration,
+                   buffered != currentPayload.bodies
+                {
+                    skipReason = "network payload capture turned off"
+                    return nil
+                }
             }
             bufferedMaskingGeneration = nil
+            bufferedNetworkHeadersGeneration = nil
+            bufferedNetworkBodiesGeneration = nil
             return bufferQueue.removeAll()
         }
         guard let batch else {
-            hedgeLog("Replay buffer migration skipped: a mask flag turned on and the buffer is about to be cleared")
+            hedgeLog("Replay buffer migration skipped: \(skipReason ?? "capture state changed") and the buffer is about to be cleared")
             return false
         }
         guard !batch.isEmpty else {
@@ -192,6 +240,8 @@ class PostHogReplayQueue {
     func clearBuffer() {
         let removed: [String] = bufferLock.withLock {
             bufferedMaskingGeneration = nil
+            bufferedNetworkHeadersGeneration = nil
+            bufferedNetworkBodiesGeneration = nil
             epoch = Self.nextEpoch()
             return bufferQueue.removeAll()
         }
@@ -216,6 +266,8 @@ class PostHogReplayQueue {
         bufferLock.withLock {
             bufferQueue.clear()
             bufferedMaskingGeneration = nil
+            bufferedNetworkHeadersGeneration = nil
+            bufferedNetworkBodiesGeneration = nil
             epoch = Self.nextEpoch()
         }
     }

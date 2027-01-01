@@ -45,7 +45,239 @@
         }
     }
 
+    /// Survey state read once per matching pass.
+    struct SurveyMatchingState {
+        var seen: [AnyHashable: Any] = [:]
+        var progressKeys: Set<String> = []
+        var lastSeenDate: Date?
+        var generation: String?
+
+        func hasProgress(_ survey: PostHogSurvey) -> Bool {
+            progressKeys.contains(SurveyProgressStore.key(survey))
+        }
+    }
+
+    /// Matching inputs read on the main thread, before a pass leaves it.
+    struct SurveyMatchingInputs {
+        var supportsResume: Bool
+        var deviceType: String?
+    }
+
+    private let kSurveySeenKeyPrefix = "seenSurvey_"
+
     extension PostHogSurveyIntegration {
+        /// Matches surveys and also reports the survey state generation the match read.
+        func matchActiveSurveys(
+            forceReload: Bool = false,
+            inputs: SurveyMatchingInputs,
+            callback: @escaping ([PostHogSurvey], String?) -> Void
+        ) {
+            getSurveys(forceReload: forceReload) { [weak self] surveys in
+                guard let self else { return }
+                guard !surveys.isEmpty else {
+                    callback([], nil)
+                    return
+                }
+                guard let state = self.readSurveyMatchingState(for: surveys, supportsResume: inputs.supportsResume) else {
+                    return
+                }
+
+                let matchingSurveys = surveys
+                    .lazy
+                    .filter { // 1. unseen surveys,
+                        state.hasProgress($0) || !self.getSurveySeen(survey: $0, in: state.seen)
+                    }
+                    .filter(\.isActive) // 2. that are active,
+                    .filter { survey in // 3. and match display conditions,
+                        // TODO: Check screen conditions
+                        // TODO: Check event conditions
+                        self.doesSurveyDeviceTypesMatch(survey: survey, deviceType: inputs.deviceType) &&
+                            // web-only conditions (CSS selector / URL) can never be satisfied natively
+                            !self.hasWebOnlyConditions(survey: survey)
+                    }
+                    .filter { survey in // 3.5. wait period has passed
+                        self.hasWaitPeriodPassed(survey: survey, lastSeenDate: state.lastSeenDate)
+                    }
+                    .filter { survey in // 4. and match linked flags
+                        let allKeys: [String?] = [
+                            [survey.linkedFlagKey],
+                            [survey.targetingFlagKey],
+                            // we check internal targeting flags only if this survey cannot be activated repeatedly
+                            [survey.canActivateRepeatedly || state.hasProgress(survey) ? nil : survey.internalTargetingFlagKey],
+                            survey.featureFlagKeys?.compactMap { kvp in
+                                kvp.key.isEmpty ? nil : kvp.value
+                            } ?? [],
+                        ]
+                        .joined()
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+
+                        guard allKeys.isEmpty || self.canEvaluateSurveyFeatureFlags else { return false }
+                        // all keys must be enabled
+                        return Set(allKeys)
+                            .allSatisfy(self.isSurveyFeatureFlagEnabled) && self.matchesLinkedFlagVariant(survey)
+                    }
+                    .filter { survey in // 5. and if event-based, have been activated by that event
+                        survey.hasEvents ? self.isSurveyEventActivated(survey: survey) : true
+                    }
+
+                callback(Array(matchingSurveys).sorted { state.hasProgress($0) && !state.hasProgress($1) }, state.generation)
+            }
+        }
+
+        /// Reads the survey state a matching pass needs under one survey state lock. The lock is released
+        /// before the filter runs so flag evaluation never runs while holding the cross-process file lock.
+        /// Returns `nil` if the integration was uninstalled before the state could be read.
+        func readSurveyMatchingState(for surveys: [PostHogSurvey], supportsResume: Bool) -> SurveyMatchingState? {
+            guard let progressStore else { return nil }
+            let storage = progressStore.storage
+            return storage.withSurveyState { generation in
+                SurveyMatchingState(
+                    seen: storage.getDictionary(forKey: .surveySeen) ?? [:],
+                    progressKeys: supportsResume ? progressStore.validProgressKeysLocked(for: surveys, generation: generation) : [],
+                    lastSeenDate: storage.getString(forKey: .lastSeenSurveyDate).flatMap(toISO8601Date),
+                    generation: generation
+                )
+            }
+        }
+
+        var surveyMatchingInputs: SurveyMatchingInputs {
+            SurveyMatchingInputs(supportsResume: supportsSurveyResume, deviceType: PostHogContext.deviceType)
+        }
+
+        /// Returns the computed storage key for a given survey
+        func getSurveySeenKey(_ survey: PostHogSurvey) -> String {
+            let surveySeenKey = "\(kSurveySeenKeyPrefix)\(survey.id)"
+            if let currentIteration = survey.currentIteration, currentIteration > 0 {
+                return "\(surveySeenKey)_\(currentIteration)"
+            }
+            return surveySeenKey
+        }
+
+        /// Returns the seenSurvey_ value for a survey from a seen dictionary.
+        ///
+        /// Note: if the survey can be repeatedly activated by its events, or if the key is missing, this value will default to false.
+        func getSurveySeen(survey: PostHogSurvey, in seen: [AnyHashable: Any]) -> Bool {
+            if survey.canActivateRepeatedly {
+                // if this survey can activate repeatedly, we override this return value
+                return false
+            }
+
+            return seen[getSurveySeenKey(survey)] as? Bool ?? false
+        }
+
+        private func getMatchTypeOrDefault(_ matchType: PostHogSurveyMatchType?) -> PostHogSurveyMatchType {
+            matchType ?? .iContains
+        }
+
+        private func doesSurveyDeviceTypesMatch(survey: PostHogSurvey, deviceType: String?) -> Bool {
+            guard
+                let conditions = survey.conditions,
+                let deviceTypes = conditions.deviceTypes, deviceTypes.count > 0
+            else {
+                // not device type restrictions, assume true
+                return true
+            }
+
+            guard let deviceType else {
+                // if we don't know the current device type, we assume it is not a match
+                return false
+            }
+
+            let matchType = getMatchTypeOrDefault(conditions.deviceTypesMatchType)
+
+            return matchType.matches(targets: deviceTypes, value: deviceType)
+        }
+
+        /// Checks if a survey is scoped to web-only display conditions (CSS selector or URL).
+        ///
+        /// These conditions can only be evaluated in a web context, so a survey that carries them
+        /// should never display in a native app. This keeps web-only surveys from leaking onto iOS
+        /// when the same survey is enabled across both surfaces.
+        private func hasWebOnlyConditions(survey: PostHogSurvey) -> Bool {
+            guard let conditions = survey.conditions else {
+                return false
+            }
+
+            let hasSelector = !(conditions.selector?.isEmpty ?? true)
+            let hasUrl = !(conditions.url?.isEmpty ?? true)
+
+            return hasSelector || hasUrl
+        }
+
+        func hasWaitPeriodPassed(survey: PostHogSurvey, lastSeenDate: Date?) -> Bool {
+            guard let waitPeriodInDays = survey.conditions?.seenSurveyWaitPeriodInDays else {
+                return true
+            }
+            guard let lastSeenDate else {
+                return true
+            }
+            let now = Date()
+            let diffSeconds = abs(now.timeIntervalSince(lastSeenDate))
+            let diffDays = Int(ceil(diffSeconds / secondsPerDay))
+            return diffDays > waitPeriodInDays
+        }
+    }
+
+    #if os(iOS)
+        extension PostHogSurveyIntegration {
+            /// Starts a matching pass, or returns false and asks the pass in flight to run once more.
+            func beginSurveyMatchingPass() -> Bool {
+                surveyMatchingLock.withLock {
+                    guard !surveyMatchingInFlight else {
+                        surveyMatchingRerun = true
+                        return false
+                    }
+                    surveyMatchingInFlight = true
+                    return true
+                }
+            }
+
+            func endSurveyMatchingPass() {
+                let rerun = surveyMatchingLock.withLock { () -> Bool in
+                    defer {
+                        surveyMatchingInFlight = false
+                        surveyMatchingRerun = false
+                    }
+                    return surveyMatchingRerun
+                }
+                // Schedules any rerun on main; when a match queued main completion,
+                // this runs from its defer so the rerun follows it.
+                guard rerun else { return }
+                DispatchQueue.main.async { [weak self] in self?.showNextSurvey() }
+            }
+        }
+    #endif
+
+    extension PostHogSurveyIntegration {
+        /// Fills the in-memory survey cache from cached remote config without holding
+        /// `surveyRefreshProcessingLock` during JSON decoding, and rejects the cache write if a live
+        /// `onRemoteConfigLoaded` refresh (or `stop()`) populated the cache or advanced the generation.
+        func fillSurveyCacheFromRemoteConfig(
+            _ remoteConfig: PostHogRemoteConfig,
+            callback: @escaping SurveyCallback
+        ) {
+            let generation = freshFeatureFlagsLock.withLock { surveyRefreshGeneration }
+            guard let cachedConfig = remoteConfig.getRemoteConfig() else {
+                return callback([])
+            }
+            let loadedSurveys = decodeSurveys(from: cachedConfig)
+            let eventMap = eventConditionsByName(in: loadedSurveys) { $0.conditions?.events?.values }
+            let cancelMap = eventConditionsByName(in: loadedSurveys) { $0.conditions?.cancelEvents?.values }
+
+            let surveys: [PostHogSurvey]? = surveyRefreshProcessingLock.withLock {
+                if let cached = allSurveysLock.withLock({ self.allSurveys }) {
+                    return cached
+                }
+                guard isCurrentSurveyRefresh(generation) else { return nil }
+                updateSurveyCache(loadedSurveys, events: eventMap, cancelEvents: cancelMap)
+                return loadedSurveys
+            }
+            if let surveys {
+                callback(surveys)
+            }
+        }
+
         func decodeAndSetSurveys(
             remoteConfig: [String: Any]?,
             beforeCacheUpdate: (([PostHogSurvey]) -> Bool)? = nil,
@@ -76,6 +308,9 @@
         }
 
         func decodeSurveys(from remoteConfig: [String: Any]) -> [PostHogSurvey] {
+            #if TESTING
+                testOnDecodeSurveys?()
+            #endif
             guard let surveysJSON = remoteConfig["surveys"] as? [[String: Any]] else {
                 // surveys not json, disabled
                 return []
@@ -106,11 +341,26 @@
         }
 
         var canEvaluateSurveyFeatureFlags: Bool {
-            freshFeatureFlagsLock.withLock {
-                surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable
-            } && postHog?.remoteConfig?.isLoadingFeatureFlags != true
+            guard let remoteConfig = postHog?.remoteConfig else { return false }
+            return freshFeatureFlagsLock.withLock {
+                surveyAwaitingFeatureFlagsGeneration == nil && !surveyFeatureFlagsUnavailable && activeSurveyResets == 0
+            } && !remoteConfig.isLoadingFeatureFlags
                 // Checking a flag before any have loaded would read no value and filter out flag-gated surveys.
-                && postHog?.remoteConfig?.getFeatureFlags() != nil
+                && remoteConfig.getFeatureFlags() != nil
+        }
+
+        func beginSurveyReset() {
+            freshFeatureFlagsLock.withLock {
+                surveyResetGeneration += 1
+                activeSurveyResets += 1
+            }
+        }
+
+        func endSurveyReset() {
+            freshFeatureFlagsLock.withLock {
+                surveyResetGeneration += 1
+                activeSurveyResets = max(0, activeSurveyResets - 1)
+            }
         }
 
         func subscribeToRemoteConfigUpdates() {

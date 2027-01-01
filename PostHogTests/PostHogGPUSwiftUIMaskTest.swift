@@ -233,7 +233,7 @@
             var layers: [ObjectIdentifier: CALayer] = [:]
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            let rootLayer = root.materialize(captureScale: 1) { node, layer in layers[ObjectIdentifier(node)] = layer }
+            let rootLayer = root.materialize { node, layer in layers[ObjectIdentifier(node)] = layer }
             CATransaction.commit()
             var placed = 0
             func visit(_ node: MirrorNode) {
@@ -835,7 +835,7 @@
             func median(_ values: [Double]) -> Double {
                 values.sorted()[values.count / 2]
             }
-            var rects: [Double] = [], inline: [Double] = [], extent: [Double] = []
+            var rects: [Double] = [], inline: [Double] = [], extent: [Double] = [], turn2: [Double] = [], turn3: [Double] = []
             for _ in 0 ..< 9 {
                 fixture.mask.isExtentEnabledForTesting = false
                 rects.append(try await capture(fixture).turn1Milliseconds)
@@ -844,9 +844,11 @@
                 let result = try await capture(fixture)
                 #expect(result.rectRegions.isEmpty)
                 inline.append(result.turn1Milliseconds)
+                turn2.append(result.turn2Milliseconds)
+                turn3.append(result.turn3Milliseconds)
                 extent.append(fixture.mask.extentStatsForTesting.milliseconds)
             }
-            print("EXTENT-COST turn1 ms median: reporters as rects \(median(rects)), reporters inline \(median(inline))")
+            print("EXTENT-COST turn1 ms median: reporters as rects \(median(rects)), reporters inline \(median(inline)), turn2 \(median(turn2)), turn3 \(median(turn3))")
             print("EXTENT-COST turn1 ms min: reporters as rects \(rects.min() ?? 0), reporters inline \(inline.min() ?? 0)")
             print("EXTENT-COST extent pass ms median \(median(extent)), min \(extent.min() ?? 0)")
         }

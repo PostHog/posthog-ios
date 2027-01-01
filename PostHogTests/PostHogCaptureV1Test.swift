@@ -39,6 +39,11 @@ final class PostHogCaptureV1Test {
         try #require(server.parseRequest(request))
     }
 
+    /// Events without AI content, one per UUID in order, for reading a response about them.
+    private func events(_ uuids: [String]) -> [PostHogEvent] {
+        uuids.compactMap(UUID.init(uuidString:)).map { PostHogEvent(event: "test", distinctId: "user", uuid: $0) }
+    }
+
     @Test("sends events to /i/v1/analytics/events with Bearer auth and V1 headers")
     func sendsV1Request() async throws {
         let api = makeApi(requestHeaders: [
@@ -140,7 +145,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             result = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath,
-                data: Data("not json".utf8), uuids: uuids, identity: identity
+                data: Data("not json".utf8), events: events(uuids), identity: identity
             )
         }
 
@@ -163,7 +168,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: status, error: nil), path: PostHogApi.captureV1AiPath,
-                data: nil, uuids: uuids, identity: identity
+                data: nil, events: events(uuids), identity: identity
             )
         }
 
@@ -187,7 +192,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AiPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -214,7 +219,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AiPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -240,7 +245,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             result = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -263,7 +268,7 @@ final class PostHogCaptureV1Test {
         let output = try captureStdout {
             _ = makeApi().captureV1Result(
                 PostHogUploadInfo(statusCode: 200, error: nil), path: PostHogApi.captureV1AnalyticsPath, data: body,
-                uuids: uuids, identity: identity
+                events: events(uuids), identity: identity
             )
         }
 
@@ -276,7 +281,7 @@ final class PostHogCaptureV1Test {
         let identity = CaptureV1RequestIdentity(uuids: Set(uuids), requestId: "request", attempt: 1, createdAt: "now")
         let info = PostHogUploadInfo(statusCode: 200, error: URLError(.networkConnectionLost))
 
-        let result = makeApi().captureV1Result(info, path: PostHogApi.captureV1AnalyticsPath, data: nil, uuids: uuids, identity: identity)
+        let result = makeApi().captureV1Result(info, path: PostHogApi.captureV1AnalyticsPath, data: nil, events: events(uuids), identity: identity)
 
         #expect(result.statusCode == 200)
         #expect(result.retryRecordIds?.isEmpty ?? true)
@@ -1234,6 +1239,9 @@ final class PostHogCaptureV1QueueTest {
     }
 }
 
+/// The whole-event limit before capture reports a cap and with no option set.
+private let aiLimitBytes = PostHogAiEventCap.startingBytes + PostHogAiEventCap.headroomBytes
+
 @Suite("Capture V1 AI lane", .serialized, .resetsGlobalState)
 final class PostHogCaptureAiTest {
     private let server: MockPostHogServer
@@ -1305,7 +1313,7 @@ final class PostHogCaptureAiTest {
         defer { sut.close() }
 
         #expect(sut.captureAi("$ai_span") == nil)
-        #expect(sut.captureAi("$ai_generation", properties: ["$ai_input": String(repeating: "a", count: aiMaxEventBytes)]) == nil)
+        #expect(sut.captureAi("$ai_generation", properties: ["metadata": String(repeating: "a", count: aiLimitBytes)]) == nil)
         sut.optOut()
         #expect(sut.captureAi("$ai_generation") == nil)
     }
@@ -1358,33 +1366,33 @@ final class PostHogCaptureAiTest {
         #expect(batchRequest.value(forHTTPHeaderField: "Content-Encoding") == "gzip")
     }
 
-    @Test("AI settings of 0 or less use their defaults, and captureAiMaxEventBytes can't exceed its default")
+    @Test("AI settings of 0 or less use their defaults, and captureAiMaxEventBytes is unset or clamped to the ceiling")
     func aiSettingLimits() {
         let config = PostHogConfig(projectToken: "phc_ai_settings")
         #expect(config.effectiveCaptureAiMaxQueueSize == 100)
         #expect(config.effectiveCaptureAiTimeout == 60)
-        #expect(config.effectiveCaptureAiMaxEventBytes == aiMaxEventBytes)
+        #expect(PostHogApi(config).aiEventCap.limitBytes == aiLimitBytes)
 
         config.captureAiMaxQueueSize = 3
         config.captureAiTimeout = 5
         config.captureAiMaxEventBytes = 1024
         #expect(QueueEndpoint.ai(api: PostHogApi(config)).maxQueueSize(config) == 3)
         #expect(config.effectiveCaptureAiTimeout == 5)
-        #expect(config.effectiveCaptureAiMaxEventBytes == 1024)
+        #expect(PostHogApi(config).aiEventCap.limitBytes == 1024 + PostHogAiEventCap.headroomBytes)
 
         config.captureAiMaxQueueSize = 0
         config.captureAiTimeout = -1
         config.captureAiMaxEventBytes = 0
         #expect(config.effectiveCaptureAiMaxQueueSize == 100)
         #expect(config.effectiveCaptureAiTimeout == 60)
-        #expect(config.effectiveCaptureAiMaxEventBytes == aiMaxEventBytes)
+        #expect(PostHogApi(config).aiEventCap.limitBytes == aiLimitBytes)
 
         config.captureAiMaxEventBytes = 100 * 1024 * 1024
-        #expect(config.effectiveCaptureAiMaxEventBytes == aiMaxEventBytes)
+        #expect(PostHogApi(config).aiEventCap.limitBytes == PostHogAiEventCap.ceilingBytes + PostHogAiEventCap.headroomBytes)
     }
 
-    @Test("drops an AI event over a lowered captureAiMaxEventBytes")
-    func dropsEventOverConfiguredLimit() {
+    @Test("removes the content of an AI event over a lowered captureAiMaxEventBytes, and drops one with none to remove")
+    func removesContentOverConfiguredLimit() throws {
         let config = PostHogConfig(projectToken: "phc_ai_lowered", host: "http://localhost:9001")
         config.captureAiMaxEventBytes = 1024
         let storage = PostHogStorage(config)
@@ -1395,10 +1403,41 @@ final class PostHogCaptureAiTest {
             deleteSafely(storage.appFolderUrl)
         }
 
-        let overLimit = String(repeating: "a", count: 1024)
-        #expect(!queue.add(PostHogEvent(event: "$ai_generation", distinctId: "user", properties: ["$ai_input": overLimit])))
+        let overLimit = String(repeating: "a", count: 1024 + PostHogAiEventCap.headroomBytes)
+        let withContent = PostHogEvent(event: "$ai_generation", distinctId: "user", properties: ["$ai_input": overLimit, "$ai_model": "gpt"])
+        #expect(queue.add(withContent))
+        #expect(!queue.add(PostHogEvent(event: "$ai_generation", distinctId: "user", properties: ["metadata": overLimit])))
         #expect(queue.add(PostHogEvent(event: "$ai_generation", distinctId: "user", properties: ["$ai_input": "short"])))
-        #expect(queue.depth == 1)
+        #expect(queue.depth == 2)
+
+        let stored = try #require(queue.fileQueue.peekEntries(1).first.flatMap { PostHogEvent.fromJSON($0.data) })
+        #expect(stored.uuid == withContent.uuid)
+        #expect(stored.properties["$ai_input"] == nil)
+        #expect(stored.properties["$ai_model"] as? String == "gpt")
+        #expect(stored.properties["$ai_content_removal_reason"] as? String == "event_too_large")
+        #expect(stored.properties["$ai_event_bytes_before_removal"] as? Int ?? 0 > overLimit.utf8.count)
+    }
+
+    @Test("captureAi returns the UUID of an event over the size limit and overwrites the caller's removal markers")
+    func overwritesCallerRemovalMarkers() async throws {
+        let sut = makeSDK(configure: { $0.captureAiMaxEventBytes = 1024 })
+        defer { sut.close() }
+        let overLimit = String(repeating: "a", count: 1024 + PostHogAiEventCap.headroomBytes)
+
+        let uuid = sut.captureAi("$ai_generation", properties: [
+            "$ai_input": overLimit,
+            "$ai_content_removal_reason": "caller",
+            "$ai_event_bytes_before_removal": 1,
+        ])
+        await waitUntil { self.server.aiRequests.count == 1 }
+
+        let request = try #require(server.aiRequests.first)
+        let event = try #require(server.parsePostHogEvents(request).first)
+        #expect(uuid != nil)
+        #expect(event.uuid.postHogUuidString == uuid)
+        #expect(event.properties["$ai_input"] == nil)
+        #expect(event.properties["$ai_content_removal_reason"] as? String == "event_too_large")
+        #expect(event.properties["$ai_event_bytes_before_removal"] as? Int ?? 0 > overLimit.utf8.count)
     }
 
     @Test("a 404 from the AI endpoint keeps the batch for retry")
@@ -1423,7 +1462,7 @@ final class PostHogCaptureAiTest {
         #expect(server.batchRequests.isEmpty)
     }
 
-    @Test("drops an AI event over the size limit when it is queued, logging only its size")
+    @Test("drops an AI event over the size limit that has no content to remove, logging only its size")
     func dropsOversizedEvent() throws {
         let config = PostHogConfig(projectToken: "phc_ai_big", host: "http://localhost:9001")
         let storage = PostHogStorage(config)
@@ -1438,16 +1477,16 @@ final class PostHogCaptureAiTest {
         let wasLogging = hedgeLogEnabled
         hedgeLogEnabled = true
         defer { hedgeLogEnabled = wasLogging }
-        let big = String(repeating: "a", count: aiMaxEventBytes)
+        let big = String(repeating: "a", count: aiLimitBytes)
         var added = true
         let output = try captureStdout {
-            added = queue.add(PostHogEvent(event: "$ai_oversized", distinctId: "user", properties: ["$ai_input": big]))
+            added = queue.add(PostHogEvent(event: "$ai_oversized", distinctId: "user", properties: ["metadata": big]))
         }
         #expect(!added)
         #expect(queue.depth == 0)
         // One size line, not a second "unserialisable" line.
         #expect(output.contains("Dropping AI event '$ai_oversized' of "))
-        #expect(output.contains("over the \(aiMaxEventBytes) byte limit."))
+        #expect(output.contains("over the \(aiLimitBytes) byte limit."))
         #expect(!output.contains("unserialisable"))
     }
 
@@ -1457,17 +1496,18 @@ final class PostHogCaptureAiTest {
         hedgeLogEnabled = true
         defer { hedgeLogEnabled = wasLogging }
         let config = PostHogConfig(projectToken: "phc_ai_clamp", host: "http://localhost:9001")
-        config.captureAiMaxEventBytes = aiMaxEventBytes + 1
+        let ceiling = PostHogAiEventCap.ceilingBytes
+        config.captureAiMaxEventBytes = ceiling + 1
 
         var endpoint: QueueEndpoint<PostHogEvent>?
         let output = try captureStdout { endpoint = .ai(api: PostHogApi(config)) }
 
-        #expect(endpoint?.maxRecordBytes == aiMaxEventBytes)
-        #expect(output.contains("captureAiMaxEventBytes \(aiMaxEventBytes + 1) is over the \(aiMaxEventBytes) byte ceiling"))
+        #expect(endpoint?.maxRecordBytes?() == ceiling + PostHogAiEventCap.headroomBytes)
+        #expect(output.contains("captureAiMaxEventBytes \(ceiling + 1) is over the \(ceiling) byte ceiling"))
 
         config.captureAiMaxEventBytes = 1024
         let quiet = try captureStdout { endpoint = .ai(api: PostHogApi(config)) }
-        #expect(endpoint?.maxRecordBytes == 1024)
+        #expect(endpoint?.maxRecordBytes?() == 1024 + PostHogAiEventCap.headroomBytes)
         #expect(!quiet.contains("captureAiMaxEventBytes"))
     }
 

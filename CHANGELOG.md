@@ -1,5 +1,35 @@
 ## Next
 
+## 4.8.0
+
+### Minor Changes
+
+- 7d3351d: Add opt-in session replay network header and body capture via `PostHogSessionReplayConfig.captureNetworkHeaders`, `captureNetworkBodies` (both default `false`, also requiring the matching project settings), `maskCapturedNetworkRequest` with `PostHogCapturedNetworkRequest`, and `PostHogURLSessionDelegate` for forwarding delegate-based `URLSession` response bodies and completion timing.
+
+## 4.7.0
+
+### Minor Changes
+
+- cde34f1: `captureAi` now learns the largest AI event PostHog accepts for your project from its responses, and keeps it across launches. The default limit rises from 8 MiB to 12000000 bytes, and `captureAiMaxEventBytes` is now the largest size of serialized properties you want to send, with 64 KiB more allowed for the rest of the event. In earlier 4.x releases it capped the whole event and defaulted to `8454144`, so a small value now lets up to 64 KiB more through. Its default is now unset (`0`). PostHog may lower it, and a value above your project's cap is only used until PostHog reports the cap. An event over the limit, or one PostHog refuses for its size, loses its AI content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`) and is sent once more, instead of being dropped.
+
+## 4.6.4
+
+### Patch Changes
+
+- 3ba2f67: Fix GPU session replay capture uploading masked content when the app redraws a partly masked view right after the capture starts. The capture now keeps the view's pixels from the moment it placed its masks.
+
+## 4.6.3
+
+### Patch Changes
+
+- 62dfa76: Reduce main-thread work when surveys are enabled: the check for a survey to show, which runs every 5 seconds and could drop frames on 120 Hz screens, now runs off the main thread.
+
+## 4.6.2
+
+### Patch Changes
+
+- e39e63e: Fix a crash in GPU session replay caused by committing `CATransaction`s off the main thread during mirror setup, teardown, and warm-up.
+
 ## 4.6.1
 
 ### Patch Changes
